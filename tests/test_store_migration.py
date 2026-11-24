@@ -1,0 +1,402 @@
+"""schema 迁移（模块契约第五节）：旧库升级后新列存在、旧数据还在、重复连接幂等。"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from cull import store
+
+# M0 的库没有 ``PRAGMA user_version``，只有三张表。造一个逐字照抄的旧库，
+# 才能证明迁移认的是"盘上已有的形状"，不是"我们自己刚建的新库"。
+_M0_DDL = """
+CREATE TABLE photo (
+    id           INTEGER PRIMARY KEY,
+    path         TEXT    NOT NULL UNIQUE,
+    size         INTEGER NOT NULL,
+    mtime_ns     INTEGER NOT NULL,
+    content_hash TEXT    NOT NULL,
+    indexed_at   TEXT    NOT NULL
+);
+CREATE TABLE scan_skip (
+    path          TEXT    PRIMARY KEY,
+    reason        TEXT    NOT NULL,
+    detail        TEXT,
+    first_seen_at TEXT    NOT NULL,
+    last_seen_at  TEXT    NOT NULL,
+    times_seen    INTEGER NOT NULL
+);
+CREATE TABLE decision (
+    id        INTEGER PRIMARY KEY,
+    photo_id  INTEGER NOT NULL REFERENCES photo(id),
+    action    TEXT    NOT NULL CHECK (action IN ('keep', 'drop')),
+    at        TEXT    NOT NULL,
+    undone_at TEXT
+);
+"""
+
+_NEW_PHOTO_COLUMNS = {
+    "width",
+    "height",
+    "device_key",
+    "taken_local",
+    "taken_offset",
+    "taken_at_utc",
+    "subsec",
+    "subsec_known",
+    "metadata_extracted",
+}
+
+
+def _make_v1_db(path: Path) -> None:
+    with sqlite3.connect(path) as db:
+        db.executescript(_M0_DDL)
+        db.execute(
+            "INSERT INTO photo (id, path, size, mtime_ns, content_hash, indexed_at)"
+            " VALUES (7, '/photos/old.jpg', 1234, 99, 'abc', '2026-11-16T00:00:00+00:00')"
+        )
+        db.execute(
+            "INSERT INTO decision (photo_id, action, at)"
+            " VALUES (7, 'drop', '2026-11-16T00:00:00+00:00')"
+        )
+
+
+def test_v1_database_is_upgraded_in_place(tmp_path: Path) -> None:
+    db_path = tmp_path / "m0.sqlite"
+    _make_v1_db(db_path)
+
+    with store.connect(db_path) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(photo)")}
+        row = db.execute(
+            "SELECT id, path, content_hash, metadata_extracted FROM photo WHERE id = 7"
+        ).fetchone()
+        decision = db.execute("SELECT action FROM decision WHERE photo_id = 7").fetchone()
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+
+    assert columns >= _NEW_PHOTO_COLUMNS
+    assert "missing_at" in columns
+    assert row == (7, "/photos/old.jpg", "abc", 0), "旧行必须还在，且未提取元数据"
+    assert decision == ("drop",)
+    assert version == 12
+
+
+def test_reconnecting_does_not_reapply_migrations(tmp_path: Path) -> None:
+    db_path = tmp_path / "m0.sqlite"
+    _make_v1_db(db_path)
+    store.connect(db_path).close()
+
+    store.connect(db_path).close()  # 再跑一次：重复 ALTER 会炸，说明版本号没生效
+
+
+def test_fresh_database_lands_on_the_latest_version(tmp_path: Path) -> None:
+    with store.connect(tmp_path / "new.sqlite") as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+        }
+
+    assert version == 12
+    assert {
+        "photo_view",
+        "photo",
+        "scan_skip",
+        "decision",
+        "photo_group",
+        "group_member",
+        "scan_run",
+        "group_run",
+    } <= tables
+
+
+# 字面 v3 快照，不引用被测模块的迁移 SQL。
+_V3_DDL = _M0_DDL + """
+ALTER TABLE photo ADD COLUMN width INTEGER;
+ALTER TABLE photo ADD COLUMN height INTEGER;
+ALTER TABLE photo ADD COLUMN device_key TEXT;
+ALTER TABLE photo ADD COLUMN taken_local TEXT;
+ALTER TABLE photo ADD COLUMN taken_offset TEXT;
+ALTER TABLE photo ADD COLUMN taken_at_utc TEXT;
+ALTER TABLE photo ADD COLUMN subsec TEXT;
+ALTER TABLE photo ADD COLUMN subsec_known INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photo ADD COLUMN metadata_extracted INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE photo_group (
+    id INTEGER PRIMARY KEY, reason TEXT NOT NULL CHECK (reason IN ('time-window','no-time'))
+);
+CREATE TABLE group_member (
+    group_id INTEGER NOT NULL REFERENCES photo_group(id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL UNIQUE REFERENCES photo(id), PRIMARY KEY (group_id, photo_id)
+);
+CREATE TABLE scan_run (
+    id INTEGER PRIMARY KEY, folder TEXT NOT NULL, scanned_at TEXT NOT NULL,
+    photos INTEGER NOT NULL, hashed INTEGER NOT NULL, unchanged INTEGER NOT NULL,
+    skipped INTEGER NOT NULL, videos INTEGER NOT NULL, png INTEGER NOT NULL,
+    raw INTEGER NOT NULL, sidecars INTEGER NOT NULL
+);
+CREATE TABLE group_run (
+    id INTEGER PRIMARY KEY, grouped_at TEXT NOT NULL, window_s INTEGER NOT NULL,
+    max_span_s INTEGER NOT NULL, clusters INTEGER NOT NULL,
+    photos INTEGER NOT NULL, no_time INTEGER NOT NULL
+);
+PRAGMA user_version = 3;
+"""
+
+
+def test_literal_v3_upgrades_marks_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v3.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V3_DDL)
+        db.execute("INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+                   "1024,768,NULL,NULL,NULL,NULL,NULL,0,1)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+        db.execute("INSERT INTO photo_group VALUES (1,'no-time')")
+        db.execute("INSERT INTO group_member VALUES (1,7)")
+        db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        assert [r[1] for r in db.execute('PRAGMA table_info(photo_mark)')] == [
+            'id', 'photo_id', 'kind', 'at', 'undone_at',
+        ]
+        indexes = db.execute('PRAGMA index_list(photo_mark)').fetchall()
+        assert any(r[1] == 'ux_photo_mark_active' and r[2] == 1 and r[4] == 1
+                   for r in indexes)
+        assert db.execute('SELECT path, content_hash FROM photo').fetchone() == ('old.jpg', 'abc')
+        assert db.execute('SELECT action FROM decision').fetchone() == ('drop',)
+        assert db.execute('SELECT * FROM group_member').fetchall() == [(1, 7)]
+        assert db.execute('SELECT window_s FROM group_run').fetchone() == (10,)
+    store.connect(path).close()
+
+
+# 字面 v4 快照（M2-0 落库后的形状），同样不引用被测模块的迁移 SQL。
+_V4_DDL = _V3_DDL.replace("PRAGMA user_version = 3;", "") + """
+CREATE TABLE photo_mark (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    kind TEXT NOT NULL CHECK (kind IN ('star', 'lock')),
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_photo_mark_active
+    ON photo_mark(photo_id, kind) WHERE undone_at IS NULL;
+PRAGMA user_version = 4;
+"""
+
+
+def test_literal_v4_upgrades_score_tables_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v4.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V4_DDL)
+        db.execute("INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+                   "1024,768,NULL,NULL,NULL,NULL,NULL,0,1)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+        db.execute("INSERT INTO photo_mark VALUES (1,7,'star','then',NULL)")
+        db.execute("INSERT INTO photo_group VALUES (1,'no-time')")
+        db.execute("INSERT INTO group_member VALUES (1,7)")
+        db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        assert {'rate_run', 'score', 'photo_hash', 'signal_verdict'} <= tables
+        assert [r[1] for r in db.execute('PRAGMA table_info(score)')] == [
+            'photo_id', 'signal', 'value', 'algo', 'computed_at',
+        ]
+        indexes = db.execute('PRAGMA index_list(signal_verdict)').fetchall()
+        assert any(r[1] == 'ux_signal_verdict_active' and r[2] == 1 and r[4] == 1
+                   for r in indexes), '部分唯一索引（WHERE undone_at IS NULL）必须建出来'
+        assert db.execute('SELECT path, content_hash FROM photo').fetchone() == ('old.jpg', 'abc')
+        assert db.execute('SELECT action FROM decision').fetchone() == ('drop',)
+        assert db.execute('SELECT kind FROM photo_mark').fetchone() == ('star',)
+        assert db.execute('SELECT window_s FROM group_run').fetchone() == (10,)
+    store.connect(path).close()
+
+
+# 字面 v5 快照（M2-1 落库后的形状）。
+_V5_DDL = _V4_DDL.replace("PRAGMA user_version = 4;", "") + """
+CREATE TABLE rate_run (
+    id INTEGER PRIMARY KEY, scored_at TEXT NOT NULL, algo TEXT NOT NULL, cutoffs TEXT NOT NULL,
+    photos INTEGER NOT NULL, computed INTEGER NOT NULL, reused INTEGER NOT NULL,
+    unreadable INTEGER NOT NULL
+);
+CREATE TABLE score (
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    signal TEXT NOT NULL CHECK (signal IN ('sharpness','highlight_clip','shadow_clip')),
+    value REAL NOT NULL, algo TEXT NOT NULL, computed_at TEXT NOT NULL,
+    PRIMARY KEY (photo_id, signal)
+);
+CREATE TABLE photo_hash (
+    photo_id INTEGER PRIMARY KEY REFERENCES photo(id), phash BLOB NOT NULL,
+    algo TEXT NOT NULL, computed_at TEXT NOT NULL
+);
+CREATE TABLE signal_verdict (
+    id INTEGER PRIMARY KEY, photo_id INTEGER NOT NULL REFERENCES photo(id),
+    signal TEXT NOT NULL CHECK (signal IN ('sharpness','highlight_clip','shadow_clip')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('agree','disagree')),
+    value_at REAL NOT NULL, algo_at TEXT NOT NULL, at TEXT NOT NULL, undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_signal_verdict_active
+    ON signal_verdict(photo_id, signal) WHERE undone_at IS NULL;
+PRAGMA user_version = 5;
+"""
+
+
+def test_literal_v5_upgrades_trial_events_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v5.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V5_DDL)
+        db.execute("INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+                   "1024,768,NULL,NULL,NULL,NULL,NULL,0,1)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+        db.execute("INSERT INTO score VALUES (7,'sharpness',12.5,'lapvar1024/1','then')")
+        db.execute("INSERT INTO rate_run VALUES (1,'then','sig','{}',1,1,0,0)")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        assert [r[1] for r in db.execute('PRAGMA table_info(trial_event)')] == [
+            'id', 'session_id', 'seq', 'at', 'client_ms', 'kind',
+            'cluster_id', 'photo_id', 'payload',
+        ]
+        indexes = db.execute('PRAGMA index_list(trial_event)').fetchall()
+        assert any(r[1] == 'ux_trial_event_seq' and r[2] == 1 for r in indexes)
+        assert db.execute('SELECT path FROM photo').fetchone() == ('old.jpg',)
+        assert db.execute('SELECT action FROM decision').fetchone() == ('drop',)
+        assert db.execute('SELECT value FROM score').fetchone() == (12.5,)
+    store.connect(path).close()
+
+
+# 字面 v6 快照（M2.5 落库后的形状）。
+_V6_DDL = _V5_DDL.replace("PRAGMA user_version = 5;", "") + """
+CREATE TABLE trial_event (
+    id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    at TEXT NOT NULL, client_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('session_start','session_end','focus','mark',
+                                       'filter','diagnostic','note','defer')),
+    cluster_id INTEGER, photo_id INTEGER, payload TEXT NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX ux_trial_event_seq ON trial_event(session_id, seq);
+PRAGMA user_version = 6;
+"""
+
+
+def test_literal_v6_upgrades_batches_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v6.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V6_DDL)
+        db.execute("INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+                   "1024,768,NULL,NULL,NULL,NULL,NULL,0,1)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+        db.execute("INSERT INTO trial_event (session_id, seq, at, client_ms, kind)"
+                   " VALUES ('s-1', 1, 'then', 5, 'focus')")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        assert [r[1] for r in db.execute('PRAGMA table_info(mark_batch)')] == [
+            'id', 'at', 'action', 'requested', 'applied', 'skipped_locked', 'skipped_already',
+        ]
+        assert [r[1] for r in db.execute('PRAGMA table_info(mark_batch_item)')] == [
+            'batch_id', 'photo_id', 'decision_id',
+        ]
+        assert db.execute('SELECT path FROM photo').fetchone() == ('old.jpg',)
+        assert db.execute('SELECT action FROM decision').fetchone() == ('drop',)
+        assert db.execute('SELECT kind FROM trial_event').fetchone() == ('focus',)
+    store.connect(path).close()
+
+
+_V10_DDL = _V6_DDL.replace("PRAGMA user_version = 6;", "") + """
+CREATE TABLE mark_batch (
+    id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL CHECK (action IN ('drop')),
+    requested INTEGER NOT NULL, applied INTEGER NOT NULL,
+    skipped_locked INTEGER NOT NULL, skipped_already INTEGER NOT NULL
+);
+CREATE TABLE mark_batch_item (
+    batch_id INTEGER NOT NULL REFERENCES mark_batch(id),
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    decision_id INTEGER NOT NULL REFERENCES decision(id),
+    PRIMARY KEY (batch_id, photo_id)
+);
+CREATE TABLE group_review (
+    id INTEGER PRIMARY KEY,
+    anchor_photo_id INTEGER NOT NULL REFERENCES photo(id),
+    member_ids TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('done', 'later')),
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_group_review_active
+    ON group_review(anchor_photo_id) WHERE undone_at IS NULL;
+CREATE TABLE photo_view (
+    photo_id INTEGER PRIMARY KEY REFERENCES photo(id)
+);
+CREATE TABLE group_feedback (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    kind TEXT NOT NULL CHECK (kind IN ('mismerge', 'missed')),
+    member_ids TEXT NOT NULL,
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_group_feedback_active
+    ON group_feedback(photo_id, kind) WHERE undone_at IS NULL;
+PRAGMA user_version = 10;
+"""
+
+
+def test_literal_v10_upgrades_missing_columns_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v10.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V10_DDL)
+        db.execute("INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+                   "1024,768,NULL,NULL,NULL,NULL,NULL,0,1)")
+        db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        photo_cols = {row[1] for row in db.execute('PRAGMA table_info(photo)')}
+        scan_cols = {row[1] for row in db.execute('PRAGMA table_info(scan_run)')}
+        assert 'missing_at' in photo_cols
+        assert 'missing' in scan_cols
+        assert db.execute('SELECT missing_at FROM photo WHERE id = 7').fetchone() == (None,)
+        assert db.execute('SELECT missing FROM scan_run WHERE id = 1').fetchone() == (0,)
+        assert db.execute('SELECT action FROM decision WHERE photo_id = 7').fetchone() == ('drop',)
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert 'mark_batch_review' in tables
+    store.connect(path).close()
+
+
+_V11_DDL = _V10_DDL.replace("PRAGMA user_version = 10;", "") + """
+ALTER TABLE photo ADD COLUMN missing_at TEXT;
+ALTER TABLE scan_run ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE mark_batch_review (
+    batch_id INTEGER PRIMARY KEY REFERENCES mark_batch(id),
+    anchor_photo_id INTEGER NOT NULL REFERENCES photo(id)
+);
+PRAGMA user_version = 11;
+"""
+
+
+def test_literal_v11_upgrades_quarantine_tables_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v11.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V11_DDL)
+        db.execute(
+            "INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+            "1024,768,NULL,NULL,NULL,NULL,NULL,0,1,NULL)"
+        )
+        db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0,0)")
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (12,)
+        assert [r[1] for r in db.execute('PRAGMA table_info(quarantine_batch)')] == [
+            'id', 'created_at', 'dir_name', 'trash_root', 'moved', 'skipped',
+        ]
+        assert [r[1] for r in db.execute('PRAGMA table_info(quarantine_item)')] == [
+            'id', 'batch_id', 'photo_id', 'decision_id', 'original_path',
+            'quarantine_path', 'content_hash', 'moved_at', 'restored_at', 'restore_reason',
+        ]
+        indexes = db.execute('PRAGMA index_list(quarantine_item)').fetchall()
+        assert any(
+            r[1] == 'ux_quarantine_item_active' and r[2] == 1 and r[4] == 1 for r in indexes
+        )
+        assert db.execute('SELECT path FROM photo WHERE id = 7').fetchone() == ('old.jpg',)
+        assert db.execute('SELECT action FROM decision WHERE photo_id = 7').fetchone() == ('drop',)
+    store.connect(path).close()

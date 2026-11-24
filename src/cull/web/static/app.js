@@ -1,0 +1,2217 @@
+// 页面只做三件事：看照片、标不要/保护、在待删清单里二次确认后同盘隔离或放回（绝不直接删除原片）。
+// 默认进入看片暗房；100% 缩放使用 /full 的原图像素。
+// 标定模式（`cull review --calibrate`）才露出分组反馈与信号表态；日常页面保持零术语。
+// 轨迹（focus / mark / filter / diagnostic）只写本地库，供 cull report 读；本页不外发任何东西。
+// 状态全部存在 SQLite 里（不用 localStorage）。
+
+const GRID_SIZE = 160;
+const STAGE_SIZE = 1600;
+const STRIP_SIZE = 160;
+const STRIP_RADIUS = 6;
+const DAY_NAMES = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+const GROUP_FEEDBACK = { mismerge: "合错了", missed: "漏合了" };
+const CALIBRATE = document.body.dataset.calibrate === "1";
+
+const SIGNAL_LABELS = {
+  sharpness: { icon: "◍", name: "糊" },
+  highlight_clip: { icon: "☀", name: "过曝" },
+  shadow_clip: { icon: "☾", name: "欠曝" },
+};
+const SHORTCUT_STORAGE_KEY = "cull.shortcuts.v1";
+const THEME_STORAGE_KEY = "cull:theme";
+const DEFAULT_SHORTCUTS = { drop: "c", lock: "a", star: "s" };
+const RESERVED_SHORTCUT_KEYS = new Set([
+  "arrowleft", "arrowright", "arrowup", "arrowdown",
+  "enter", "escape", "tab", " ", "backspace", "delete",
+]);
+
+function loadShortcuts() {
+  try {
+    const raw = window.localStorage.getItem(SHORTCUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SHORTCUTS };
+    const parsed = JSON.parse(raw);
+    const merged = { ...DEFAULT_SHORTCUTS };
+    for (const kind of Object.keys(DEFAULT_SHORTCUTS)) {
+      const value = typeof parsed[kind] === "string" ? parsed[kind].toLowerCase() : "";
+      if (value.length === 1 && !RESERVED_SHORTCUT_KEYS.has(value)) merged[kind] = value;
+    }
+    return merged;
+  } catch {
+    return { ...DEFAULT_SHORTCUTS };
+  }
+}
+
+function saveShortcuts(shortcuts) {
+  try {
+    window.localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(shortcuts));
+  } catch {
+    // 隐私模式等禁用存储时静默回退到内存态
+  }
+}
+
+function loadTheme() {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return stored === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function applyTheme(theme, persist = false) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // 隐私模式等禁用存储时静默回退到内存态
+    }
+  }
+  const btn = el("theme-toggle");
+  const icon = el("theme-toggle-icon");
+  const label = el("theme-toggle-label");
+  const isLight = next === "light";
+  if (icon) icon.setAttribute("href", isLight ? "#icon-moon" : "#icon-sun");
+  if (label) label.textContent = isLight ? "暗黑" : "日光";
+  if (btn) {
+    const tip = isLight ? "切换到暗黑模式" : "切换到日光模式";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
+}
+
+const state = {
+  session: null,
+  activeView: "review", // "review" | "grid" | "trash" | "library"
+  wbFilter: "unreviewed", // "unreviewed" | "all"
+  wbKeepGroupId: null,
+  onlyUnviewed: false,
+  onlyUndone: false,
+  onlyStarred: false,
+  onlyFlagged: false,
+  diagnostic: false,
+  focus: null, // {groupId, index}
+  queueOpen: false,
+  zoom: false,
+  info: false,
+  batch: null,
+  doneDismissed: false,
+  resumed: false,
+  batches: [],
+  shortcuts: loadShortcuts(),
+  listeningShortcut: null,
+};
+
+const clusterEls = new Map();
+const dayEls = new Map();
+const queueEls = new Map();
+const pendingViews = new Set();
+let viewWrites = Promise.resolve();
+
+const el = (id) => document.getElementById(id);
+
+function thumbUrl(photoId, size) {
+  return `/thumbs/${photoId}?size=${size}`;
+}
+
+// 缩略图延迟到容器真的可见再下载，避免隐藏网格抢占连接池导致审片大图排队。
+function deferThumb(image, url, visible) {
+  image.dataset.thumb = url;
+  if (visible) image.src = url;
+}
+
+function hydrateThumbs(root) {
+  for (const image of root.querySelectorAll("img[data-thumb]")) {
+    if (!image.getAttribute("src")) image.src = image.dataset.thumb;
+  }
+}
+
+const toastStack = document.querySelector(".toast-stack");
+const gridHead = document.querySelector("#grid-view .view-head");
+function syncStickyOffsets() {
+  const toastH = toastStack ? toastStack.getBoundingClientRect().height : 0;
+  const headH = gridHead && !el("grid-view").hidden ? gridHead.getBoundingClientRect().height : 58;
+  document.documentElement.style.setProperty("--toast-h", `${toastH}px`);
+  document.documentElement.style.setProperty("--grid-head", `${headH}px`);
+}
+window.addEventListener("resize", syncStickyOffsets);
+if (typeof ResizeObserver !== "undefined") {
+  const observer = new ResizeObserver(syncStickyOffsets);
+  if (toastStack) observer.observe(toastStack);
+  if (gridHead) observer.observe(gridHead);
+}
+
+// ------------------------------------------------------------------ 试用轨迹
+
+const trace = {
+  sessionId: newSessionId(),
+  seq: 0,
+  queue: [],
+  flushing: false,
+};
+
+function newSessionId() {
+  const raw = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `f${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return raw.toLowerCase();
+}
+
+function record(kind, data = {}) {
+  trace.seq += 1;
+  trace.queue.push({
+    seq: trace.seq,
+    client_ms: Date.now(),
+    kind,
+    cluster_id: data.clusterId ?? null,
+    photo_id: data.photoId ?? null,
+    payload: data.payload ?? {},
+  });
+  if (trace.queue.length >= 20) flushTrace();
+}
+
+async function flushTrace() {
+  if (trace.flushing || !trace.queue.length) return;
+  trace.flushing = true;
+  const batch = trace.queue.splice(0, trace.queue.length);
+  try {
+    const response = await fetch(`/api/trials/${trace.sessionId}/events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ events: batch }),
+    });
+    if (!response.ok) throw new Error(`trail ${response.status}`);
+  } catch (error) {
+    console.warn("轨迹未保存", error);
+  }
+  trace.flushing = false;
+}
+
+function flushTraceOnExit() {
+  record("session_end");
+  if (!trace.queue.length || typeof navigator.sendBeacon !== "function") return;
+  const blob = new Blob([JSON.stringify({ events: trace.queue })], {
+    type: "application/json",
+  });
+  navigator.sendBeacon(`/api/trials/${trace.sessionId}/events`, blob);
+  trace.queue = [];
+}
+
+setInterval(flushTrace, 3000);
+window.addEventListener("pagehide", flushTraceOnExit);
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    const body = await response.json();
+    const error = new Error(body.detail || `请求失败：${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+
+// ------------------------------------------------------------------ 数据视图
+
+function groups() {
+  return (state.session && state.session.groups) || [];
+}
+
+function visibleGroups() {
+  return groups().filter((g) =>
+    (!state.onlyUnviewed || reviewOf(g.id) !== "done") &&
+    (!state.onlyUndone || g.decided < g.size) &&
+    (!state.onlyStarred || g.photos.some((p) => p.marks.includes("star"))) &&
+    (!state.onlyFlagged || g.photos.some((p) => p.signals.length > 0)));
+}
+
+function reviewGroups() {
+  const all = groups();
+  if (state.wbFilter === "all") return all;
+  return all.filter((g) => reviewOf(g.id) !== "done" || g.id === state.wbKeepGroupId);
+}
+
+function activeList() {
+  return state.activeView === "review" ? reviewGroups() : visibleGroups();
+}
+
+function findGroup(groupId) {
+  return groups().find((g) => g.id === groupId) || null;
+}
+
+function focusedGroup() {
+  if (!state.focus) return null;
+  return findGroup(state.focus.groupId);
+}
+
+function focusedPhoto() {
+  const group = focusedGroup();
+  if (!group) return null;
+  return group.photos[Math.min(state.focus.index, group.photos.length - 1)] || null;
+}
+
+function groupDay(group) {
+  return group.started_at ? group.started_at.slice(0, 10) : "no-time";
+}
+
+function dayLabel(day) {
+  if (day === "no-time") return "未记录日期";
+  const parsed = new Date(`${day}T00:00:00`);
+  return `${day} ${DAY_NAMES[parsed.getDay()]}`;
+}
+
+function dayStats(list) {
+  const decided = list.reduce((sum, g) => sum + g.decided, 0);
+  const size = list.reduce((sum, g) => sum + g.size, 0);
+  return `${list.length} 组 · 已标 ${decided}/${size}`;
+}
+
+function groupsByDay() {
+  const map = new Map();
+  for (const group of visibleGroups()) {
+    const day = groupDay(group);
+    if (!map.has(day)) map.set(day, []);
+    map.get(day).push(group);
+  }
+  return map;
+}
+
+function droppedEntries() {
+  const entries = [];
+  for (const group of groups()) {
+    for (const photo of group.photos) {
+      if (photo.decision === "drop") {
+        entries.push({ photo_id: photo.id, cluster_id: group.id, path: photo.path });
+      }
+    }
+  }
+  return entries.sort((a, b) => a.photo_id - b.photo_id);
+}
+
+// ------------------------------------------------------------------ 加载与视图切换
+
+async function refresh() {
+  await viewWrites;
+  const session = await api("/api/session");
+  state.session = session;
+  renderHeader();
+  renderTimeline();
+  renderSidebar();
+  const firstLoad = !state.resumed;
+  if (firstLoad) {
+    state.resumed = true;
+    const resume = state.session && state.session.resume;
+    if (resume && reviewOf(resume.group_id) !== "done" && goToResume()) {
+      showStatus(`已自动回到上次看的位置（第 ${state.focus.index + 1} 张）`);
+    }
+  }
+  const list = activeList();
+  if (!state.focus || !list.some((g) => g.id === state.focus.groupId)) {
+    state.focus = list[0] ? { groupId: list[0].id, index: 0 } : null;
+  }
+  updateFocusRing(true);
+  renderWorkbench();
+  renderTrashView();
+  syncViewMode();
+  if (firstLoad && state.activeView === "review" && focusedPhoto()) recordFocus();
+}
+
+function setActiveView(view) {
+  if (view !== "review") state.wbKeepGroupId = null;
+  if (view === "review") {
+    const list = reviewGroups();
+    if (!state.focus || !list.some((g) => g.id === state.focus.groupId)) {
+      state.focus = list[0] ? { groupId: list[0].id, index: 0 } : null;
+    }
+  }
+  state.activeView = view;
+  if (view !== "review") state.zoom = false;
+  if (view !== "library") state.listeningShortcut = null;
+  syncViewMode();
+  if (view === "review") {
+    renderWorkbench();
+    recordDisplayedPhoto();
+    recordFocus();
+    el("workbench").focus({ preventScroll: true });
+  } else if (view === "grid") {
+    renderTimeline();
+    renderSidebar();
+    updateFocusRing();
+    hydrateThumbs(el("grid-view"));
+    syncStickyOffsets();
+    updateActiveDay();
+  } else if (view === "trash") {
+    renderTrashView();
+    hydrateThumbs(el("trash-view"));
+    loadQuarantineBatches();
+  } else if (view === "library") {
+    syncShortcutUI();
+  }
+}
+
+function setWorkbenchFilter(filter) {
+  state.wbFilter = filter;
+  state.wbKeepGroupId = null;
+  const list = reviewGroups();
+  if (!state.focus || !list.some((g) => g.id === state.focus.groupId)) {
+    state.focus = list[0] ? { groupId: list[0].id, index: 0 } : null;
+  }
+  updateFocusRing();
+  renderWorkbench();
+  recordDisplayedPhoto();
+  recordFocus();
+}
+
+function syncViewMode() {
+  const view = state.activeView;
+  document.body.classList.toggle("wb-open", view === "review");
+  el("workbench").hidden = view !== "review";
+  el("grid-view").hidden = view !== "grid";
+  el("trash-view").hidden = view !== "trash";
+  el("library-view").hidden = view !== "library";
+
+  el("view-review").setAttribute("aria-pressed", String(view === "review"));
+  el("view-grid").setAttribute("aria-pressed", String(view === "grid"));
+  el("nav-trash").setAttribute("aria-pressed", String(view === "trash"));
+  el("nav-library").setAttribute("aria-pressed", String(view === "library"));
+
+  if (view === "grid") {
+    hydrateThumbs(el("grid-view"));
+    syncStickyOffsets();
+    updateActiveDay();
+  } else {
+    syncStickyOffsets();
+  }
+}
+
+// ------------------------------------------------------------------ 全局状态与图库信息
+
+function renderHeader() {
+  renderProgress();
+  const scan = state.session.scan;
+  const note = el("scan-note");
+  if (!scan) {
+    note.textContent = "还没有扫描记录：请先执行 cull scan";
+  } else {
+    const excluded = scan.excluded;
+    const skippedText = scan.skipped ? `，跳过 ${scan.skipped} 个异常文件` : "";
+    const quarantinedText = scan.quarantined ? `，已安全隔离 ${scan.quarantined} 张` : "";
+    const missingText = scan.missing ? `，另有 ${scan.missing} 张盘外失联（历史标记已保留）` : "";
+    const otherCount = excluded.videos + excluded.png + excluded.raw + excluded.sidecars;
+    note.textContent =
+      `已索引 ${scan.photos} 张照片${skippedText}${quarantinedText}${missingText}` +
+      (otherCount ? `（另跳过未纳入的文件 ${otherCount} 个：视频 ${excluded.videos} / PNG ${excluded.png} / RAW ${excluded.raw}）` : "");
+  }
+  el("window-note").textContent =
+    state.session.window_s === null
+      ? "还没有分组记录：请先执行 cull group"
+      : (CALIBRATE
+        ? `按拍摄时间自动分组（时间窗 ${state.session.window_s}s：展示默认值，非标定）`
+        : "已按拍摄时间与设备自动分好组");
+  el("locked-count").textContent = `已保护 ${groups().reduce(
+    (sum, g) => sum + g.photos.filter((p) => p.marks.includes("lock")).length, 0)} 张`;
+  syncShortcutUI();
+  renderTrashBadge();
+  renderAgreement();
+}
+
+function syncShortcutUI() {
+  const s = state.shortcuts;
+  el("wb-drop").title = `标为不要 (${s.drop.toUpperCase()} / Delete)`;
+  el("wb-lock").title = `保护不删 (${s.lock.toUpperCase()})`;
+  el("wb-star").title = `喜欢 / 星标 (${s.star.toUpperCase()})`;
+  for (const cap of document.querySelectorAll("kbd[data-keycap]")) {
+    const kind = cap.dataset.keycap;
+    if (s[kind]) cap.textContent = s[kind].toUpperCase();
+  }
+  for (const button of document.querySelectorAll("#shortcut-list .shortcut-key")) {
+    const kind = button.dataset.shortcut;
+    const listening = state.listeningShortcut === kind;
+    button.classList.toggle("is-listening", listening);
+    button.textContent = listening ? "请按按键…" : (s[kind] || "").toUpperCase();
+  }
+}
+
+let hudTimer = null;
+function showHud(text, tone = "muted") {
+  const hud = el("wb-hud");
+  const dot = el("wb-hud-dot");
+  const label = el("wb-hud-text");
+  if (!hud || !dot || !label) return;
+  dot.className = `dot dot-${tone}`;
+  label.textContent = text;
+  hud.classList.add("is-visible");
+  if (hudTimer) clearTimeout(hudTimer);
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  hudTimer = setTimeout(() => {
+    hud.classList.remove("is-visible");
+    hudTimer = null;
+  }, reduced ? 400 : 600);
+}
+
+function renderProgress() {
+  const review = state.session && state.session.review;
+  const counts = (review && review.counts) || { done: 0, later: 0, stale: 0, total: 0 };
+  const total = state.session ? state.session.progress.total : 0;
+  const dropped = droppedEntries().length;
+  el("progress").textContent =
+    `已看完 ${counts.done}/${counts.total} 组 · 留 ${total - dropped} 张 / 不要 ${dropped} 张`;
+  const meter = el("review-meter");
+  meter.max = counts.total || 1;
+  meter.value = counts.done;
+  renderDoneBar(counts);
+  renderTrashBadge();
+  if (state.activeView === "trash") renderTrashView();
+}
+
+function renderTrashBadge() {
+  const count = droppedEntries().length;
+  const badge = el("trash-badge");
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+}
+
+function renderDoneBar(counts) {
+  const bar = el("done-bar");
+  const finished = counts.total > 0 && counts.done >= counts.total;
+  bar.hidden = !finished || state.doneDismissed || state.activeView === "trash";
+  if (bar.hidden) return;
+  const dropped = droppedEntries().length;
+  el("done-text").textContent =
+    `${counts.total} 组都看完了 · 已选出 ${dropped} 张不要` +
+    (dropped ? " · 建议进待删清单最后确认一遍" : " · 全部保留");
+  el("done-review").hidden = dropped === 0;
+}
+
+// ------------------------------------------------------------------ 待删清单（原侧栏+收尾二合一）
+
+function renderTrashView() {
+  const review = state.session && state.session.review;
+  const counts = (review && review.counts) || { done: 0, later: 0, stale: 0, total: 0 };
+  const total = state.session ? state.session.progress.total : 0;
+  const entries = droppedEntries();
+  const remaining = Math.max(0, counts.total - counts.done);
+  el("wrapup-progress").textContent =
+    `已看完 ${counts.done}/${counts.total} 组` +
+    (remaining > 0 ? `（还有 ${remaining} 组未看）` : "（全部已看完）") +
+    ` · 留 ${total - entries.length} 张 / 不要 ${entries.length} 张`;
+  el("wrapup-count").textContent = String(entries.length);
+  el("wrapup-continue").textContent = remaining > 0
+    ? `继续看未看的照片（还有 ${remaining} 组）`
+    : "去照片总览";
+  const resume = state.session && state.session.resume;
+  el("wrapup-resume").hidden = !resume;
+  el("wrapup-copy").disabled = entries.length === 0;
+  el("wrapup-purge").disabled = entries.length === 0;
+  renderTrashCards(entries);
+  renderQuarantineBatches();
+}
+
+async function loadQuarantineBatches() {
+  try {
+    const data = await api("/api/quarantine/batches");
+    state.batches = data.batches || [];
+    if (state.activeView === "trash") renderQuarantineBatches();
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
+function renderQuarantineBatches() {
+  const section = el("quarantine-history");
+  const list = el("quarantine-batches");
+  const batches = state.batches || [];
+  section.hidden = batches.length === 0;
+  list.textContent = "";
+  for (const batch of batches) {
+    const row = document.createElement("li");
+    row.className = "quarantine-batch";
+    row.dataset.batch = String(batch.id);
+
+    const head = document.createElement("div");
+    head.className = "quarantine-batch-head";
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "quarantine-batch-meta";
+    title.textContent = `批次 #${batch.id}（${batch.dir_name}）· 移出 ${batch.moved} 张`
+      + (batch.active_count > 0 ? ` · 仍在隔离 ${batch.active_count} 张` : " · 已全部放回");
+    const sub = document.createElement("div");
+    sub.className = "quarantine-batch-sub";
+    sub.textContent = `${formatTime(batch.created_at.slice(0, 19))}`
+      + (batch.trash_root ? ` · ${batch.trash_root}` : "");
+    info.append(title, sub);
+
+    const restoreBatchBtn = document.createElement("button");
+    restoreBatchBtn.type = "button";
+    restoreBatchBtn.className = "ghost-btn";
+    restoreBatchBtn.textContent = batch.active_count > 0 ? "全部放回" : "已全部放回";
+    restoreBatchBtn.disabled = batch.active_count === 0;
+    restoreBatchBtn.addEventListener("click", () => restoreQuarantine({ batch_id: batch.id }));
+    head.append(info, restoreBatchBtn);
+    row.append(head);
+
+    if (batch.items && batch.items.length) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.className = "quarantine-batch-sub";
+      summary.textContent = `查看 ${batch.items.length} 张明细`;
+      const itemsList = document.createElement("ul");
+      itemsList.className = "quarantine-items";
+      for (const item of batch.items) {
+        const li = document.createElement("li");
+        li.className = "quarantine-item";
+        const path = document.createElement("span");
+        path.className = "path";
+        path.textContent = item.original_path;
+        path.title = `${item.original_path} → ${item.quarantine_path}`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ghost-btn";
+        btn.textContent = item.restored_at ? "已放回" : "放回";
+        btn.disabled = Boolean(item.restored_at);
+        btn.addEventListener("click", () => restoreQuarantine({ photo_id: item.photo_id }));
+        li.append(path, btn);
+        itemsList.append(li);
+      }
+      details.append(summary, itemsList);
+      row.append(details);
+    }
+    list.append(row);
+  }
+}
+
+async function openPurgeModal() {
+  showStatus("");
+  try {
+    const { preview } = await api("/api/quarantine/preview");
+    const extra = [];
+    if (preview.excluded_locked > 0) extra.push(`已保护跳过 ${preview.excluded_locked} 张`);
+    if (preview.skipped.length > 0) extra.push(`异常跳过 ${preview.skipped.length} 张`);
+    el("purge-modal-summary").textContent =
+      `即将把 ${preview.count} 张照片同盘移入隔离目录`
+      + (extra.length ? `（${extra.join(" · ")}）` : "") + "。";
+    el("purge-modal-roots").textContent = preview.trash_roots.length
+      ? `目标目录：${preview.trash_roots.join("；")}`
+      : "当前没有可移出的照片。";
+    el("purge-modal-confirm").disabled = preview.count === 0;
+    el("purge-modal").hidden = false;
+    el("purge-modal-cancel").focus({ preventScroll: true });
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
+async function confirmPurge() {
+  const btn = el("purge-modal-confirm");
+  btn.disabled = true;
+  try {
+    const { purge } = await api("/api/quarantine/purge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    el("purge-modal").hidden = true;
+    showStatus(
+      purge.moved > 0
+        ? `已将 ${purge.moved} 张照片移入隔离目录，可随时从下方批次记录原路放回`
+        : "没有照片被移入隔离目录"
+    );
+    await refresh();
+    await loadQuarantineBatches();
+  } catch (error) {
+    showRequestError(error);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function restoreQuarantine(payload) {
+  showStatus("");
+  try {
+    const { restore } = await api("/api/quarantine/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showStatus(
+      restore.skipped.length
+        ? `已放回 ${restore.restored} 张，另有 ${restore.skipped.length} 张放回失败`
+        : `已原路放回 ${restore.restored} 张照片（并自动恢复保留状态）`
+    );
+    await refresh();
+    await loadQuarantineBatches();
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
+function renderTrashCards(entries) {
+  const list = el("wrapup-list");
+  list.textContent = "";
+  if (!entries.length) {
+    const empty = document.createElement("li");
+    empty.className = "path";
+    empty.textContent = "还没有照片被标为「不要」";
+    list.append(empty);
+    return;
+  }
+  const holder = document.createElement("li");
+  const cells = document.createElement("ul");
+  cells.className = "wrapup-grid";
+  for (const entry of entries) {
+    const group = findGroup(entry.cluster_id);
+    const photo = group && findPhoto(group, entry.photo_id);
+    const cell = document.createElement("li");
+    cell.className = "wrapup-card";
+    const image = document.createElement("img");
+    deferThumb(image, thumbUrl(entry.photo_id, GRID_SIZE), state.activeView === "trash");
+    image.alt = shortName(entry.path);
+    image.loading = "lazy";
+    const meta = document.createElement("span");
+    meta.className = "wrapup-card-meta";
+    const position = group && photo ? group.photos.findIndex((p) => p.id === photo.id) + 1 : 0;
+    meta.textContent = group
+      ? `${formatTime(group.started_at).slice(5, 16)} · 第 ${position}/${group.size} 张`
+      : shortName(entry.path);
+    const name = document.createElement("span");
+    name.className = "path";
+    name.textContent = shortName(entry.path);
+    name.title = entry.path;
+    const undo = document.createElement("button");
+    undo.type = "button";
+    undo.textContent = "放回保留";
+    undo.addEventListener("click", async () => {
+      if (group && photo) await setPhotoDrop(group, photo, false);
+    });
+    cell.append(image, meta, name, undo);
+    cells.append(cell);
+  }
+  holder.append(cells);
+  list.append(holder);
+}
+
+function goToResume() {
+  const resume = state.session && state.session.resume;
+  const group = resume && findGroup(resume.group_id);
+  if (!resume || !group) return false;
+  const index = Math.max(0, group.photos.findIndex((photo) => photo.id === resume.photo_id));
+  state.focus = { groupId: group.id, index };
+  return true;
+}
+
+async function continueFromNextUnreviewed() {
+  await viewWrites;
+  const pending = groups().filter((group) => reviewOf(group.id) !== "done");
+  const group = pending.find((entry) => entry.id === state.focus?.groupId)
+    || pending.find((entry) => entry.id === state.session?.resume?.group_id) || pending[0];
+  if (!group) {
+    setActiveView("grid");
+    return;
+  }
+  state.wbFilter = "unreviewed";
+  state.wbKeepGroupId = null;
+  for (const [key, id] of [
+    ["onlyUnviewed", "only-unviewed"], ["onlyUndone", "only-undone"],
+    ["onlyStarred", "only-starred"], ["onlyFlagged", "only-flagged"],
+  ]) {
+    if (state[key]) {
+      el(id).checked = false;
+      el(id).dispatchEvent(new Event("change"));
+    }
+  }
+  openWorkbench(group, group.photos.findIndex((photo) => !wasViewed(photo.id)));
+}
+
+async function copyDroppedList() {
+  const entries = droppedEntries();
+  if (!entries.length) return;
+  const text = entries.map((entry) => `${entry.photo_id}\t${entry.path}`).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    el("wrapup-note").hidden = false;
+    el("wrapup-note").textContent = `已复制 ${entries.length} 行（id \t 路径）到剪贴板`;
+  } catch {
+    el("wrapup-note").hidden = false;
+    el("wrapup-note").textContent = "浏览器不允许写剪贴板；可用 cull report --format json 获取清单";
+  }
+}
+
+// ------------------------------------------------------------------ 标定一致性
+
+function renderAgreement() {
+  el("calibrate-card").hidden = !CALIBRATE;
+  el("only-flagged").closest("label").hidden = !CALIBRATE;
+  const node = el("agreement");
+  const note = el("agreement-note");
+  node.hidden = !CALIBRATE || !state.diagnostic;
+  note.hidden = !CALIBRATE || !state.diagnostic;
+  if (!CALIBRATE || !state.diagnostic) return;
+  const signals = state.session && state.session.signals;
+  if (!signals) {
+    node.textContent = "信号一致率：还没算过（先跑 cull rate）";
+    return;
+  }
+  const parts = signals.agreement.map((entry) => {
+    const label = (SIGNAL_LABELS[entry.signal] || {}).name || entry.signal;
+    const rate = entry.rate === null ? "—" : `${Math.round(entry.rate * 100)}%`;
+    return `${label} ${rate}`;
+  });
+  const orphaned = signals.counts.orphaned ? ` · 失效 ${signals.counts.orphaned}` : "";
+  node.textContent = `一致率 ${parts.join("　")}${orphaned}`;
+}
+
+// ------------------------------------------------------------------ 已看追踪
+
+function wasViewed(photoId) {
+  return state.session?.review?.viewed?.includes(photoId) ?? false;
+}
+
+function recordDisplayedPhoto() {
+  const image = el("wb-img-b");
+  const photo = focusedPhoto();
+  if (!photo || state.activeView !== "review" || document.hidden ||
+      image.dataset.photo !== String(photo.id) || image.currentSrc !== image.src ||
+      !image.complete || !image.naturalWidth || wasViewed(photo.id) || pendingViews.has(photo.id)) return;
+  pendingViews.add(photo.id);
+  viewWrites = viewWrites.then(async () => {
+    try {
+      const { review } = await api(`/api/photos/${photo.id}/viewed`, {
+        method: "PUT", keepalive: true,
+      });
+      const currentGroup = focusedGroup();
+      if (state.activeView === "review" && state.wbFilter === "unreviewed" && currentGroup
+          && reviewOf(currentGroup.id) !== "done"
+          && review.statuses[String(currentGroup.id)] === "done") {
+        state.wbKeepGroupId = currentGroup.id;
+      }
+      state.session.review = review;
+      renderProgress();
+      const group = focusedGroup();
+      const current = focusedPhoto();
+      if (state.activeView === "review" && group) {
+        renderWorkbenchFilterBar();
+        renderWorkbenchCounts(group);
+        const list = reviewGroups();
+        renderQueue(list, group);
+        if (current) renderStrip(list, group, current);
+      }
+    } catch (error) {
+      showRequestError(error);
+    } finally {
+      pendingViews.delete(photo.id);
+    }
+  });
+}
+
+function reviewOf(groupId) {
+  return state.session?.review?.statuses[String(groupId)] || null;
+}
+
+// ------------------------------------------------------------------ 照片总览（网格）
+
+function renderTimeline() {
+  clusterEls.clear();
+  dayEls.clear();
+  const timeline = el("timeline");
+  timeline.textContent = "";
+  const byDay = groupsByDay();
+  if (!byDay.size) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = state.onlyUnviewed || state.onlyUndone || state.onlyStarred || state.onlyFlagged
+      ? "没有符合筛选条件的照片组" : "库里还没有分组：先跑 cull group";
+    timeline.append(empty);
+    return;
+  }
+  for (const [day, list] of byDay) {
+    const section = document.createElement("section");
+    section.className = "day";
+    section.id = `day-${day}`;
+    const heading = document.createElement("h2");
+    heading.textContent = dayLabel(day);
+    const stat = document.createElement("span");
+    stat.className = "day-stat";
+    stat.textContent = dayStats(list);
+    heading.append(stat);
+    const unviewedInDay = list.filter((g) => reviewOf(g.id) !== "done");
+    if (unviewedInDay.length > 0) {
+      const markDay = document.createElement("button");
+      markDay.type = "button";
+      markDay.className = "day-mark-done ghost-btn";
+      markDay.textContent = "当天标为已看";
+      markDay.addEventListener("click", () => markDayDone(day, unviewedInDay));
+      heading.append(markDay);
+    }
+    section.append(heading);
+    for (const group of list) section.append(clusterBlock(group));
+    timeline.append(section);
+    dayEls.set(day, { section, link: null });
+  }
+}
+
+function clusterBlock(group) {
+  const root = document.createElement("article");
+  root.className = group.size === 1 ? "cluster is-single" : "cluster";
+  root.dataset.cluster = group.id;
+
+  const head = document.createElement("header");
+  head.className = "cluster-head";
+  const time = document.createElement("span");
+  time.className = "time";
+  time.textContent = group.started_at ? group.started_at.slice(11, 19) : "未记录时间";
+  const count = document.createElement("span");
+  count.className = "count";
+  count.textContent = group.size > 1 ? `连拍 ${group.size} 张` : "单张";
+  head.append(time, count);
+
+  if (CALIBRATE) {
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    const span = group.span_s === null ? "—" : `${group.span_s}s`;
+    const gap = group.max_gap_s === null ? "—" : `${group.max_gap_s}s`;
+    meta.textContent =
+      `跨度 ${span} / 最大间隔 ${gap} / ${shortDevice(group.device_key)} / ${zoneLabel(group.offset)}`;
+    meta.title = meta.textContent;
+    head.append(meta);
+    const feedbackLabels = [...group.feedback, ...group.feedback_stale];
+    if (feedbackLabels.length) {
+      const badge = document.createElement("span");
+      badge.className = "cluster-feedback";
+      badge.textContent = feedbackLabels.map((kind) => GROUP_FEEDBACK[kind]
+        + (group.feedback_stale.includes(kind) ? "（已失效）" : "")).join(" · ");
+      head.append(badge);
+    }
+  }
+
+  const counter = document.createElement("span");
+  counter.className = "counter";
+  counter.textContent = `已标 ${group.decided}/${group.size}`;
+  const isDone = reviewOf(group.id) === "done";
+  const allViewed = group.photos.every((p) => wasViewed(p.id));
+  const doneBtn = document.createElement("button");
+  doneBtn.type = "button";
+  doneBtn.className = "cluster-done-btn ghost-btn";
+  doneBtn.textContent = isDone ? "已看 ✓" : "标为已看";
+  doneBtn.setAttribute("aria-pressed", String(isDone));
+  if (isDone && allViewed) {
+    doneBtn.disabled = true;
+    doneBtn.title = "组内照片已全部看过";
+  } else {
+    doneBtn.title = isDone ? "点击恢复为待看" : "将这组标为已看，从看片待看收件箱移出";
+    doneBtn.addEventListener("click", () => toggleClusterDone(group, isDone));
+  }
+  const markAll = document.createElement("button");
+  markAll.type = "button";
+  markAll.textContent = group.size > 1 ? "整组不要" : "标不要";
+  markAll.addEventListener("click", () => markWholeCluster(group));
+  head.append(counter, doneBtn, markAll);
+
+  const grid = document.createElement("div");
+  grid.className = "photos";
+  const photos = new Map();
+  group.photos.forEach((photo, index) => {
+    const card = photoCard(group, photo, index);
+    photos.set(photo.id, card);
+    grid.append(card.card);
+  });
+
+  root.append(head, grid);
+  clusterEls.set(group.id, { root, counter, photos });
+  return root;
+}
+
+function renderPhotoCorners(container, photo) {
+  container.textContent = "";
+  if (photo.decision === "drop") {
+    const pill = document.createElement("span");
+    pill.className = "photo-corner-pill is-drop";
+    pill.textContent = "不要";
+    container.append(pill);
+  }
+  if (photo.marks.includes("lock")) {
+    const pill = document.createElement("span");
+    pill.className = "photo-corner-pill is-lock";
+    pill.textContent = "保护";
+    container.append(pill);
+  }
+  if (photo.marks.includes("star")) {
+    const pill = document.createElement("span");
+    pill.className = "photo-corner-pill is-star";
+    pill.textContent = "★";
+    container.append(pill);
+  }
+}
+
+function photoCard(group, photo, index) {
+  const card = document.createElement("figure");
+  card.className = "photo";
+  card.dataset.photo = photo.id;
+  if (photo.decision === "drop") card.classList.add("dropped");
+
+  const image = document.createElement("img");
+  deferThumb(image, thumbUrl(photo.id, GRID_SIZE), state.activeView === "grid");
+  image.alt = "";
+  image.loading = "lazy";
+  const open = document.createElement("button");
+  open.className = "photo-open";
+  open.type = "button";
+  open.setAttribute("aria-label", `查看照片 ${shortName(photo.path)}`);
+  open.append(image);
+  open.addEventListener("click", () => openWorkbench(group, index));
+
+  const corners = document.createElement("div");
+  corners.className = "photo-corners";
+  renderPhotoCorners(corners, photo);
+
+  const label = document.createElement("label");
+  label.className = "photo-drop-toggle";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = photo.decision === "drop";
+  box.addEventListener("change", () => {
+    setFocus(group, index);
+    setPhotoDrop(group, photo, box.checked);
+  });
+  const dropText = document.createElement("span");
+  dropText.textContent = "不要";
+  label.append(box, dropText);
+
+  const markButtons = document.createElement("div");
+  markButtons.className = "photo-marks";
+  const lockBtn = document.createElement("button");
+  lockBtn.type = "button";
+  lockBtn.dataset.kind = "lock";
+  lockBtn.setAttribute("aria-label", "保护");
+  lockBtn.title = `保护不删 (${state.shortcuts.lock.toUpperCase()})`;
+  lockBtn.setAttribute("aria-pressed", String(photo.marks.includes("lock")));
+  lockBtn.innerHTML = `<svg aria-hidden="true"><use href="#icon-lock"/></svg>`;
+  lockBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    setFocus(group, index);
+    togglePhotoMark(photo, "lock", group);
+  });
+  markButtons.append(lockBtn);
+
+  const actions = document.createElement("div");
+  actions.className = "photo-actions";
+  actions.append(label, markButtons);
+  card.append(open, corners, actions);
+  card.addEventListener("click", (event) => {
+    if (label.contains(event.target) || open.contains(event.target)) return;
+    setFocus(group, index);
+  });
+  return { card, box, corners };
+}
+
+// ------------------------------------------------------------------ 看片暗房
+
+function openWorkbench(group, index) {
+  if (state.wbFilter === "unreviewed" && reviewOf(group.id) === "done") {
+    state.wbFilter = "all";
+  }
+  state.wbKeepGroupId = null;
+  state.focus = { groupId: group.id, index: Math.max(0, index) };
+  state.zoom = false;
+  const image = el("wb-img-b");
+  if (image.complete && !image.naturalWidth) delete image.dataset.photo;
+  window.scrollTo({ top: 0, behavior: "instant" });
+  updateFocusRing();
+  setActiveView("review");
+}
+
+function closeWorkbench() {
+  if (state.activeView !== "review") return;
+  state.wbKeepGroupId = null;
+  setActiveView("grid");
+  updateFocusRing(true);
+  const photo = focusedPhoto();
+  const tile = photo && clusterEls.get(state.focus.groupId)?.photos.get(photo.id)?.card;
+  (tile?.querySelector(".photo-open") || el("view-grid")).focus({ preventScroll: true });
+}
+
+function renderWorkbenchFilterBar() {
+  const all = groups();
+  const unreviewedCount = all.filter((g) => reviewOf(g.id) !== "done").length;
+  el("wb-unreviewed-count").textContent = String(unreviewedCount);
+  el("wb-all-count").textContent = String(all.length);
+  el("wb-filter-unreviewed").setAttribute("aria-pressed", String(state.wbFilter === "unreviewed"));
+  el("wb-filter-all").setAttribute("aria-pressed", String(state.wbFilter === "all"));
+}
+
+function renderWorkbench() {
+  if (state.activeView !== "review") return;
+  renderWorkbenchFilterBar();
+  const list = reviewGroups();
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  const hasContent = Boolean(group && photo && list.some((entry) => entry.id === group.id));
+  el("wb-empty").hidden = hasContent;
+  el("wb-slot").hidden = !hasContent;
+  el("wb-strip").hidden = !hasContent;
+  document.querySelector("#workbench .wb-foot").hidden = !hasContent;
+  if (!hasContent) {
+    el("wb-queue").hidden = true;
+    el("wb-info-panel").hidden = true;
+    const allCount = groups().length;
+    el("wb-title").textContent = allCount ? "待看收件箱已清空" : "还没有分组";
+    el("wb-position").textContent = allCount ? `共 ${allCount} 组已全部看完` : "请先执行 cull scan && cull group";
+    el("wb-empty-title").textContent = allCount ? "待看收件箱已清空" : "还没有可看的照片组";
+    el("wb-empty-sub").textContent = allCount
+      ? `共 ${allCount} 组历史照片都看完了；后续追加新图并重扫后会自动出现在这里。`
+      : "请先在目录上执行 cull scan && cull group。";
+    el("wb-show-all").hidden = allCount === 0;
+    el("wb-continue").hidden = true;
+    return;
+  }
+
+  const index = group.photos.findIndex((p) => p.id === photo.id);
+  const position = list.findIndex((entry) => entry.id === group.id);
+  const review = state.session && state.session.review;
+  const counts = (review && review.counts) || { done: 0, total: groups().length };
+  const remaining = Math.max(0, counts.total - counts.done);
+
+  el("wb-title").textContent = `第 ${index + 1} / ${group.size} 张`;
+  el("wb-position").textContent =
+    `第 ${position + 1} / ${list.length} 组` +
+    (remaining > 0 ? ` · 还剩 ${remaining} 组未看` : " · 全部已看完");
+  el("wb-continue").hidden = remaining === 0;
+
+  el("wb-fit").setAttribute("aria-pressed", String(!state.zoom));
+  el("wb-100").setAttribute("aria-pressed", String(state.zoom));
+  el("wb-info-toggle").setAttribute("aria-expanded", String(state.info));
+  el("wb-queue").hidden = !state.queueOpen;
+  el("wb-queue-toggle").setAttribute("aria-expanded", String(state.queueOpen));
+
+  renderQueue(list, group);
+  paintStage(photo);
+  el("wb-cap-b").textContent = shortName(photo.path);
+  renderStrip(list, group, photo);
+  renderWorkbenchCounts(group);
+  renderInfoPanel(photo);
+  el("wb-skip").disabled = position < 0 || position === list.length - 1;
+  el("wb-prev-photo").disabled = position <= 0 && index === 0;
+  el("wb-next-photo").disabled = position === list.length - 1 && index === group.size - 1;
+
+  const drop = photo.decision === "drop";
+  const locked = photo.marks.includes("lock");
+  el("wb-star").setAttribute("aria-pressed", String(photo.marks.includes("star")));
+  el("wb-lock").setAttribute("aria-pressed", String(locked));
+  el("wb-lock").disabled = drop;
+
+  const status = el("wb-photo-state");
+  status.textContent = drop ? "已标不要" : locked ? "已保护"
+    : photo.decision === "keep" ? "已标保留" : "默认保留";
+  status.classList.toggle("is-drop", drop);
+  status.classList.toggle("is-lock", !drop && locked);
+
+  el("wb-drop-label").textContent = drop ? "恢复保留" : "不要";
+  el("wb-drop").classList.toggle("is-drop", drop);
+  el("wb-drop").disabled = !drop && locked;
+}
+
+function paintStage(photo) {
+  const image = el("wb-img-b");
+  const frame = image.parentElement;
+  const source = state.zoom ? `/full/${photo.id}` : `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
+  if (image.dataset.photo !== String(photo.id) || image.dataset.zoom !== String(state.zoom)) {
+    image.src = source;
+    image.dataset.photo = String(photo.id);
+    image.dataset.zoom = String(state.zoom);
+  }
+  image.alt = photo.path;
+  image.classList.toggle("is-zoomed", state.zoom);
+  frame.classList.toggle("is-zoomed", state.zoom);
+  frame.classList.toggle("is-dropped", photo.decision === "drop");
+  if (state.zoom) {
+    if (image.complete) centerFrame(frame);
+    else image.addEventListener("load", () => centerFrame(frame), { once: true });
+  } else {
+    frame.scrollTo(0, 0);
+  }
+  recordDisplayedPhoto();
+}
+
+function centerFrame(frame) {
+  frame.scrollLeft = Math.max((frame.scrollWidth - frame.clientWidth) / 2, 0);
+  frame.scrollTop = Math.max((frame.scrollHeight - frame.clientHeight) / 2, 0);
+}
+
+const queueObserver = typeof IntersectionObserver !== "undefined"
+  ? new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target;
+        if (img.dataset.thumb && !img.getAttribute("src")) img.src = img.dataset.thumb;
+        queueObserver.unobserve(img);
+      }
+    },
+    { root: el("wb-queue"), rootMargin: "200px 0px" },
+  )
+  : null;
+
+function queueStatusParts(group) {
+  const viewed = group.photos.filter((p) => wasViewed(p.id)).length;
+  const dropped = group.photos.filter((p) => p.decision === "drop").length;
+  const locked = group.photos.filter((p) => p.marks.includes("lock")).length;
+  const done = reviewOf(group.id) === "done";
+  const parts = [];
+  if (done) parts.push({ text: "已看完", cls: "is-done" });
+  else if (viewed > 0) parts.push({ text: `已看 ${viewed}/${group.size}`, cls: "" });
+  else parts.push({ text: "未看", cls: "" });
+  if (dropped > 0) parts.push({ text: `不要 ${dropped}`, cls: "is-drop" });
+  if (locked > 0) parts.push({ text: `保护 ${locked}`, cls: "is-lock" });
+  return parts;
+}
+
+function updateQueueItemStatus(group, ref) {
+  const parts = queueStatusParts(group);
+  ref.status.replaceChildren(...parts.map((part) => {
+    const span = document.createElement("span");
+    if (part.cls) span.className = part.cls;
+    span.textContent = part.text;
+    return span;
+  }));
+}
+
+function renderQueue(visible, currentGroup) {
+  const list = el("wb-queue-list");
+  const key = visible.map((g) => g.id).join(",");
+  if (list.dataset.groups !== key) {
+    list.dataset.groups = key;
+    queueEls.clear();
+    if (queueObserver) queueObserver.disconnect();
+    list.replaceChildren(...visible.map((group) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "queue-item";
+      item.dataset.cluster = group.id;
+
+      const thumb = document.createElement("img");
+      thumb.className = "queue-thumb";
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      deferThumb(thumb, thumbUrl(group.photos[0].id, GRID_SIZE), state.queueOpen && !queueObserver);
+      if (queueObserver) queueObserver.observe(thumb);
+
+      const meta = document.createElement("div");
+      meta.className = "queue-meta";
+      const title = document.createElement("div");
+      title.className = "queue-title";
+      const time = document.createElement("span");
+      time.textContent = group.started_at ? group.started_at.slice(5, 16).replace("T", " ") : "未记录时间";
+      const count = document.createElement("span");
+      count.className = "queue-count";
+      count.textContent = group.size > 1 ? `${group.size}张` : "单张";
+      title.append(time, count);
+
+      const status = document.createElement("div");
+      status.className = "queue-status";
+      meta.append(title, status);
+      item.append(thumb, meta);
+
+      item.addEventListener("click", () => {
+        if (state.wbKeepGroupId !== group.id) state.wbKeepGroupId = null;
+        state.focus = { groupId: group.id, index: 0 };
+        renderWorkbench();
+        updateFocusRing();
+        recordFocus();
+      });
+
+      const ref = { item, status };
+      queueEls.set(group.id, ref);
+      updateQueueItemStatus(group, ref);
+      return item;
+    }));
+  }
+  const switchedGroup = list.dataset.current !== String(currentGroup.id);
+  list.dataset.current = String(currentGroup.id);
+  let activeItem = null;
+  for (const group of visible) {
+    const ref = queueEls.get(group.id);
+    if (!ref) continue;
+    const isCurrent = group.id === currentGroup.id;
+    ref.item.classList.toggle("is-current", isCurrent);
+    ref.item.setAttribute("aria-current", String(isCurrent));
+    updateQueueItemStatus(group, ref);
+    if (isCurrent) activeItem = ref.item;
+  }
+  if (state.queueOpen && activeItem && switchedGroup) {
+    activeItem.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function renderStrip(visible, currentGroup, photo) {
+  const strip = el("wb-strip");
+  const pos = visible.findIndex((entry) => entry.id === currentGroup.id);
+  const start = Math.max(0, pos - STRIP_RADIUS);
+  const end = Math.min(visible.length, pos + STRIP_RADIUS + 1);
+  const slice = pos < 0 ? [currentGroup] : visible.slice(start, end);
+  const windowKey = slice.map((g) => `${g.id}:${g.photos.map((p) => p.id).join(".")}`).join("|");
+
+  if (strip.dataset.members !== windowKey) {
+    strip.dataset.members = windowKey;
+    strip.replaceChildren(...slice.map((group) => {
+      const box = document.createElement("div");
+      box.className = "strip-group";
+      box.dataset.cluster = group.id;
+
+      const head = document.createElement("div");
+      head.className = "strip-group-head";
+      const label = document.createElement("span");
+      label.textContent = group.started_at
+        ? `${group.started_at.slice(11, 16)} · ${group.size}张`
+        : `${group.size}张`;
+      const stat = document.createElement("span");
+      stat.className = "strip-group-stat";
+      head.append(label, stat);
+
+      const items = document.createElement("div");
+      items.className = "strip-group-items";
+      for (let index = 0; index < group.photos.length; index++) {
+        const entry = group.photos[index];
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "strip-item";
+        button.dataset.photo = entry.id;
+        button.setAttribute("aria-label", shortName(entry.path));
+        const thumb = document.createElement("img");
+        thumb.src = `/thumbs/${entry.id}?size=${STRIP_SIZE}`;
+        thumb.alt = "";
+        thumb.loading = "lazy";
+        const flags = document.createElement("span");
+        flags.className = "strip-flags";
+        button.append(thumb, flags);
+        button.addEventListener("click", () => {
+          if (state.wbKeepGroupId !== group.id) state.wbKeepGroupId = null;
+          state.focus = { groupId: group.id, index };
+          renderWorkbench();
+          updateFocusRing();
+          recordFocus();
+        });
+        items.append(button);
+      }
+      box.append(head, items);
+      return box;
+    }));
+  }
+
+  let current = null;
+  for (let gi = 0; gi < slice.length; gi++) {
+    const group = slice[gi];
+    const box = strip.children[gi];
+    const isCurrentGroup = group.id === currentGroup.id;
+    box.classList.toggle("is-current-group", isCurrentGroup);
+    const stat = box.querySelector(".strip-group-stat");
+    const dropped = group.photos.filter((p) => p.decision === "drop").length;
+    const done = reviewOf(group.id) === "done";
+    if (dropped > 0) {
+      stat.className = "strip-group-stat strip-group-drop";
+      stat.textContent = `· 丢${dropped}`;
+    } else if (done) {
+      stat.className = "strip-group-stat strip-group-done";
+      stat.textContent = "· ✓";
+    } else {
+      stat.className = "strip-group-stat";
+      stat.textContent = "";
+    }
+    const buttons = box.querySelectorAll(".strip-item");
+    group.photos.forEach((entry, index) => {
+      const button = buttons[index];
+      const active = isCurrentGroup && entry.id === photo.id;
+      if (active) current = button;
+      button.classList.toggle("is-current", active);
+      button.setAttribute("aria-current", String(active));
+      button.classList.toggle("is-drop", entry.decision === "drop");
+      button.classList.toggle("is-lock", entry.marks.includes("lock"));
+      button.classList.toggle("is-star", entry.marks.includes("star"));
+      button.lastElementChild.textContent = [
+        entry.decision === "drop" ? "✕" : "",
+        entry.marks.includes("star") ? "★" : "",
+        entry.marks.includes("lock") ? "🔒" : "",
+      ].join("");
+    });
+  }
+  if (!current) return;
+  const bounds = strip.getBoundingClientRect();
+  const card = current.getBoundingClientRect();
+  const delta = (card.left + card.width / 2) - (bounds.left + bounds.width / 2);
+  if (Math.abs(delta) > 8) strip.scrollBy({ left: delta, behavior: "instant" });
+}
+
+function renderWorkbenchCounts(group) {
+  const dropped = group.photos.filter((p) => p.decision === "drop").length;
+  const status = reviewOf(group.id);
+  const viewed = group.photos.filter((photo) => wasViewed(photo.id)).length;
+  const label = status === "done" ? "本组已看完" : `本组已看 ${viewed}/${group.size}`;
+  el("wb-counts").textContent =
+    `${label} · 留 ${group.size - dropped} / 不要 ${dropped}`;
+  el("wb-counts").dataset.reviewed = String(status === "done");
+}
+
+function renderGroupFeedback(group) {
+  const panel = el("wb-feedback");
+  const current = document.activeElement?.dataset.feedback;
+  panel.replaceChildren(...Object.entries(GROUP_FEEDBACK).map(([kind, label]) => {
+    const active = group.feedback.includes(kind);
+    const stale = group.feedback_stale.includes(kind);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.feedback = kind;
+    button.textContent = label;
+    button.setAttribute("aria-pressed", String(active || stale));
+    button.classList.toggle("is-stale", stale);
+    button.disabled = kind === "mismerge" && group.size < 2;
+    if (stale) button.title = "旧反馈已失效，点击确认当前分组";
+    button.onclick = async () => {
+      button.disabled = true;
+      const route = `/api/groups/${group.id}/feedback`;
+      try {
+        await (active ? api(`${route}?kind=${kind}`, { method: "DELETE" }) : api(route, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind }),
+        }));
+        await refresh();
+      } catch (error) {
+        showRequestError(error);
+        button.disabled = false;
+      }
+    };
+    return button;
+  }));
+  if (current) panel.querySelector(`[data-feedback="${current}"]`)?.focus();
+}
+
+function renderInfoPanel(photo) {
+  const panel = el("wb-info-panel");
+  panel.hidden = !state.info;
+  const feedback = el("wb-feedback");
+  feedback.hidden = !CALIBRATE;
+  const list = el("wb-signals");
+  const note = el("wb-note");
+  if (!state.info) return;
+  if (CALIBRATE) renderGroupFeedback(focusedGroup());
+
+  const body = el("wb-info-body");
+  body.textContent = "";
+
+  const resText = photo.width && photo.height ? `${photo.width} × ${photo.height}` : "—";
+  const mpText = photo.width && photo.height
+    ? `${((photo.width * photo.height) / 1e6).toFixed(1)} MP`
+    : "—";
+  const timeShort = photo.taken_local ? photo.taken_local.slice(11, 19) : "—";
+  const dateShort = photo.taken_local ? photo.taken_local.slice(0, 10) : "未记录";
+  const deviceText = shortDevice(photo.device_key);
+
+  const specsWrap = document.createElement("div");
+  const specsTitle = document.createElement("div");
+  specsTitle.className = "exif-section-title";
+  specsTitle.textContent = "拍摄参数";
+  const exifGrid = document.createElement("div");
+  exifGrid.className = "exif-grid";
+  for (const [label, value] of [
+    ["分辨率", resText],
+    ["像素", mpText],
+    ["拍摄时刻", timeShort],
+    ["日期", dateShort],
+  ]) {
+    const cell = document.createElement("div");
+    cell.className = "exif-cell";
+    const lbl = document.createElement("div");
+    lbl.className = "exif-label";
+    lbl.textContent = label;
+    const val = document.createElement("div");
+    val.className = "exif-val";
+    val.textContent = value;
+    val.title = value;
+    cell.append(lbl, val);
+    exifGrid.append(cell);
+  }
+  specsWrap.append(specsTitle, exifGrid);
+
+  const fileWrap = document.createElement("div");
+  const fileTitle = document.createElement("div");
+  fileTitle.className = "exif-section-title";
+  fileTitle.textContent = "设备与文件";
+  const kvList = document.createElement("div");
+  kvList.className = "info-kv-list";
+  const kvItems = [
+    ["文件名", shortName(photo.path), false],
+    ["设备", deviceText, false],
+    ["拍摄时间", formatTime(photo.taken_local), false],
+  ];
+  if (CALIBRATE || photo.taken_offset) {
+    kvItems.push(["时区", zoneLabel(photo.taken_offset), false]);
+  }
+  kvItems.push(["路径", photo.path, true]);
+  for (const [k, v, isPath] of kvItems) {
+    const row = document.createElement("div");
+    row.className = "info-kv";
+    const keyEl = document.createElement("span");
+    keyEl.className = "info-kv-key";
+    keyEl.textContent = k;
+    const valEl = document.createElement("span");
+    valEl.className = isPath ? "info-kv-val is-path" : "info-kv-val";
+    valEl.textContent = v;
+    valEl.title = v;
+    row.append(keyEl, valEl);
+    kvList.append(row);
+  }
+  fileWrap.append(fileTitle, kvList);
+  body.append(specsWrap, fileWrap);
+
+  list.hidden = !CALIBRATE;
+  list.textContent = "";
+  if (!CALIBRATE) {
+    note.hidden = true;
+    return;
+  }
+  const signals = state.session && state.session.signals;
+  if (!signals) {
+    note.hidden = false;
+    note.textContent = "还没算过信号：先跑 cull rate";
+    return;
+  }
+  note.hidden = true;
+  for (const flag of photo.signals) list.append(signalRow(photo, flag));
+}
+
+function signalRow(photo, flag) {
+  const item = document.createElement("li");
+  item.className = "signal";
+  item.dataset.signal = flag.signal;
+  const label = SIGNAL_LABELS[flag.signal] || { icon: "•", name: flag.signal };
+
+  const top = document.createElement("div");
+  top.className = "signal-top";
+  const icon = document.createElement("span");
+  icon.className = "icon";
+  icon.textContent = label.icon;
+  icon.title = flag.tag;
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = label.name;
+  const value = document.createElement("span");
+  value.className = "value";
+  value.textContent = flag.signal === "sharpness"
+    ? flag.value.toFixed(1) : `${flag.value.toFixed(1)}%`;
+  top.append(icon, name, value);
+  if (CALIBRATE && state.diagnostic) {
+    const votes = document.createElement("span");
+    votes.className = "signal-votes";
+    votes.append(
+      voteButton(photo, flag, "agree", "✓", "同意", false),
+      voteButton(photo, flag, "disagree", "✗", "不同意", true),
+    );
+    top.append(votes);
+  }
+
+  const track = document.createElement("div");
+  track.className = "meter-track";
+  const fill = document.createElement("div");
+  fill.className = "meter-fill";
+  const pct = flag.signal === "sharpness"
+    ? Math.max(8, Math.min(100, (flag.value / 1000) * 100))
+    : Math.max(8, Math.min(100, flag.value));
+  fill.style.width = `${pct.toFixed(1)}%`;
+  track.append(fill);
+
+  item.append(top, track);
+  return item;
+}
+
+function voteButton(photo, flag, verdict, symbol, label, deny) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = symbol;
+  button.dataset.verdict = verdict;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(flag.verdict === verdict));
+  if (deny) button.classList.add("deny");
+  button.addEventListener("click", () => setVerdict(photo, flag, verdict));
+  return button;
+}
+
+async function setVerdict(photo, flag, verdict) {
+  showStatus("");
+  try {
+    if (flag.verdict === verdict) {
+      await api(`/api/signals/${photo.id}/verdict?signal=${flag.signal}`, { method: "DELETE" });
+    } else {
+      await api(`/api/signals/${photo.id}/verdict`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signal: flag.signal, verdict }),
+      });
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+  await refresh();
+}
+
+// ------------------------------------------------------------------ 日期侧栏
+
+function renderSidebar() {
+  const list = el("day-list");
+  list.textContent = "";
+  for (const [day, entries] of groupsByDay()) {
+    const row = document.createElement("li");
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "day-link";
+    const name = document.createElement("span");
+    name.className = "day-name";
+    name.textContent = dayLabel(day);
+    const stat = document.createElement("span");
+    stat.className = "day-stat";
+    stat.textContent = dayStats(entries);
+    item.append(name, stat);
+    item.addEventListener("click", () => scrollToDay(day));
+    row.append(item);
+    list.append(row);
+    const ref = dayEls.get(day);
+    if (ref) ref.link = item;
+  }
+}
+
+function updateDayStats() {
+  for (const [day, entries] of groupsByDay()) {
+    const ref = dayEls.get(day);
+    if (!ref) continue;
+    const text = dayStats(entries);
+    const linkStat = ref.link && ref.link.querySelector(".day-stat");
+    if (linkStat) linkStat.textContent = text;
+    const headerStat = ref.section.querySelector("h2 .day-stat");
+    if (headerStat) headerStat.textContent = text;
+  }
+}
+
+function scrollToDay(day) {
+  const ref = dayEls.get(day);
+  if (ref) ref.section.scrollIntoView({ block: "start" });
+}
+
+let scrollScheduled = false;
+function updateActiveDay() {
+  if (state.activeView !== "grid") return;
+  const header = document.querySelector("#grid-view .view-head");
+  const toastBottom = toastStack ? toastStack.getBoundingClientRect().bottom : 0;
+  const top = Math.max(toastBottom, header ? header.getBoundingClientRect().bottom : 0);
+  let active = null;
+  for (const [day, ref] of dayEls) {
+    const rect = ref.section.getBoundingClientRect();
+    if (rect.top <= top && rect.bottom > top) {
+      active = day;
+      break;
+    }
+  }
+  if (active === null) {
+    for (const [day, ref] of dayEls) {
+      if (ref.section.getBoundingClientRect().bottom > top) {
+        active = day;
+        break;
+      }
+    }
+  }
+  for (const [day, ref] of dayEls) {
+    if (ref.link) ref.link.classList.toggle("active", day === active);
+  }
+}
+
+window.addEventListener(
+  "scroll",
+  () => {
+    if (scrollScheduled) return;
+    scrollScheduled = true;
+    requestAnimationFrame(() => {
+      scrollScheduled = false;
+      updateActiveDay();
+    });
+  },
+  { passive: true },
+);
+
+// ------------------------------------------------------------------ 标记操作
+
+function showStatus(message) {
+  el("status").textContent = message;
+  el("status").hidden = !message;
+}
+
+function showRequestError(error) {
+  showStatus(error.message);
+  if (error.status !== 409) console.error(error);
+}
+
+async function togglePhotoMark(photo, kind, group) {
+  showStatus("");
+  const turningOn = !photo.marks.includes(kind);
+  try {
+    if (!turningOn) {
+      await api(`/api/marks/${photo.id}?kind=${kind}`, { method: "DELETE" });
+    } else {
+      await api("/api/marks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ photo_id: photo.id, kind }),
+      });
+    }
+    record("mark", {
+      clusterId: group ? group.id : null,
+      photoId: photo.id,
+      payload: { kind, on: turningOn },
+    });
+    if (state.activeView === "review") {
+      if (kind === "lock") showHud(turningOn ? "已保护" : "已取消保护", turningOn ? "lock" : "muted");
+      else if (kind === "star") showHud(turningOn ? "已加星标" : "已取消星标", turningOn ? "lock" : "muted");
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+  await refresh();
+}
+
+async function toggleFocusedMark(kind) {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  if (photo) await togglePhotoMark(photo, kind, group);
+}
+
+async function setPhotoDrop(group, photo, drop) {
+  showStatus("");
+  try {
+    if (drop) {
+      await api("/api/decisions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ photo_id: photo.id, action: "drop" }),
+      });
+    } else {
+      await api(`/api/decisions/${photo.id}`, { method: "DELETE" });
+    }
+  } catch (error) {
+    showRequestError(error);
+    await refresh();
+    return;
+  }
+  record("mark", {
+    clusterId: group.id,
+    photoId: photo.id,
+    payload: { kind: "drop", on: drop },
+  });
+  photo.decision = drop ? "drop" : null;
+  group.decided = group.photos.filter((p) => p.decision !== null || p.marks.length).length;
+  const ref = clusterEls.get(group.id);
+  if (ref) {
+    const item = ref.photos.get(photo.id);
+    if (item) {
+      item.box.checked = drop;
+      item.card.classList.toggle("dropped", drop);
+      if (item.corners) renderPhotoCorners(item.corners, photo);
+    }
+    ref.counter.textContent = `已标 ${group.decided}/${group.size}`;
+  }
+  if (state.activeView === "review") {
+    showHud(drop ? "已标不要" : "已恢复保留", drop ? "drop" : "done");
+  }
+  renderProgress();
+  updateDayStats();
+  updateFocusRing();
+  renderWorkbench();
+  if (state.onlyUndone || state.onlyStarred) await refresh();
+}
+
+async function toggleClusterDone(group, isDone) {
+  showStatus("");
+  try {
+    if (isDone) {
+      await api(`/api/groups/${group.id}/review`, { method: "DELETE" });
+    } else {
+      await api(`/api/groups/${group.id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "done" }),
+      });
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+  await refresh();
+}
+
+async function markDayDone(day, unviewedGroups) {
+  showStatus("");
+  try {
+    for (const group of unviewedGroups) {
+      await api(`/api/groups/${group.id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "done" }),
+      });
+    }
+    showStatus(`已将 ${dayLabel(day)} 共 ${unviewedGroups.length} 组标为已看`);
+  } catch (error) {
+    showRequestError(error);
+  }
+  await refresh();
+}
+
+async function markWholeCluster(group) {
+  showStatus("");
+  try {
+    const response = await api("/api/decisions/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_id: group.id }),
+    });
+    record("mark", {
+      clusterId: group.id,
+      payload: {
+        kind: "drop",
+        on: true,
+        scope: "batch",
+        batch_id: response.batch.id,
+        requested: response.batch.requested,
+        applied: response.batch.applied,
+        skipped_locked: response.batch.skipped_locked,
+        skipped_already: response.batch.skipped_already,
+      },
+    });
+    state.batch = response.batch;
+    showBatchBar();
+  } catch (error) {
+    showRequestError(error);
+  }
+  await refresh();
+}
+
+function showBatchBar() {
+  const batch = state.batch;
+  const bar = el("batch-bar");
+  if (!batch) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const skipped = [];
+  if (batch.skipped_locked) skipped.push(`已跳过 ${batch.skipped_locked} 张受保护照片`);
+  if (batch.skipped_already) skipped.push(`${batch.skipped_already} 张原本已标不要`);
+  el("batch-text").textContent =
+    `已将 ${batch.applied} 张标为不要` + (skipped.length ? `（${skipped.join(" · ")}）` : "");
+}
+
+async function undoSingleBatch() {
+  const batch = state.batch;
+  if (!batch) return;
+  try {
+    const response = await api(`/api/decisions/batch/${batch.id}`, { method: "DELETE" });
+    record("mark", {
+      payload: {
+        kind: "drop",
+        on: false,
+        scope: "batch",
+        batch_id: batch.id,
+        undone: response.batch.undone,
+        kept: response.batch.kept,
+      },
+    });
+    showStatus(
+      response.batch.kept > 0
+        ? `已撤销 ${response.batch.undone} 张；另外 ${response.batch.kept} 张之后被手动改过，保持原样`
+        : `已撤销这一批（${response.batch.undone} 张）`
+    );
+  } catch (error) {
+    showRequestError(error);
+  }
+  state.batch = null;
+  showBatchBar();
+  await refresh();
+}
+
+async function toggleFocused() {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  if (!group || !photo) return;
+  await setPhotoDrop(group, photo, photo.decision !== "drop");
+}
+
+function findPhoto(group, photoId) {
+  return group.photos.find((photo) => photo.id === photoId) || null;
+}
+
+// ------------------------------------------------------------------ 焦点与键盘
+
+function setFocus(group, index) {
+  state.focus = { groupId: group.id, index };
+  updateFocusRing();
+  if (state.activeView === "review") renderWorkbench();
+  recordFocus();
+}
+
+function recordFocus() {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  if (!group || !photo) return;
+  record("focus", { clusterId: group.id, photoId: photo.id });
+}
+
+function revealGridPhoto(card) {
+  const header = document.querySelector("#grid-view .view-head");
+  const toastBottom = toastStack ? toastStack.getBoundingClientRect().bottom : 0;
+  const headerBottom = Math.max(toastBottom, header ? header.getBoundingClientRect().bottom : 0);
+  const dayTitle = card.closest(".day")?.firstElementChild;
+  const top = headerBottom + (dayTitle ? dayTitle.getBoundingClientRect().height : 0);
+  const bottom = document.documentElement.clientHeight;
+  let rect = card.getBoundingClientRect();
+  if (rect.height > bottom - top) rect = card.querySelector("img").getBoundingClientRect();
+  const delta = rect.top < top || rect.height > bottom - top
+    ? rect.top - top : Math.max(0, rect.bottom - bottom);
+  if (delta) window.scrollBy({ top: delta, behavior: "instant" });
+}
+
+function updateFocusRing(ensureVisible = false) {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  for (const [groupId, ref] of clusterEls) {
+    ref.root.classList.toggle("focused", Boolean(group) && groupId === group.id);
+    for (const [photoId, item] of ref.photos) {
+      const focused = Boolean(photo) && photoId === photo.id;
+      item.card.classList.toggle("focused", focused);
+      if (focused && ensureVisible && state.activeView === "grid") revealGridPhoto(item.card);
+    }
+  }
+}
+
+function moveFocus(step) {
+  const group = focusedGroup();
+  if (!group) return;
+  const next = state.focus.index + step;
+  if (next >= 0 && next < group.photos.length) {
+    state.focus.index = next;
+    if (state.activeView === "review") renderWorkbench();
+    updateFocusRing(true);
+    recordFocus();
+    return;
+  }
+  const list = activeList();
+  const position = list.findIndex((entry) => entry.id === group.id);
+  const target = position < 0 ? null : list[position + step];
+  if (!target || !target.photos.length) return;
+  if (state.activeView === "review" && state.wbKeepGroupId !== target.id) {
+    state.wbKeepGroupId = null;
+  }
+  state.focus = {
+    groupId: target.id,
+    index: step > 0 ? 0 : target.photos.length - 1,
+  };
+  if (state.activeView === "review") {
+    renderWorkbench();
+  } else {
+    updateFocusRing(true);
+  }
+  recordFocus();
+}
+
+function moveCluster(step) {
+  const list = activeList();
+  if (!list.length) return;
+  const current = state.focus ? list.findIndex((g) => g.id === state.focus.groupId) : -1;
+  const next = Math.max(0, Math.min(list.length - 1, current + step));
+  const group = list[next];
+  if (next === current) return;
+  if (state.activeView === "review" && state.wbKeepGroupId !== group.id) {
+    state.wbKeepGroupId = null;
+  }
+  state.focus = { groupId: group.id, index: 0 };
+  if (state.activeView === "review") renderWorkbench();
+  else updateFocusRing(true);
+  recordFocus();
+}
+
+// ------------------------------------------------------------------ 格式化
+
+function formatTime(value) {
+  return value ? value.replace("T", " ") : "未记录时间";
+}
+
+function shortName(path) {
+  return path.split("/").slice(-1)[0];
+}
+
+function shortDevice(key) {
+  if (!key) return "设备未知";
+  return key.split("|").filter(Boolean).join(" · ");
+}
+
+function zoneLabel(offset) {
+  return offset ? `时区 ${offset}` : "时区未知";
+}
+
+// ------------------------------------------------------------------ 事件
+
+document.addEventListener("keydown", async (event) => {
+  if (state.listeningShortcut) {
+    event.preventDefault();
+    const target = state.listeningShortcut;
+    if (event.key === "Escape") {
+      state.listeningShortcut = null;
+      syncShortcutUI();
+      return;
+    }
+    if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+    const key = event.key.toLowerCase();
+    const note = el("shortcut-note");
+    if (event.ctrlKey || event.metaKey || event.altKey || key.length !== 1 || RESERVED_SHORTCUT_KEYS.has(key)) {
+      note.hidden = false;
+      note.textContent = "请按单个普通字母或数字键（方向键、回车、Delete 与组合键不可覆盖）";
+      return;
+    }
+    const previous = state.shortcuts[target];
+    for (const [kind, bound] of Object.entries(state.shortcuts)) {
+      if (kind !== target && bound === key) state.shortcuts[kind] = previous;
+    }
+    state.shortcuts[target] = key;
+    saveShortcuts(state.shortcuts);
+    state.listeningShortcut = null;
+    syncShortcutUI();
+    note.hidden = false;
+    note.textContent = `已更新快捷键为 ${key.toUpperCase()}`;
+    return;
+  }
+
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (state.activeView === "trash" || state.activeView === "library") {
+    if (event.key === "Escape") {
+      if (state.activeView === "trash" && !el("purge-modal").hidden) {
+        el("purge-modal").hidden = true;
+      } else {
+        setActiveView("review");
+      }
+    }
+    return;
+  }
+  const tag = event.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (state.activeView === "review" && !event.shiftKey) {
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      moveFocus(1);
+      return;
+    }
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveFocus(-1);
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveCluster(1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveCluster(-1);
+      return;
+    }
+  }
+  if (event.key === "Escape") {
+    if (state.zoom) {
+      setZoom(false);
+      return;
+    }
+    if (state.activeView === "review") closeWorkbench();
+    return;
+  }
+  if (event.key === "Enter") {
+    if (tag === "BUTTON") return;
+    event.preventDefault();
+    if (state.activeView === "review") {
+      setZoom(!state.zoom);
+    } else {
+      const group = focusedGroup();
+      if (group) openWorkbench(group, state.focus.index);
+    }
+    return;
+  }
+  if (state.activeView !== "review") return;
+  if (event.key === "Backspace" || event.key === "Delete") {
+    event.preventDefault();
+    await toggleFocused();
+    return;
+  }
+  const key = event.key.toLowerCase();
+  if (key === state.shortcuts.drop) await toggleFocused();
+  else if (key === state.shortcuts.lock) await toggleFocusedMark("lock");
+  else if (key === state.shortcuts.star) await toggleFocusedMark("star");
+  else if (key === "q") {
+    state.queueOpen = !state.queueOpen;
+    renderWorkbench();
+  } else if (key === "i") {
+    state.info = !state.info;
+    renderWorkbench();
+  }
+});
+
+function setZoom(zoom) {
+  const changed = state.zoom !== zoom;
+  state.zoom = zoom;
+  renderWorkbench();
+  if (changed && state.activeView === "review") {
+    showHud(zoom ? "100% 原图像素" : "适屏显示", zoom ? "lock" : "muted");
+  }
+}
+
+el("wb-fit").addEventListener("click", () => setZoom(false));
+el("wb-100").addEventListener("click", () => setZoom(true));
+el("wb-info-toggle").addEventListener("click", () => {
+  state.info = !state.info;
+  renderWorkbench();
+});
+el("wb-queue-toggle").addEventListener("click", () => {
+  state.queueOpen = !state.queueOpen;
+  renderWorkbench();
+});
+el("wb-img-b").addEventListener("load", recordDisplayedPhoto);
+document.addEventListener("visibilitychange", recordDisplayedPhoto);
+
+el("wb-continue").addEventListener("click", () => continueFromNextUnreviewed());
+el("wrapup-continue").addEventListener("click", () => continueFromNextUnreviewed());
+el("wrapup-resume").addEventListener("click", () => {
+  if (goToResume()) {
+    openWorkbench(focusedGroup(), state.focus.index);
+  }
+});
+el("wrapup-copy").addEventListener("click", () => copyDroppedList());
+el("wrapup-purge").addEventListener("click", () => openPurgeModal());
+el("purge-modal-cancel").addEventListener("click", () => {
+  el("purge-modal").hidden = true;
+});
+el("purge-modal-confirm").addEventListener("click", () => confirmPurge());
+
+// 100% 时拖动平移
+{
+  const frame = el("wb-img-b").parentElement;
+  let dragging = false;
+  let originX = 0;
+  let originY = 0;
+  let startLeft = 0;
+  let startTop = 0;
+  frame.addEventListener("pointerdown", (event) => {
+    if (!state.zoom) return;
+    dragging = true;
+    originX = event.clientX;
+    originY = event.clientY;
+    startLeft = frame.scrollLeft;
+    startTop = frame.scrollTop;
+    frame.setPointerCapture(event.pointerId);
+    frame.classList.add("is-panning");
+  });
+  frame.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    frame.scrollLeft = startLeft - (event.clientX - originX);
+    frame.scrollTop = startTop - (event.clientY - originY);
+  });
+  frame.addEventListener("pointerup", (event) => {
+    dragging = false;
+    frame.releasePointerCapture(event.pointerId);
+    frame.classList.remove("is-panning");
+  });
+}
+
+function applyGridFilterChange() {
+  const visible = visibleGroups();
+  if (!state.focus || !visible.some((g) => g.id === state.focus.groupId)) {
+    state.focus = visible[0] ? { groupId: visible[0].id, index: 0 } : null;
+  }
+  renderTimeline();
+  renderSidebar();
+  updateFocusRing();
+  updateActiveDay();
+}
+
+el("only-unviewed").addEventListener("change", (event) => {
+  state.onlyUnviewed = event.target.checked;
+  record("filter", { payload: { name: "only-unviewed", on: event.target.checked } });
+  applyGridFilterChange();
+});
+
+el("only-undone").addEventListener("change", (event) => {
+  state.onlyUndone = event.target.checked;
+  record("filter", { payload: { name: "only-undone", on: event.target.checked } });
+  applyGridFilterChange();
+});
+
+el("only-starred").addEventListener("change", async (event) => {
+  state.onlyStarred = event.target.checked;
+  record("filter", { payload: { name: "only-starred", on: event.target.checked } });
+  await refresh();
+});
+
+el("only-flagged").addEventListener("change", async (event) => {
+  state.onlyFlagged = event.target.checked;
+  record("filter", { payload: { name: "only-flagged", on: event.target.checked } });
+  await refresh();
+});
+
+el("diagnostic").addEventListener("change", (event) => {
+  state.diagnostic = event.target.checked;
+  record("diagnostic", { payload: { on: state.diagnostic } });
+  renderAgreement();
+  renderWorkbench();
+});
+
+el("done-review").addEventListener("click", () => setActiveView("trash"));
+el("done-dismiss").addEventListener("click", () => {
+  state.doneDismissed = true;
+  renderProgress();
+});
+
+el("batch-undo").addEventListener("click", () => undoSingleBatch());
+el("batch-dismiss").addEventListener("click", () => {
+  state.batch = null;
+  showBatchBar();
+});
+
+el("view-review").addEventListener("click", () => setActiveView("review"));
+el("view-grid").addEventListener("click", () => setActiveView("grid"));
+el("nav-trash").addEventListener("click", () => setActiveView("trash"));
+el("nav-library").addEventListener("click", () => setActiveView("library"));
+el("theme-toggle").addEventListener("click", () => {
+  const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  applyTheme(current === "light" ? "dark" : "light", true);
+});
+applyTheme(loadTheme(), false);
+
+el("wb-filter-unreviewed").addEventListener("click", () => setWorkbenchFilter("unreviewed"));
+el("wb-filter-all").addEventListener("click", () => setWorkbenchFilter("all"));
+el("wb-show-all").addEventListener("click", () => setWorkbenchFilter("all"));
+el("wb-empty-grid").addEventListener("click", () => setActiveView("grid"));
+
+el("wb-prev-photo").addEventListener("click", () => moveFocus(-1));
+el("wb-next-photo").addEventListener("click", () => moveFocus(1));
+el("wb-drop").addEventListener("click", toggleFocused);
+el("wb-star").addEventListener("click", () => toggleFocusedMark("star"));
+el("wb-lock").addEventListener("click", () => toggleFocusedMark("lock"));
+el("wb-skip").addEventListener("click", () => moveCluster(1));
+
+for (const button of document.querySelectorAll("#shortcut-list .shortcut-key")) {
+  button.addEventListener("click", () => {
+    const kind = button.dataset.shortcut;
+    state.listeningShortcut = state.listeningShortcut === kind ? null : kind;
+    el("shortcut-note").hidden = true;
+    syncShortcutUI();
+  });
+}
+el("shortcut-reset").addEventListener("click", () => {
+  state.shortcuts = { ...DEFAULT_SHORTCUTS };
+  saveShortcuts(state.shortcuts);
+  state.listeningShortcut = null;
+  syncShortcutUI();
+  el("shortcut-note").hidden = false;
+  el("shortcut-note").textContent = "已恢复默认快捷键（不要 C · 保护 A · 星标 S）";
+});
+
+record("session_start");
+refresh();

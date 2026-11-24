@@ -1,0 +1,1240 @@
+"""SQLite 存储：表结构、版本迁移与连接。
+
+所有 DDL 只在这一个文件里写，其它模块一律通过 SQL 访问 —— 表结构改一次
+就够改一处，也不会出现"某个模块自己建了一张影子表"。
+
+M1 起引入 ``PRAGMA user_version`` 迁移：M0 的库没有版本号（=0），而
+``CREATE TABLE IF NOT EXISTS`` 只会建表、不会补列。没有迁移机制时，加列的
+结果是"旧库静默缺列"。规则只有一条：**迁移只能前进，不可回退**。
+
+版本 1 = M0 的三张表（photo / scan_skip / decision）；
+版本 2 = M1：photo 的时间与设备列、photo_group / group_member（切簇结果）、
+scan_run（一次扫描的计数，页面抬头要读它）。
+
+版本 3 = M1 审查页：group_run（一次切簇的参数，页面必须说实话地显示
+"窗口 10s 是展示默认值，不是标定值"）。
+
+版本 4 = M2-0：photo_mark（星标 / 锁定，与决策独立）。
+
+版本 5 = M2-1：score / rate_run / signal_verdict / photo_hash（瑕疵信号与表态）。
+``rate_run.cutoffs`` 是切点的唯一来源，``score`` 只存数值不存标签。
+
+版本 6 = M2.5：trial_event（试用轨迹：人做了什么、在哪里停住、写了什么备注）。
+
+版本 7 = M2.6：mark_batch / mark_batch_item（批量标不要的批次身份，撤销只回放该批）。
+
+版本 8 = M2.6：group_review（旧组级复核状态，与照片决定分开）。
+版本 9 = M2.6：photo_view（审片大图成功显示过的照片，与照片决定分开）。
+版本 10 = M2-2：group_feedback（分组反馈与写反馈时的成员快照）。
+版本 11 = 增量重扫感知：photo.missing_at（盘上消失软标记）、scan_run.missing、mark_batch_review。
+版本 12 = 第二阶段：quarantine_batch / quarantine_item（安全隔离移出与按批放回台账）。
+
+``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
+web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, replace
+from itertools import pairwise
+from pathlib import Path
+
+from cull import signals
+from cull.cluster import TakenAt
+
+_BASELINE_VERSION = 1
+
+# M0 的形状。旧库上重放是空操作（IF NOT EXISTS），新库上它就是地基。
+_BASELINE_DDL = """
+CREATE TABLE IF NOT EXISTS photo (
+    id           INTEGER PRIMARY KEY,
+    path         TEXT    NOT NULL UNIQUE,
+    size         INTEGER NOT NULL,
+    mtime_ns     INTEGER NOT NULL,
+    content_hash TEXT    NOT NULL,
+    indexed_at   TEXT    NOT NULL
+);
+
+-- 跳过记账：同一个路径只有一行，重复扫描只累加 times_seen，
+-- 免得"跳过"这份事实把库撑大、也让第二次 scan 的输出保持可比。
+CREATE TABLE IF NOT EXISTS scan_skip (
+    path          TEXT    PRIMARY KEY,
+    reason        TEXT    NOT NULL,
+    detail        TEXT,
+    first_seen_at TEXT    NOT NULL,
+    last_seen_at  TEXT    NOT NULL,
+    times_seen    INTEGER NOT NULL
+);
+
+-- 只记标记，不落任何文件系统动作（P2：永不真删）。
+-- undone_at：撤销就地打戳（NULL = 仍然有效）。M0 不需要"指向撤销记录"的指针：
+-- 一次撤销之后就回到"未决策"，没有"再撤销撤销"这回事。
+CREATE TABLE IF NOT EXISTS decision (
+    id        INTEGER PRIMARY KEY,
+    photo_id  INTEGER NOT NULL REFERENCES photo(id),
+    action    TEXT    NOT NULL CHECK (action IN ('keep', 'drop')),
+    at        TEXT    NOT NULL,
+    undone_at TEXT
+);
+"""
+
+# M1：时间三列 + 亚秒位 + 设备键 + 尺寸；metadata_extracted 是复用判据的第四维，
+# 否则 M0 的旧行会被 (size, mtime_ns) 假复用成"永远没有 EXIF"。
+_M1_DDL = """
+ALTER TABLE photo ADD COLUMN width INTEGER;
+ALTER TABLE photo ADD COLUMN height INTEGER;
+ALTER TABLE photo ADD COLUMN device_key TEXT;
+ALTER TABLE photo ADD COLUMN taken_local TEXT;
+ALTER TABLE photo ADD COLUMN taken_offset TEXT;
+ALTER TABLE photo ADD COLUMN taken_at_utc TEXT;
+ALTER TABLE photo ADD COLUMN subsec TEXT;
+ALTER TABLE photo ADD COLUMN subsec_known INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photo ADD COLUMN metadata_extracted INTEGER NOT NULL DEFAULT 0;
+
+-- 切簇结果。整表重建（见 group.py），所以这里只需要"哪张照片属于哪一簇"。
+-- 簇的跨度/间隔/设备从成员行派生，不落列：派生值一旦落库就会和成员分叉。
+CREATE TABLE IF NOT EXISTS photo_group (
+    id     INTEGER PRIMARY KEY,
+    reason TEXT    NOT NULL CHECK (reason IN ('time-window', 'no-time'))
+);
+
+CREATE TABLE IF NOT EXISTS group_member (
+    group_id INTEGER NOT NULL REFERENCES photo_group(id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL UNIQUE REFERENCES photo(id),
+    PRIMARY KEY (group_id, photo_id)
+);
+
+-- 每次 scan 一行。页面抬头要显示 excluded 计数，而 review 不做枚举，
+-- 所以这份事实必须由 scan 落库，不能现场重算。
+CREATE TABLE IF NOT EXISTS scan_run (
+    id         INTEGER PRIMARY KEY,
+    folder     TEXT    NOT NULL,
+    scanned_at TEXT    NOT NULL,
+    photos     INTEGER NOT NULL,
+    hashed     INTEGER NOT NULL,
+    unchanged  INTEGER NOT NULL,
+    skipped    INTEGER NOT NULL,
+    videos     INTEGER NOT NULL,
+    png        INTEGER NOT NULL,
+    raw        INTEGER NOT NULL,
+    sidecars   INTEGER NOT NULL
+);
+"""
+
+_M2_DDL = """
+CREATE TABLE IF NOT EXISTS group_run (
+    id         INTEGER PRIMARY KEY,
+    grouped_at TEXT    NOT NULL,
+    window_s   INTEGER NOT NULL,
+    max_span_s INTEGER NOT NULL,
+    clusters   INTEGER NOT NULL,
+    photos     INTEGER NOT NULL,
+    no_time    INTEGER NOT NULL
+);
+"""
+
+_PHOTO_MARK_DDL = """
+CREATE TABLE IF NOT EXISTS photo_mark (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    kind TEXT NOT NULL CHECK (kind IN ('star', 'lock')),
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_photo_mark_active
+    ON photo_mark(photo_id, kind) WHERE undone_at IS NULL;
+"""
+
+# M2-1：瑕疵信号的数值、一次评分运行的参数、人的表态、以及一条暂时没人读的 pHash。
+# 为什么 tag 不落库、phash 为什么是 BLOB：见 m2-plan §4.2 / §4.5。
+_SCORE_DDL = """
+CREATE TABLE IF NOT EXISTS rate_run (
+    id INTEGER PRIMARY KEY,
+    scored_at TEXT NOT NULL,
+    algo TEXT NOT NULL,
+    cutoffs TEXT NOT NULL,
+    photos INTEGER NOT NULL,
+    computed INTEGER NOT NULL,
+    reused INTEGER NOT NULL,
+    unreadable INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS score (
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    signal TEXT NOT NULL CHECK (signal IN ('sharpness', 'highlight_clip', 'shadow_clip')),
+    value REAL NOT NULL,
+    algo TEXT NOT NULL,
+    computed_at TEXT NOT NULL,
+    PRIMARY KEY (photo_id, signal)
+);
+
+CREATE TABLE IF NOT EXISTS photo_hash (
+    photo_id INTEGER PRIMARY KEY REFERENCES photo(id),
+    phash BLOB NOT NULL,
+    algo TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS signal_verdict (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    signal TEXT NOT NULL CHECK (signal IN ('sharpness', 'highlight_clip', 'shadow_clip')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('agree', 'disagree')),
+    value_at REAL NOT NULL,
+    algo_at TEXT NOT NULL,
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_signal_verdict_active
+    ON signal_verdict(photo_id, signal) WHERE undone_at IS NULL;
+"""
+
+# M2.5：试用轨迹。记的是"当时看到的东西"，所以 cluster_id / photo_id 不加外键：
+# group_id 重切后会指向另一个簇，外键会逼着历史跟着变。
+_TRIAL_DDL = """
+CREATE TABLE IF NOT EXISTS trial_event (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    client_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (
+        'session_start', 'session_end', 'focus', 'mark', 'filter',
+        'diagnostic', 'note', 'defer')),
+    cluster_id INTEGER,
+    photo_id INTEGER,
+    payload TEXT NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX ux_trial_event_seq ON trial_event(session_id, seq);
+"""
+
+# M2.6：批量标不要的批次。一次批量写入有身份，撤销时只回放该批写下的那些行。
+_BATCH_DDL = """
+CREATE TABLE IF NOT EXISTS mark_batch (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('drop')),
+    requested INTEGER NOT NULL,
+    applied INTEGER NOT NULL,
+    skipped_locked INTEGER NOT NULL,
+    skipped_already INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mark_batch_item (
+    batch_id INTEGER NOT NULL REFERENCES mark_batch(id),
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    decision_id INTEGER NOT NULL REFERENCES decision(id),
+    PRIMARY KEY (batch_id, photo_id)
+);
+"""
+
+# M2.6：组级复核。锚点用**照片**而不是 group_id（group_id 重切后会复用），
+# member_ids 是当时的成员快照：集合一变，旧复核自动失效。
+_GROUP_REVIEW_DDL = """
+CREATE TABLE IF NOT EXISTS group_review (
+    id INTEGER PRIMARY KEY,
+    anchor_photo_id INTEGER NOT NULL REFERENCES photo(id),
+    member_ids TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('done', 'later')),
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX ux_group_review_active
+    ON group_review(anchor_photo_id) WHERE undone_at IS NULL;
+"""
+
+_PHOTO_VIEW_DDL = """
+CREATE TABLE IF NOT EXISTS photo_view (
+    photo_id INTEGER PRIMARY KEY REFERENCES photo(id)
+);
+"""
+
+_GROUP_FEEDBACK_DDL = """
+CREATE TABLE IF NOT EXISTS group_feedback (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photo(id),
+    kind TEXT NOT NULL CHECK (kind IN ('mismerge', 'missed')),
+    member_ids TEXT NOT NULL,
+    at TEXT NOT NULL,
+    undone_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_group_feedback_active
+    ON group_feedback(photo_id, kind) WHERE undone_at IS NULL;
+"""
+
+_MISSING_PHOTO_DDL = """
+ALTER TABLE photo ADD COLUMN missing_at TEXT;
+ALTER TABLE scan_run ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS mark_batch_review (
+    batch_id INTEGER PRIMARY KEY REFERENCES mark_batch(id),
+    anchor_photo_id INTEGER NOT NULL REFERENCES photo(id)
+);
+"""
+
+_QUARANTINE_DDL = """
+CREATE TABLE IF NOT EXISTS quarantine_batch (
+    id          INTEGER PRIMARY KEY,
+    created_at  TEXT    NOT NULL,
+    dir_name    TEXT    NOT NULL UNIQUE,
+    trash_root  TEXT,
+    moved       INTEGER NOT NULL,
+    skipped     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_item (
+    id              INTEGER PRIMARY KEY,
+    batch_id        INTEGER NOT NULL REFERENCES quarantine_batch(id),
+    photo_id        INTEGER NOT NULL REFERENCES photo(id),
+    decision_id     INTEGER NOT NULL REFERENCES decision(id),
+    original_path   TEXT    NOT NULL,
+    quarantine_path TEXT    NOT NULL,
+    content_hash    TEXT    NOT NULL,
+    moved_at        TEXT    NOT NULL,
+    restored_at     TEXT,
+    restore_reason  TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_item_active
+    ON quarantine_item(photo_id) WHERE restored_at IS NULL;
+"""
+
+_MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (2, _M1_DDL),
+    (3, _M2_DDL),
+    (4, _PHOTO_MARK_DDL),
+    (5, _SCORE_DDL),
+    (6, _TRIAL_DDL),
+    (7, _BATCH_DDL),
+    (8, _GROUP_REVIEW_DDL),
+    (9, _PHOTO_VIEW_DDL),
+    (10, _GROUP_FEEDBACK_DDL),
+    (11, _MISSING_PHOTO_DDL),
+    (12, _QUARANTINE_DDL),
+)
+_LATEST_VERSION = _MIGRATIONS[-1][0]
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """打开（必要时新建）数据库，并把 schema 升到最新版本。"""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.executescript(_BASELINE_DDL)
+    _migrate(connection)
+    connection.commit()
+    return connection
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    """按 ``PRAGMA user_version`` 前进。0 表示"基线表已经在了，只是没记版本"。"""
+    row = connection.execute("PRAGMA user_version").fetchone()
+    version: int = row[0] if row is not None else 0
+    if version == 0:
+        version = _BASELINE_VERSION
+        connection.execute(f"PRAGMA user_version = {version}")
+    for target, script in _MIGRATIONS:
+        if target > version:
+            connection.executescript(script)
+            # PRAGMA 不支持占位符；target 来自本文件的常量，不是外部输入。
+            connection.execute(f"PRAGMA user_version = {target}")
+
+
+# --------------------------------------------------------------------- 页面读接口
+
+
+@dataclass(frozen=True)
+class ScanSummary:
+    folder: str
+    photos: int
+    skipped: int
+    videos: int
+    png: int
+    raw: int
+    sidecars: int
+    missing: int = 0
+    quarantined: int = 0
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "folder": self.folder,
+            "photos": self.photos,
+            "skipped": self.skipped,
+            "missing": self.missing,
+            "quarantined": self.quarantined,
+            "excluded": {
+                "videos": self.videos,
+                "png": self.png,
+                "raw": self.raw,
+                "sidecars": self.sidecars,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class GroupSummary:
+    id: int
+    reason: str
+    size: int
+    started_at: str | None
+    span_s: float | None
+    max_gap_s: float | None
+    device_key: str | None
+    offset: str | None
+    decided: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "reason": self.reason,
+            "size": self.size,
+            "started_at": self.started_at,
+            "span_s": self.span_s,
+            "max_gap_s": self.max_gap_s,
+            "device_key": self.device_key,
+            "offset": self.offset,
+            "decided": self.decided,
+        }
+
+
+@dataclass(frozen=True)
+class ResumePoint:
+    """上次停在哪：由轨迹里最近一次 focus 事件算出，页面据此"接着干"。"""
+
+    group_id: int
+    photo_id: int
+    at: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {"group_id": self.group_id, "photo_id": self.photo_id, "at": self.at}
+
+
+@dataclass(frozen=True)
+class ReviewCounts:
+    done: int
+    later: int
+    stale: int
+    total: int
+
+    def as_payload(self) -> dict[str, int]:
+        return {
+            "done": self.done,
+            "later": self.later,
+            "stale": self.stale,
+            "total": self.total,
+        }
+
+
+@dataclass(frozen=True)
+class GroupReviewSummary:
+    """当前组复核状态与逐张已看记录，均不依赖照片标记。"""
+
+    statuses: dict[int, str]
+    stale: tuple[int, ...]
+    counts: ReviewCounts
+    viewed: tuple[int, ...]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "statuses": {str(group_id): status for group_id, status in self.statuses.items()},
+            "stale": list(self.stale),
+            "counts": self.counts.as_payload(),
+            "viewed": list(self.viewed),
+        }
+
+
+@dataclass(frozen=True)
+class TrialEventRow:
+    """一行轨迹。``cluster_id`` / ``photo_id`` 是**当时**的 id，不做外键约束。
+
+    ``at`` 是服务端收到的时间，``client_ms`` 是**动作发生**的时刻：页面批量上报，
+    同一批的 ``at`` 会挤在同一秒，停留时长只能用 ``client_ms`` 算。
+    """
+
+    session_id: str
+    seq: int
+    at: str
+    client_ms: int
+    kind: str
+    cluster_id: int | None
+    photo_id: int | None
+    payload: dict[str, object]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "seq": self.seq,
+            "at": self.at,
+            "kind": self.kind,
+            "cluster_id": self.cluster_id,
+            "photo_id": self.photo_id,
+            "payload": self.payload,
+        }
+
+
+def trial_events(
+    db: sqlite3.Connection, session_id: str | None = None
+) -> tuple[TrialEventRow, ...]:
+    """整表读（按 session + seq 排序）。轨迹由 ``cull report`` 读，页面不回放自己。"""
+    sql = (
+        "SELECT session_id, seq, at, client_ms, kind, cluster_id, photo_id, payload"
+        " FROM trial_event"
+    )
+    if session_id is None:
+        rows = db.execute(f"{sql} ORDER BY session_id, seq").fetchall()
+    else:
+        rows = db.execute(
+            f"{sql} WHERE session_id = ? ORDER BY seq", (session_id,)
+        ).fetchall()
+    return tuple(
+        TrialEventRow(
+            session_id=str(row[0]),
+            seq=int(row[1]),
+            at=str(row[2]),
+            client_ms=int(row[3]),
+            kind=str(row[4]),
+            cluster_id=_opt_int(row[5]),
+            photo_id=_opt_int(row[6]),
+            payload=json.loads(str(row[7])),
+        )
+        for row in rows
+    )
+
+
+@dataclass(frozen=True)
+class SignalFlag:
+    """一个**已触发**的信号。未触发的信号不传也不渲染（m2-plan §4.1）。"""
+
+    signal: str
+    value: float
+    tag: str
+    verdict: str | None
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "signal": self.signal,
+            "value": self.value,
+            "tag": self.tag,
+            "verdict": self.verdict,
+        }
+
+
+@dataclass(frozen=True)
+class SignalAgreement:
+    """一个信号的一致率：精确率，分母为 0 时 ``rate is None``（不是 0.0）。"""
+
+    signal: str
+    agree: int
+    disagree: int
+    rate: float | None
+    orphaned: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "signal": self.signal,
+            "agree": self.agree,
+            "disagree": self.disagree,
+            "rate": self.rate,
+        }
+
+
+@dataclass(frozen=True)
+class SignalParams:
+    """这轮评分用的口径与切点 —— 切点只住在 ``rate_run.cutoffs``。"""
+
+    algo: str
+    cutoffs: dict[str, float]
+
+    def as_payload(self) -> dict[str, object]:
+        return {"algo": self.algo, "cutoffs": dict(self.cutoffs)}
+
+
+@dataclass(frozen=True)
+class SignalCounts:
+    flagged: int
+    agree: int
+    disagree: int
+    orphaned: int
+
+    def as_payload(self) -> dict[str, int]:
+        return {
+            "flagged": self.flagged,
+            "agree": self.agree,
+            "disagree": self.disagree,
+            "orphaned": self.orphaned,
+        }
+
+
+@dataclass(frozen=True)
+class SignalState:
+    """页面的信号块：口径、计数、分信号一致率，以及每张照片的触发项。
+
+    ``by_photo`` 不进载荷 —— 触发项随 ``PhotoEntry.signals`` 下发，一个事实一个去处。
+    """
+
+    params: SignalParams
+    counts: SignalCounts
+    agreement: tuple[SignalAgreement, ...]
+    by_photo: dict[int, tuple[SignalFlag, ...]]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "params": self.params.as_payload(),
+            "counts": self.counts.as_payload(),
+            "agreement": [entry.as_payload() for entry in self.agreement],
+        }
+
+
+@dataclass(frozen=True)
+class PhotoEntry:
+    id: int
+    path: str
+    width: int | None
+    height: int | None
+    taken_local: str | None
+    taken_offset: str | None
+    taken_at_utc: str | None
+    subsec: str | None
+    subsec_known: bool
+    device_key: str | None
+    decision: str | None
+    decision_id: int | None
+    marks: tuple[str, ...]
+    signals: tuple[SignalFlag, ...]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "path": self.path,
+            "width": self.width,
+            "height": self.height,
+            "taken_local": self.taken_local,
+            "taken_offset": self.taken_offset,
+            "taken_at_utc": self.taken_at_utc,
+            "subsec": self.subsec,
+            "subsec_known": self.subsec_known,
+            "device_key": self.device_key,
+            "decision": self.decision,
+            "decision_id": self.decision_id,
+            "marks": list(self.marks),
+            "signals": [flag.as_payload() for flag in self.signals],
+        }
+
+
+@dataclass(frozen=True)
+class GroupDetail:
+    summary: GroupSummary
+    photos: tuple[PhotoEntry, ...]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "group": self.summary.as_payload(),
+            "photos": [photo.as_payload() for photo in self.photos],
+        }
+
+
+@dataclass(frozen=True)
+class DroppedPhoto:
+    photo_id: int
+    cluster_id: int | None
+    path: str
+    action: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "photo_id": self.photo_id,
+            "cluster_id": self.cluster_id,
+            "path": self.path,
+            "action": self.action,
+        }
+
+
+@dataclass(frozen=True)
+class GroupFeedbackSummary:
+    resolved: dict[int, set[str]]
+    stale: dict[int, set[str]]
+    resolved_count: int
+    stale_count: int
+
+
+def group_feedback_summary(db: sqlite3.Connection) -> GroupFeedbackSummary:
+    rows = db.execute(
+        "SELECT f.kind, f.member_ids, m.group_id FROM group_feedback f"
+        " LEFT JOIN group_member m ON m.photo_id = f.photo_id WHERE f.undone_at IS NULL"
+    ).fetchall()
+    resolved: dict[int, set[str]] = {}
+    stale: dict[int, set[str]] = {}
+    resolved_count = stale_count = 0
+    if not rows:
+        return GroupFeedbackSummary(resolved, stale, resolved_count, stale_count)
+    members: dict[int, set[int]] = {}
+    for group_id, photo_id in db.execute("SELECT group_id, photo_id FROM group_member"):
+        members.setdefault(int(group_id), set()).add(int(photo_id))
+    for kind, snapshot, group_id in rows:
+        if group_id is not None and set(json.loads(snapshot)) == members[group_id]:
+            resolved.setdefault(group_id, set()).add(kind)
+            resolved_count += 1
+        else:
+            stale_count += 1
+            if group_id is not None:
+                stale.setdefault(group_id, set()).add(kind)
+    return GroupFeedbackSummary(resolved, stale, resolved_count, stale_count)
+
+
+@dataclass(frozen=True)
+class SessionGroup:
+    """时间线页的一块：簇抬头 + 已按时间排好的成员。"""
+
+    summary: GroupSummary
+    photos: tuple[PhotoEntry, ...]
+
+    feedback: tuple[str, ...] = ()
+    feedback_stale: tuple[str, ...] = ()
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            **self.summary.as_payload(),
+            "photos": [photo.as_payload() for photo in self.photos],
+            "feedback": list(self.feedback),
+            "feedback_stale": list(self.feedback_stale),
+        }
+
+
+@dataclass(frozen=True)
+class SessionState:
+    scan: ScanSummary | None
+    window_s: int | None
+    max_span_s: int | None
+    decided: int
+    total: int
+    groups: tuple[SessionGroup, ...]
+    dropped: tuple[DroppedPhoto, ...]
+    signals: SignalState | None
+    review: GroupReviewSummary | None
+    resume: ResumePoint | None
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "scan": None if self.scan is None else self.scan.as_payload(),
+            "window_s": self.window_s,
+            "max_span_s": self.max_span_s,
+            "progress": {"decided": self.decided, "total": self.total},
+            "groups": [group.as_payload() for group in self.groups],
+            "dropped": [photo.as_payload() for photo in self.dropped],
+            "signals": None if self.signals is None else self.signals.as_payload(),
+            "review": None if self.review is None else self.review.as_payload(),
+            "resume": None if self.resume is None else self.resume.as_payload(),
+        }
+
+
+def session_state(db_path: Path) -> SessionState:
+    """页面一次拿全：簇元数据 + 进度 + 扫描披露 + 已标不要的照片 + 信号。"""
+    with connect(db_path.resolve()) as db:
+        decided, total, missing, quarantined = _photo_counts(db)
+        scan = _scan_summary(db, missing=missing, quarantined=quarantined)
+        run = db.execute("SELECT window_s, max_span_s FROM group_run ORDER BY id DESC LIMIT 1")
+        run_row = run.fetchone()
+        signal_state_ = signal_state(db)
+        flags = {} if signal_state_ is None else signal_state_.by_photo
+        feedback = group_feedback_summary(db)
+        groups = tuple(_attach_feedback(group, feedback) for group in _session_groups(db, flags))
+        dropped = _dropped_photos(db)
+        review = group_reviews(db)
+        resume = _resume_point(db)
+    return SessionState(
+        scan=scan,
+        window_s=None if run_row is None else run_row[0],
+        max_span_s=None if run_row is None else run_row[1],
+        decided=decided,
+        total=total,
+        groups=groups,
+        dropped=dropped,
+        signals=signal_state_,
+        review=review,
+        resume=resume,
+    )
+
+
+def _attach_feedback(group: SessionGroup, feedback: GroupFeedbackSummary) -> SessionGroup:
+    group_id = group.summary.id
+    active = feedback.resolved.get(group_id, set())
+    return replace(
+        group,
+        feedback=tuple(sorted(active)),
+        feedback_stale=tuple(sorted(feedback.stale.get(group_id, set()) - active)),
+    )
+
+
+def group_detail(db_path: Path, group_id: int) -> GroupDetail | None:
+    with connect(db_path.resolve()) as db:
+        members = _member_rows(db, group_id=group_id)
+        active_marks = _active_photo_marks(db)
+        state = signal_state(db)
+    if not members:
+        return None
+    flags = {} if state is None else state.by_photo
+    group = _describe_group(group_id, members[0][1], members, active_marks, flags)
+    return GroupDetail(summary=group.summary, photos=group.photos)
+
+
+def signal_state(db: sqlite3.Connection) -> SignalState | None:
+    """信号块 + 每张照片的触发项。没有跑过 ``rate`` 就是 ``None``（页面如实说“还没算过”）。
+
+    “主张仍在”的判据（module-boundaries §九）：``score`` 行存在、algo 是**当前**
+    口径、且当前切点下 ``tag != ok``。表态本身不按 algo 筛（对象是照片，
+    不是某次算法输出），所以换 algo 后旧表态仍算数、只是可能变 orphaned。
+    """
+    row = db.execute("SELECT algo, cutoffs FROM rate_run ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None:
+        return None
+    cutoffs = signals.Cutoffs.from_payload(json.loads(str(row[1])))
+    verdicts = {
+        (int(photo_id), str(signal)): str(verdict)
+        for photo_id, signal, verdict in db.execute(
+            "SELECT photo_id, signal, verdict FROM signal_verdict WHERE undone_at IS NULL"
+        )
+    }
+    buckets: dict[int, list[SignalFlag]] = {}
+    claims: set[tuple[int, str]] = set()
+    for photo_id, signal, value, algo in db.execute(
+        "SELECT photo_id, signal, value, algo FROM score"
+    ):
+        key = (int(photo_id), str(signal))
+        if str(algo) != signals.ALGO.get(key[1]):
+            continue  # 旧口径的数值不参与新一致率
+        tag = signals.tag_of(key[1], float(value), cutoffs)
+        if tag == "ok":
+            continue
+        claims.add(key)
+        buckets.setdefault(key[0], []).append(
+            SignalFlag(
+                signal=key[1],
+                value=float(value),
+                tag=tag,
+                verdict=verdicts.get(key),
+            )
+        )
+    by_photo = {
+        photo_id: tuple(sorted(flags, key=lambda flag: signals.SIGNALS.index(flag.signal)))
+        for photo_id, flags in buckets.items()
+    }
+    agreement = tuple(
+        _agreement_of(signal, claims, verdicts) for signal in signals.SIGNALS
+    )
+    counts = SignalCounts(
+        flagged=len(claims),
+        agree=sum(1 for key in claims if verdicts.get(key) == "agree"),
+        disagree=sum(1 for key in claims if verdicts.get(key) == "disagree"),
+        orphaned=len(set(verdicts) - claims),
+    )
+    return SignalState(
+        params=SignalParams(algo=str(row[0]), cutoffs=cutoffs.as_payload()),
+        counts=counts,
+        agreement=agreement,
+        by_photo=by_photo,
+    )
+
+
+def _agreement_of(
+    signal: str, claims: set[tuple[int, str]], verdicts: dict[tuple[int, str], str]
+) -> SignalAgreement:
+    agree = 0
+    disagree = 0
+    orphaned = 0
+    for key, verdict in verdicts.items():
+        if key[1] != signal:
+            continue
+        if key not in claims:
+            orphaned += 1
+        elif verdict == "agree":
+            agree += 1
+        else:
+            disagree += 1
+    denominator = agree + disagree
+    rate = None if denominator == 0 else round(agree / denominator, 3)
+    return SignalAgreement(
+        signal=signal, agree=agree, disagree=disagree, rate=rate, orphaned=orphaned
+    )
+
+
+def group_anchor(db_path: Path, group_id: int) -> int | None:
+    """簇里**时间最早**那张的 photo_id；没有时间就退到最小 photo_id。
+
+    绝不用 `group_id`（重切后 rowid 会复用，会指到另一个簇），也不直接用
+    `MIN(photo_id)`（那是插入顺序，不是时间顺序）。
+    """
+    with connect(db_path.resolve()) as db:
+        return group_anchor_in(db, group_id)
+
+
+def group_anchor_in(db: sqlite3.Connection, group_id: int) -> int | None:
+    rows = db.execute(
+        "SELECT p.id, p.taken_local, p.taken_offset, p.subsec, p.subsec_known"
+        " FROM group_member m JOIN photo p ON p.id = m.photo_id"
+        " WHERE m.group_id = ?",
+        (group_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    timed: list[tuple[TakenAt, int]] = []
+    for row in rows:
+        stored = TakenAt.from_stored(
+            local=_opt_str(row[1]), offset=_opt_str(row[2]),
+            subsec=_opt_str(row[3]), subsec_known=bool(row[4]),
+        )
+        if stored is not None:
+            timed.append((stored, int(row[0])))
+    if not timed:
+        return min(int(row[0]) for row in rows)
+    _, photo_id = min(timed, key=lambda item: (item[0].sort_key(), item[1]))
+    return photo_id
+
+
+def group_members(db: sqlite3.Connection, group_id: int) -> tuple[int, ...]:
+    rows = db.execute(
+        "SELECT photo_id FROM group_member WHERE group_id = ? ORDER BY photo_id", (group_id,)
+    ).fetchall()
+    return tuple(int(row[0]) for row in rows)
+
+
+def _resume_point(db: sqlite3.Connection) -> ResumePoint | None:
+    """最近一次 focus 落在仍然存在的簇里，才算"上次停在这"。
+
+    只读轨迹：页面从未把"我看到哪"写进业务表，所以这里不新增任何状态。
+    """
+    row = db.execute(
+        "SELECT cluster_id, photo_id, at FROM trial_event"
+        " WHERE kind = 'focus' AND cluster_id IS NOT NULL AND photo_id IS NOT NULL"
+        " ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    group_id, photo_id, at = int(row[0]), int(row[1]), str(row[2])
+    known = db.execute(
+        "SELECT 1 FROM group_member m JOIN photo p ON p.id = m.photo_id"
+        " WHERE m.group_id = ? AND m.photo_id = ? AND p.missing_at IS NULL",
+        (group_id, photo_id),
+    ).fetchone()
+    if known is None:
+        return None
+    return ResumePoint(group_id=group_id, photo_id=photo_id, at=at)
+
+
+def group_reviews(db: sqlite3.Connection) -> GroupReviewSummary:
+    """读全部生效复核，并按**当前**成员集合判定是否仍然有效。
+
+    一次查询读全成员（不为每簇再查一次）：session 的查询数必须与簇数无关，
+    ``test_store_queries`` 盯着这条。
+    """
+    members: dict[int, set[int]] = {}
+    entries: dict[int, list[tuple[TakenAt | None, int]]] = {}
+    for group_id, photo_id, local, offset, subsec, known in db.execute(
+        "SELECT m.group_id, p.id, p.taken_local, p.taken_offset, p.subsec, p.subsec_known"
+        " FROM group_member m JOIN photo p ON p.id = m.photo_id"
+        " WHERE p.missing_at IS NULL"
+    ):
+        group = int(group_id)
+        photo = int(photo_id)
+        members.setdefault(group, set()).add(photo)
+        entries.setdefault(group, []).append(
+            (
+                TakenAt.from_stored(
+                    local=_opt_str(local),
+                    offset=_opt_str(offset),
+                    subsec=_opt_str(subsec),
+                    subsec_known=bool(known),
+                ),
+                photo,
+            )
+        )
+    anchors: dict[int, int] = {}
+    photo_to_group: dict[int, int] = {}
+    for group, rows in entries.items():
+        timed = [(taken, photo) for taken, photo in rows if taken is not None]
+        if timed:
+            _, anchor = min(timed, key=lambda item: (item[0].sort_key(), item[1]))
+        else:
+            anchor = min(photo for _, photo in rows)
+        anchors[anchor] = group
+        for _, photo in rows:
+            photo_to_group[photo] = group
+
+    statuses: dict[int, str] = {}
+    stale: list[int] = []
+    review_rows = db.execute(
+        "SELECT anchor_photo_id, member_ids, status FROM group_review WHERE undone_at IS NULL"
+    ).fetchall()
+    if review_rows:
+        missing_ids = {
+            int(row[0]) for row in db.execute("SELECT id FROM photo WHERE missing_at IS NOT NULL")
+        }
+        for anchor, member_ids, status in review_rows:
+            snapshot = {int(pid) for pid in json.loads(str(member_ids))}
+            active_snapshot = snapshot - missing_ids
+            if not active_snapshot:
+                continue  # 整组均已离盘，归档不再计入活跃或失效
+            group_id = anchors.get(int(anchor))
+            if group_id is None and int(anchor) in missing_ids:
+                group_id = photo_to_group.get(min(active_snapshot))
+            if group_id is None:
+                stale.append(int(anchor))
+                continue
+            if active_snapshot != members[group_id]:
+                stale.append(group_id)
+                continue
+            statuses[group_id] = str(status)
+    viewed = {int(row[0]) for row in db.execute("SELECT photo_id FROM photo_view")}
+    for group_id, photos in members.items():
+        if photos <= viewed:
+            statuses[group_id] = "done"
+    counts = ReviewCounts(
+        done=sum(1 for status in statuses.values() if status == "done"),
+        later=sum(1 for status in statuses.values() if status == "later"),
+        stale=len(stale),
+        total=len(members),
+    )
+    return GroupReviewSummary(
+        statuses=statuses, stale=tuple(sorted(stale)), counts=counts, viewed=tuple(sorted(viewed)),
+    )
+
+
+def photo_path(db_path: Path, photo_id: int) -> Path | None:
+    with connect(db_path.resolve()) as db:
+        row = db.execute("SELECT path FROM photo WHERE id = ?", (photo_id,)).fetchone()
+    return None if row is None else Path(row[0])
+
+
+def photo_exists(db: sqlite3.Connection, photo_id: int) -> bool:
+    return db.execute("SELECT 1 FROM photo WHERE id = ?", (photo_id,)).fetchone() is not None
+
+
+def photo_marks(db: sqlite3.Connection, photo_id: int) -> tuple[str, ...]:
+    """单张读取，也供决策写事务里的锁定检查使用。"""
+    rows = db.execute(
+        "SELECT kind FROM photo_mark WHERE photo_id = ? AND undone_at IS NULL"
+        " ORDER BY id", (photo_id,),
+    ).fetchall()
+    return tuple(kind for kind in ("star", "lock") if any(row[0] == kind for row in rows))
+
+
+def photo_is_dropped(db: sqlite3.Connection, photo_id: int) -> bool:
+    # 保护不能与任何生效 drop 共存，即使另有较新的 keep 行。
+    return db.execute(
+        "SELECT 1 FROM decision WHERE photo_id = ? AND action = 'drop'"
+        " AND undone_at IS NULL LIMIT 1", (photo_id,),
+    ).fetchone() is not None
+
+
+def _active_photo_marks(db: sqlite3.Connection) -> dict[int, tuple[str, ...]]:
+    """整页一次读全，session 不为每张照片再查库。"""
+    buckets: dict[int, set[str]] = {}
+    for photo_id, kind in db.execute(
+        "SELECT photo_id, kind FROM photo_mark WHERE undone_at IS NULL"
+    ):
+        buckets.setdefault(photo_id, set()).add(kind)
+    return {photo_id: tuple(k for k in ("star", "lock") if k in kinds)
+            for photo_id, kinds in buckets.items()}
+
+
+def _scan_summary(
+    db: sqlite3.Connection, *, missing: int, quarantined: int = 0
+) -> ScanSummary | None:
+    row = db.execute(
+        "SELECT folder, photos, skipped, videos, png, raw, sidecars"
+        " FROM scan_run ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return ScanSummary(
+        folder=row[0],
+        photos=row[1],
+        skipped=row[2],
+        videos=row[3],
+        png=row[4],
+        raw=row[5],
+        sidecars=row[6],
+        missing=missing,
+        quarantined=quarantined,
+    )
+
+
+def _photo_counts(db: sqlite3.Connection) -> tuple[int, int, int, int]:
+    """一次查询拿到：活跃已决策数、活跃总数、盘外失联数、已隔离数。"""
+    counts = db.execute(
+        "SELECT"
+        " COALESCE(SUM(CASE WHEN p.missing_at IS NULL THEN 1 ELSE 0 END), 0),"
+        " COALESCE(SUM(CASE WHEN p.missing_at IS NOT NULL AND q.id IS NULL THEN 1 ELSE 0 END), 0),"
+        " COALESCE(SUM(CASE WHEN q.id IS NOT NULL THEN 1 ELSE 0 END), 0)"
+        " FROM photo p"
+        " LEFT JOIN quarantine_item q ON q.photo_id = p.id AND q.restored_at IS NULL"
+    ).fetchone()
+    total = int(counts[0])
+    missing = int(counts[1])
+    quarantined = int(counts[2])
+    decided = db.execute(
+        "SELECT COUNT(*) FROM ("
+        "SELECT d.photo_id FROM decision d JOIN photo p ON p.id = d.photo_id"
+        " WHERE d.undone_at IS NULL AND p.missing_at IS NULL UNION "
+        "SELECT m.photo_id FROM photo_mark m JOIN photo p ON p.id = m.photo_id"
+        " WHERE m.undone_at IS NULL AND p.missing_at IS NULL)"
+    ).fetchone()[0]
+    return int(decided), total, missing, quarantined
+
+
+# 每行 = 一张照片 + 它所在簇 + 当前生效的决策。两个相关子查询取"最新一条
+# 未撤销的决策"：同一张照片可能被标过多次，页面只认最后那条。
+_MEMBER_SQL = """
+SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
+       p.taken_local, p.taken_offset, p.taken_at_utc, p.subsec, p.subsec_known, p.device_key,
+       (SELECT d.action FROM decision d
+          WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
+       (SELECT d.id FROM decision d
+          WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1)
+FROM group_member m
+JOIN photo_group g ON g.id = m.group_id
+JOIN photo p ON p.id = m.photo_id
+"""
+
+
+def _member_rows(
+    db: sqlite3.Connection, *, group_id: int | None = None
+) -> list[tuple[object, ...]]:
+    if group_id is None:
+        rows = db.execute(
+            f"{_MEMBER_SQL} WHERE p.missing_at IS NULL ORDER BY m.group_id, p.id"
+        ).fetchall()
+    else:
+        rows = db.execute(
+            f"{_MEMBER_SQL} WHERE m.group_id = ? AND p.missing_at IS NULL ORDER BY p.id",
+            (group_id,),
+        ).fetchall()
+    return rows
+
+
+def _session_groups(
+    db: sqlite3.Connection, flags: dict[int, tuple[SignalFlag, ...]]
+) -> tuple[SessionGroup, ...]:
+    buckets: dict[int, list[tuple[object, ...]]] = {}
+    for row in _member_rows(db):
+        buckets.setdefault(_require_int(row[0]), []).append(row)
+    active_marks = _active_photo_marks(db)
+    groups = [
+        _describe_group(group_id, rows[0][1], rows, active_marks, flags)
+        for group_id, rows in buckets.items()
+    ]
+    return tuple(sorted(groups, key=lambda group: _session_order(group.summary)))
+
+
+def _session_order(group: GroupSummary) -> tuple[bool, str, int]:
+    """按日期排；没有时间的簇排在最后。"""
+    return (group.started_at is None, group.started_at or "", group.id)
+
+
+def _describe_group(
+    group_id: int, reason: object, rows: list[tuple[object, ...]],
+    active_marks: dict[int, tuple[str, ...]],
+    flags: dict[int, tuple[SignalFlag, ...]],
+) -> SessionGroup:
+    entries = [(_photo_entry(row, active_marks, flags), _taken_of(row)) for row in rows]
+    timed = sorted(
+        ((taken, photo) for photo, taken in entries if taken is not None),
+        key=lambda item: (item[0].sort_key(), item[1].id),
+    )
+    photos = tuple(photo for _, photo in timed) if timed else tuple(p for p, _ in entries)
+    devices = {photo.device_key for photo, _ in entries}
+    offsets = {photo.taken_offset for photo, _ in entries}
+    span_s: float | None = None
+    max_gap_s: float | None = None
+    if timed:
+        keys = [taken.sort_key() for taken, _ in timed]
+        span_s = round((keys[-1] - keys[0]).total_seconds(), 1)
+        gaps = [round((later - earlier).total_seconds(), 1) for earlier, later in pairwise(keys)]
+        max_gap_s = max(gaps) if gaps else 0.0
+    summary = GroupSummary(
+        id=group_id,
+        reason=str(reason),
+        size=len(entries),
+        started_at=photos[0].taken_local if timed else None,
+        span_s=span_s,
+        max_gap_s=max_gap_s,
+        device_key=devices.pop() if len(devices) == 1 else None,
+        offset=offsets.pop() if len(offsets) == 1 else None,
+        decided=sum(1 for photo, _ in entries if photo.decision is not None or photo.marks),
+    )
+    return SessionGroup(summary=summary, photos=photos)
+
+
+def _photo_entry(
+    row: tuple[object, ...], active_marks: dict[int, tuple[str, ...]],
+    flags: dict[int, tuple[SignalFlag, ...]],
+) -> PhotoEntry:
+    photo_id = _require_int(row[2])
+    return PhotoEntry(
+        id=_require_int(row[2]),
+        path=str(row[3]),
+        width=_opt_int(row[4]),
+        height=_opt_int(row[5]),
+        taken_local=_opt_str(row[6]),
+        taken_offset=_opt_str(row[7]),
+        taken_at_utc=_opt_str(row[8]),
+        subsec=_opt_str(row[9]),
+        subsec_known=bool(row[10]),
+        device_key=_opt_str(row[11]),
+        decision=_opt_str(row[12]),
+        decision_id=_opt_int(row[13]),
+        marks=active_marks.get(photo_id, ()),
+        signals=flags.get(photo_id, ()),
+    )
+
+
+def _taken_of(row: tuple[object, ...]) -> TakenAt | None:
+    return TakenAt.from_stored(
+        local=_opt_str(row[6]),
+        offset=_opt_str(row[7]),
+        subsec=_opt_str(row[9]),
+        subsec_known=bool(row[10]),
+    )
+
+
+def _dropped_photos(db: sqlite3.Connection) -> tuple[DroppedPhoto, ...]:
+    rows = db.execute(
+        """
+        SELECT p.id, m.group_id, p.path, d.action
+        FROM decision d
+        JOIN photo p ON p.id = d.photo_id
+        LEFT JOIN group_member m ON m.photo_id = p.id
+        WHERE d.undone_at IS NULL
+          AND p.missing_at IS NULL
+          AND d.id = (SELECT MAX(id) FROM decision
+                        WHERE photo_id = d.photo_id AND undone_at IS NULL)
+          AND d.action = 'drop'
+          AND NOT EXISTS (
+              SELECT 1 FROM photo_mark pm
+              WHERE pm.photo_id = p.id AND pm.kind = 'lock' AND pm.undone_at IS NULL
+          )
+        ORDER BY p.id
+        """
+    ).fetchall()
+    return tuple(
+        DroppedPhoto(
+            photo_id=int(row[0]),
+            cluster_id=_opt_int(row[1]),
+            path=str(row[2]),
+            action=str(row[3]),
+        )
+        for row in rows
+    )
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _opt_int(value: object) -> int | None:
+    return value if isinstance(value, int) else None
+
+
+def _require_int(value: object) -> int:
+    if not isinstance(value, int):
+        msg = f"期望整数，读到 {value!r}"
+        raise TypeError(msg)
+    return value

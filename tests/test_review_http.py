@@ -1,0 +1,575 @@
+"""审查页的主接缝是 HTTP（模块契约第六节）：TestClient 打请求，不起真端口。
+
+页面只做两件事——读簇、写标记。所以这里断言的也是这两件事：列表、单簇、
+标记、撤销、进度、缩略图。缩略图 200 就是"页面能看见照片"的可观测形式。
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cull import group, index, scores, signals
+from cull.review import create_app
+from fixtures.make_library import LibraryManifest
+
+_FORBIDDEN_IN_PAGE = ("选一张", "留一张", "留下", "择优", "建议保留")
+
+
+@pytest.fixture
+def client(library: LibraryManifest, tmp_path: Path) -> TestClient:
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(library.library_root, db)
+    group.rebuild(db)
+    return TestClient(create_app(db, tmp_path / "thumbs"))
+
+
+def _session(client: TestClient) -> dict[str, object]:
+    response = client.get("/api/session")
+    assert response.status_code == 200
+    payload: dict[str, object] = response.json()
+    return payload
+
+
+def _first_group(client: TestClient) -> dict[str, object]:
+    groups = _session(client)["groups"]
+    assert isinstance(groups, list) and groups
+    group_payload: dict[str, object] = groups[0]
+    return group_payload
+
+
+def _first_photo(client: TestClient) -> tuple[int, int]:
+    cluster_id = int(_first_group(client)["id"])
+    photos = client.get(f"/api/clusters/{cluster_id}").json()["photos"]
+    return cluster_id, int(photos[0]["id"])
+
+
+def test_page_is_served_and_never_offers_a_tournament(client: TestClient) -> None:
+    response = client.get("/")
+
+    assert response.status_code == 200
+    body = response.text
+    assert "不要" in body
+    for phrase in _FORBIDDEN_IN_PAGE:
+        assert phrase not in body, f"页面出现锦标赛话术：{phrase}"
+
+
+def test_page_mode_is_off_unless_calibrating(client: TestClient, tmp_path: Path) -> None:
+    """默认页面只做审片；标定模式（`--calibrate`）才露出量具（作者 2026-11-20）。"""
+    assert 'data-calibrate="0"' in client.get("/").text, "默认不该露分组反馈与诊断"
+    with TestClient(
+        create_app(tmp_path / "cull.sqlite", tmp_path / "thumbs", calibrate=True)
+    ) as calibrated:
+        assert 'data-calibrate="1"' in calibrated.get("/").text
+
+
+def test_static_assets_are_served(client: TestClient) -> None:
+    assert client.get("/static/app.css").status_code == 200
+    script = client.get("/static/app.js")
+    assert script.status_code == 200
+    for phrase in _FORBIDDEN_IN_PAGE:
+        assert phrase not in script.text, f"前端脚本出现锦标赛话术：{phrase}"
+
+
+def test_session_lists_all_clusters_with_progress_and_disclosure(client: TestClient) -> None:
+    payload = _session(client)
+
+    assert payload["progress"] == {"decided": 0, "total": 23}
+    assert len(payload["groups"]) == 8
+    assert payload["window_s"] == 10
+    assert payload["max_span_s"] == 60
+    assert payload["scan"]["excluded"] == {"videos": 0, "png": 0, "raw": 0, "sidecars": 0}
+    assert payload["dropped"] == []
+    first = payload["groups"][0]
+    assert set(first) == {
+        "id",
+        "reason",
+        "size",
+        "started_at",
+        "span_s",
+        "max_gap_s",
+        "device_key",
+        "offset",
+        "decided",
+        "photos",
+        "feedback",
+        "feedback_stale",
+    }
+    assert len(first["photos"]) == first["size"], "时间线要一次拿全成员"
+
+
+def test_single_cluster_carries_members_and_timezone(client: TestClient) -> None:
+    cluster_id = int(_first_group(client)["id"])
+
+    payload = client.get(f"/api/clusters/{cluster_id}").json()
+
+    assert payload["group"]["id"] == cluster_id
+    assert len(payload["photos"]) == payload["group"]["size"]
+    photo = payload["photos"][0]
+    assert photo["taken_offset"] is None, "合成夹具没有偏移 → 页面标时区未知"
+    assert photo["decision"] is None
+    assert photo["width"] == 1024 and photo["height"] == 768
+
+
+def test_unknown_cluster_is_404(client: TestClient) -> None:
+    assert client.get("/api/clusters/99999").status_code == 404
+
+
+def test_marking_a_photo_drop_is_immediately_visible(client: TestClient) -> None:
+    cluster_id, photo_id = _first_photo(client)
+
+    response = client.post("/api/decisions", json={"photo_id": photo_id, "action": "drop"})
+
+    assert response.status_code == 200
+    assert response.json()["decision"]["action"] == "drop"
+    state = _session(client)
+    assert state["progress"]["decided"] == 1
+    assert [entry["photo_id"] for entry in state["dropped"]] == [photo_id]
+    detail = client.get(f"/api/clusters/{cluster_id}").json()
+    assert detail["photos"][0]["decision"] == "drop"
+    assert detail["group"]["decided"] == 1
+
+
+def test_a_new_client_sees_the_same_state(client: TestClient, tmp_path: Path) -> None:
+    _, photo_id = _first_photo(client)
+    client.post("/api/decisions", json={"photo_id": photo_id, "action": "drop"})
+
+    fresh = TestClient(create_app(tmp_path / "cull.sqlite", tmp_path / "thumbs"))
+
+    assert _session(fresh)["progress"]["decided"] == 1
+
+
+def test_deleting_the_marker_undoes_it(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+    client.post("/api/decisions", json={"photo_id": photo_id, "action": "drop"})
+
+    response = client.delete(f"/api/decisions/{photo_id}")
+
+    assert response.status_code == 200
+    assert response.json()["decision"]["undone_at"] is not None
+    state = _session(client)
+    assert state["progress"]["decided"] == 0
+    assert state["dropped"] == []
+
+
+def test_deleting_a_marker_that_does_not_exist_is_404(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    assert client.delete(f"/api/decisions/{photo_id}").status_code == 404
+
+
+def test_marking_an_unknown_photo_is_404(client: TestClient) -> None:
+    response = client.post("/api/decisions", json={"photo_id": 99999, "action": "drop"})
+
+    assert response.status_code == 404
+
+
+def test_an_unknown_action_is_rejected(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    response = client.post("/api/decisions", json={"photo_id": photo_id, "action": "maybe"})
+
+    assert response.status_code == 422, "动作只有 keep/drop，别的写法不能被静默接受"
+
+
+def test_marking_the_whole_cluster_drop_is_just_n_posts(client: TestClient) -> None:
+    cluster_id = int(_first_group(client)["id"])
+    photos = client.get(f"/api/clusters/{cluster_id}").json()["photos"]
+
+    for photo in photos:
+        assert (
+            client.post(
+                "/api/decisions", json={"photo_id": photo["id"], "action": "drop"}
+            ).status_code
+            == 200
+        )
+
+    detail = client.get(f"/api/clusters/{cluster_id}").json()
+    assert detail["group"]["decided"] == detail["group"]["size"]
+
+
+def test_thumbnails_are_served_at_both_sizes(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    for size in (160, 320):
+        response = client.get(f"/thumbs/{photo_id}?size={size}")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/jpeg"
+        assert response.content.startswith(b"\xff\xd8")
+
+
+def test_only_the_two_documented_sizes_are_accepted(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    assert client.get(f"/thumbs/{photo_id}?size=999").status_code == 422
+
+
+def test_thumbnail_for_an_unknown_photo_is_404(client: TestClient) -> None:
+    assert client.get("/thumbs/99999").status_code == 404
+
+
+@pytest.mark.parametrize("kind", ["star", "lock"])
+def test_mark_routes_persist_are_idempotent_and_undo(client: TestClient, kind: str) -> None:
+    cluster_id, photo_id = _first_photo(client)
+    body = {"photo_id": photo_id, "kind": kind}
+    first = client.post('/api/marks', json=body)
+    assert first.status_code == 200
+    assert first.json()['mark']['kind'] == kind
+    assert client.post('/api/marks', json=body).json() == first.json()
+    state = _session(client)
+    assert state['progress']['decided'] == 1
+    assert state['groups'][0]['photos'][0]['marks'] == [kind]
+    assert state['dropped'] == []
+    detail = client.get(f'/api/clusters/{cluster_id}').json()
+    assert detail['photos'][0]['marks'] == [kind]
+    assert detail['group']['decided'] == 1
+    undone = client.delete(f'/api/marks/{photo_id}?kind={kind}')
+    assert undone.status_code == 200
+    assert undone.json()['mark']['undone_at'] is not None
+    assert _session(client)['progress']['decided'] == 0
+    assert client.delete(f'/api/marks/{photo_id}?kind={kind}').status_code == 404
+
+
+def test_mark_routes_reject_lock_drop_both_directions(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+    assert client.post('/api/marks', json={'photo_id': photo_id, 'kind': 'lock'}).status_code == 200
+    assert client.post('/api/decisions', json={
+        'photo_id': photo_id, 'action': 'drop',
+    }).status_code == 409
+    client.delete(f'/api/marks/{photo_id}?kind=lock')
+    assert client.post('/api/decisions', json={
+        'photo_id': photo_id, 'action': 'drop',
+    }).status_code == 200
+    assert client.post('/api/marks', json={'photo_id': photo_id, 'kind': 'lock'}).status_code == 409
+    assert client.post('/api/marks', json={'photo_id': photo_id, 'kind': 'star'}).status_code == 200
+    assert _session(client)['progress']['decided'] == 1
+
+
+@pytest.mark.parametrize('body', [
+    {}, {'photo_id': 1}, {'photo_id': 1, 'kind': 'maybe'}, {'kind': 'star'},
+    {'photo_id': 'bad', 'kind': 'star'},
+])
+def test_mark_post_validation(client: TestClient, body: dict[str, object]) -> None:
+    assert client.post('/api/marks', json=body).status_code == 422
+
+
+@pytest.mark.parametrize('query', ['', '?kind=maybe'])
+def test_mark_delete_requires_valid_kind(client: TestClient, query: str) -> None:
+    assert client.delete(f'/api/marks/1{query}').status_code == 422
+
+
+def test_mark_unknown_photo_is_404(client: TestClient) -> None:
+    assert client.post('/api/marks', json={'photo_id': 99999, 'kind': 'star'}).status_code == 404
+    assert client.delete('/api/marks/99999?kind=star').status_code == 404
+
+
+# ------------------------------------------------------- 信号：载荷形状（M2-1 步骤 6）
+
+# 合成夹具在默认切点下一个信号都不触发，所以断言"形状"时用一刀把主张逼出来；
+# 切点调高不是结论，只是让断言有对象（M5）。
+_FORCE_CLAIMS = signals.Cutoffs(sharpness=1e6)
+
+
+@pytest.fixture(scope="module")
+def rated_db(
+    tmp_path_factory: pytest.TempPathFactory, library: LibraryManifest
+) -> Path:
+    """只扫一个场景（5 张）并评一次分：解码是这些测试里唯一贵的东西，形状与张数无关。"""
+    db = tmp_path_factory.mktemp("rated") / "rated.sqlite"
+    index.scan_folder(library.library_root / "scene-01", db)
+    group.rebuild(db)
+    scores.run(db, cutoffs=_FORCE_CLAIMS)
+    return db
+
+
+@pytest.fixture
+def rated_client(rated_db: Path, tmp_path: Path) -> TestClient:
+    # 每个测试拿一份**库副本**：复制 20KB 比重新扫描 + 评分快一个数量级。
+    db = tmp_path / "rated.sqlite"
+    shutil.copyfile(rated_db, db)
+    return TestClient(create_app(db, tmp_path / "thumbs"))
+
+
+def test_session_says_honestly_that_no_rate_run_happened(client: TestClient) -> None:
+    assert _session(client)["signals"] is None, "没跑过 rate 就是 null，不假装算过"
+
+
+def test_session_carries_params_counts_and_per_signal_agreement(
+    rated_client: TestClient,
+) -> None:
+    block = _session(rated_client)["signals"]
+
+    assert block is not None
+    assert set(block) == {"params", "counts", "agreement"}
+    assert set(block["params"]) == {"algo", "cutoffs"}
+    assert block["params"]["algo"] == "+".join(
+        signals.ALGO[signal] for signal in signals.SIGNALS
+    )
+    assert block["params"]["cutoffs"] == _FORCE_CLAIMS.as_payload()
+    assert block["counts"] == {"flagged": 5, "agree": 0, "disagree": 0, "orphaned": 0}
+    agreement = block["agreement"]
+    assert [entry["signal"] for entry in agreement] == list(signals.SIGNALS)
+    for entry in agreement:
+        assert set(entry) == {"signal", "agree", "disagree", "rate"}
+        assert entry["rate"] is None, "分母 0 是 null"
+
+
+def test_photo_payload_carries_only_the_triggered_signals(rated_client: TestClient) -> None:
+    groups = _session(rated_client)["groups"]
+
+    for cluster in groups:
+        for photo in cluster["photos"]:
+            assert [flag["signal"] for flag in photo["signals"]] == ["sharpness"]
+            assert set(photo["signals"][0]) == {"signal", "value", "tag", "verdict"}
+            assert photo["signals"][0]["tag"] == "blur"
+            assert photo["signals"][0]["verdict"] is None
+
+
+def test_an_untriggered_photo_carries_an_empty_signal_list(client: TestClient) -> None:
+    groups = _session(client)["groups"]
+
+    assert all(photo["signals"] == [] for cluster in groups for photo in cluster["photos"])
+
+
+# ------------------------------------------------------- 信号表态路由（M2-1 步骤 7）
+
+
+def _first_rated_photo(client: TestClient) -> int:
+    return int(_session(client)["groups"][0]["photos"][0]["id"])
+
+
+def test_signal_verdict_routes_record_change_and_undo(rated_client: TestClient) -> None:
+    photo_id = _first_rated_photo(rated_client)
+    body = {"signal": "sharpness", "verdict": "agree"}
+
+    first = rated_client.post(f"/api/signals/{photo_id}/verdict", json=body)
+    assert first.status_code == 200
+    assert first.json()["verdict"]["verdict"] == "agree"
+    assert first.json()["verdict"]["algo_at"] == signals.ALGO["sharpness"]
+    block = _session(rated_client)["signals"]
+    assert block["counts"] == {"flagged": 5, "agree": 1, "disagree": 0, "orphaned": 0}
+    assert block["agreement"][0]["rate"] == 1.0
+
+    changed = rated_client.post(
+        f"/api/signals/{photo_id}/verdict", json={"signal": "sharpness", "verdict": "disagree"}
+    )
+    assert changed.status_code == 200
+    assert changed.json()["verdict"]["id"] == first.json()["verdict"]["id"], "改判同一个 id"
+    assert _session(rated_client)["signals"]["agreement"][0]["rate"] == 0.0
+
+    undone = rated_client.delete(f"/api/signals/{photo_id}/verdict?signal=sharpness")
+    assert undone.status_code == 200
+    assert undone.json()["verdict"]["undone_at"] is not None
+    assert _session(rated_client)["signals"]["counts"] == {
+        "flagged": 5,
+        "agree": 0,
+        "disagree": 0,
+        "orphaned": 0,
+    }
+    assert rated_client.delete(
+        f"/api/signals/{photo_id}/verdict?signal=sharpness"
+    ).status_code == 404
+
+
+def test_signal_verdict_for_an_unknown_photo_is_404(rated_client: TestClient) -> None:
+    response = rated_client.post(
+        "/api/signals/99999/verdict", json={"signal": "sharpness", "verdict": "agree"}
+    )
+
+    assert response.status_code == 404
+
+
+def test_signal_verdict_without_a_claim_is_404(client: TestClient) -> None:
+    photo_id = _first_rated_photo(client)
+
+    response = client.post(
+        f"/api/signals/{photo_id}/verdict", json={"signal": "sharpness", "verdict": "agree"}
+    )
+
+    assert response.status_code == 404, "没有主张就没有可表态的对象"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"signal": "sharpness"},
+        {"verdict": "agree"},
+        {"signal": "noise", "verdict": "agree"},
+        {"signal": "sharpness", "verdict": "maybe"},
+        {"signal": ["sharpness"], "verdict": "agree"},
+    ],
+)
+def test_signal_verdict_post_validation(rated_client: TestClient, body: dict[str, object]) -> None:
+    assert rated_client.post("/api/signals/1/verdict", json=body).status_code == 422
+
+
+@pytest.mark.parametrize("query", ["", "?signal=noise"])
+def test_signal_verdict_delete_requires_a_valid_signal(
+    rated_client: TestClient, query: str
+) -> None:
+    assert rated_client.delete(f"/api/signals/1/verdict{query}").status_code == 422
+
+
+# ------------------------------------------------------- 右栏与顶栏（M2-1 步骤 8）
+
+
+def test_the_page_carries_a_workbench_instead_of_a_rail(client: TestClient) -> None:
+    body = client.get("/").text
+
+    assert 'id="workbench"' in body
+    assert 'id="app-rail"' in body, "左侧极简导航 + 暗房画布（2026-11-23 重设计）"
+    assert 'id="trash-view"' in body and 'id="library-view"' in body
+    assert 'id="wb-100"' in body and 'id="wb-pair"' not in body
+    assert "展示默认值，非标定" in body, "一致率旁边必须常挂这句话（M5）"
+    assert 'id="only-flagged"' in body
+    assert 'id="agreement"' in body
+
+
+def test_the_page_documents_escape_as_returning_to_the_grid(client: TestClient) -> None:
+    body = client.get("/").text
+
+    assert "关大图" not in body
+    assert "总览 (Esc)" in body
+
+
+def test_the_script_reads_signals_and_never_computes_them(client: TestClient) -> None:
+    script = client.get("/static/app.js").text
+
+    assert "/api/signals/" in script
+    assert "还没算过信号" in script, "没跑过 rate 就如实说，不现场算"
+    assert "signals.ALGO" not in script
+    assert "/full/" in script, "100% 必须请求原图像素，而不是把 1600 放大"
+    for phrase in _FORBIDDEN_IN_PAGE:
+        assert phrase not in script
+
+
+def test_the_hidden_rule_still_beats_display_rules(client: TestClient) -> None:
+    css = client.get("/static/app.css").text
+
+    assert "[hidden]" in css and "display: none !important" in css
+
+
+# ------------------------------------------------------- 诊断开关与试用轨迹（M2.5）
+
+
+def test_the_page_hides_the_calibration_instruments_by_default(client: TestClient) -> None:
+    body = client.get("/").text
+
+    assert 'id="diagnostic"' in body, "诊断开关必须在"
+    assert 'id="calibrate-card" hidden' in body, "标定卡片默认隐藏"
+    assert 'id="agreement" class="agreement" hidden' in body, "一致率默认不出现"
+    assert 'id="agreement-note" class="note" hidden' in body
+    # 2026-11-19 作者决定：试用备注与「看不清待定」都删掉（试用已结束，出口不再留在产品里）。
+    assert 'id="note-input"' not in body
+    assert 'id="defer-photo"' not in body
+
+
+def test_the_script_traces_locally_and_gates_the_votes(client: TestClient) -> None:
+    script = client.get("/static/app.js").text
+
+    assert "/api/trials/" in script, "轨迹只发本地路由"
+    assert "navigator.sendBeacon" in script, "关页面时最后一笔也要落库"
+    assert "state.diagnostic" in script
+    assert "sendBeacon(\"https" not in script
+    for word in ("analytics", "gtag", "sentry", "http://", "https://"):
+        assert word not in script, f"轨迹不许外发：{word}"
+
+
+def test_the_trace_route_is_the_only_new_one(rated_client: TestClient) -> None:
+    response = rated_client.post(
+        "/api/trials/s-abc12345/events",
+        json={"events": [{"seq": 1, "kind": "session_start"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["append"]["appended"] == 1
+
+
+# ------------------------------------------------------- 工作台（2026-11-19 重设计 S1）
+
+
+def test_large_previews_are_served_for_the_workbench(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    for size in (960, 1600):
+        response = client.get(f"/thumbs/{photo_id}?size={size}")
+        assert response.status_code == 200
+        assert response.content.startswith(b"\xff\xd8")
+
+
+def test_full_preview_keeps_the_original_pixel_size(client: TestClient) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    _, photo_id = _first_photo(client)
+
+    response = client.get(f"/full/{photo_id}")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    with Image.open(BytesIO(response.content)) as decoded:
+        assert decoded.size == (1024, 768), "100% 是原图像素：合成夹具就是 1024×768"
+
+
+def test_full_preview_for_an_unknown_photo_is_404(client: TestClient) -> None:
+    assert client.get("/full/99999").status_code == 404
+
+
+def test_the_workbench_keeps_the_grid_card_markup(client: TestClient) -> None:
+    body = client.get("/").text
+
+    assert 'id="timeline"' in body, "网格仍是默认态"
+    assert 'class="photos"' not in body, "网格由脚本渲染，模板只提供容器"
+
+
+def test_quarantine_routes_preview_purge_list_and_restore(
+    writable_library: LibraryManifest, tmp_path: Path
+) -> None:
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(writable_library.library_root, db)
+    group.rebuild(db)
+    with TestClient(create_app(db, tmp_path / "thumbs")) as local:
+        target = _session(local)["groups"][0]["photos"][0]
+        photo_id = int(target["id"])
+        photo_path = Path(str(target["path"]))
+        drop_res = local.post("/api/decisions", json={"photo_id": photo_id, "action": "drop"})
+        assert drop_res.status_code == 200
+
+        preview = local.get("/api/quarantine/preview")
+        assert preview.status_code == 200
+        assert preview.json()["preview"]["count"] == 1
+        assert photo_path.exists()
+
+        # 未确认不允许移出
+        assert local.post("/api/quarantine/purge", json={"confirm": False}).status_code == 422
+
+        purged = local.post("/api/quarantine/purge", json={"confirm": True})
+        assert purged.status_code == 200
+        assert purged.json()["purge"]["moved"] == 1
+        assert not photo_path.exists()
+        assert _session(local)["dropped"] == []
+        assert _session(local)["scan"]["quarantined"] == 1
+
+        batches = local.get("/api/quarantine/batches")
+        assert batches.status_code == 200
+        assert len(batches.json()["batches"]) == 1
+        batch_id = int(batches.json()["batches"][0]["id"])
+        assert batches.json()["batches"][0]["active_count"] == 1
+
+        # 参数校验
+        assert local.post("/api/quarantine/restore", json={}).status_code == 422
+        assert local.post(
+            "/api/quarantine/restore", json={"batch_id": 1, "photo_id": 1}
+        ).status_code == 422
+        assert local.post("/api/quarantine/restore", json={"batch_id": 999}).status_code == 404
+
+        restored = local.post("/api/quarantine/restore", json={"batch_id": batch_id})
+        assert restored.status_code == 200
+        assert restored.json()["restore"]["restored"] == 1
+        assert photo_path.exists()
+        assert _session(local)["scan"]["quarantined"] == 0

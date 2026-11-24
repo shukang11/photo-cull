@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cull · 本地看片</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23f4f4f5%22%20stroke-width%3D%221.6%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%225%22%20fill%3D%22%23111113%22%20stroke%3D%22none%22%2F%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2212%22%20r%3D%227.5%22%2F%3E%3Cline%20x1%3D%2213.8%22%20y1%3D%228.8%22%20x2%3D%2218.4%22%20y2%3D%2216.7%22%2F%3E%3Cline%20x1%3D%2210.2%22%20y1%3D%228.8%22%20x2%3D%2219.3%22%20y2%3D%228.8%22%2F%3E%3Cline%20x1%3D%228.3%22%20y1%3D%2212%22%20x2%3D%2212.9%22%20y2%3D%224.1%22%2F%3E%3Cline%20x1%3D%2210.2%22%20y1%3D%2215.2%22%20x2%3D%225.6%22%20y2%3D%227.3%22%2F%3E%3Cline%20x1%3D%2213.8%22%20y1%3D%2215.2%22%20x2%3D%224.7%22%20y2%3D%2215.2%22%2F%3E%3Cline%20x1%3D%2215.7%22%20y1%3D%2212%22%20x2%3D%2211.1%22%20y2%3D%2219.9%22%2F%3E%3C%2Fsvg%3E">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("cull:theme");
+        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
+      } catch (e) {
+        document.documentElement.dataset.theme = "dark";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-calibrate="{{ '1' if calibrate else '0' }}">
+  <div class="app-shell">
+    <!-- 左侧 52px 极窄暗房功能轨 -->
+    <nav id="app-rail" class="app-rail" aria-label="功能导航">
+      <div class="rail-brand" title="Cull · Darkroom Craft">
+        <svg class="aperture-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5"/>
+          <line x1="14.31" y1="8" x2="20.05" y2="17.94"/>
+          <line x1="9.69" y1="8" x2="21.17" y2="8"/>
+          <line x1="7.38" y1="12" x2="13.12" y2="2.06"/>
+          <line x1="9.69" y1="16" x2="3.95" y2="6.06"/>
+          <line x1="14.31" y1="16" x2="2.83" y2="16"/>
+          <line x1="16.62" y1="12" x2="10.88" y2="21.94"/>
+        </svg>
+      </div>
+      <div class="rail-primary" role="group" aria-label="主视图">
+        <button type="button" id="view-review" class="rail-btn" aria-pressed="true" title="看片">
+          <svg aria-hidden="true"><use href="#icon-eye"/></svg>
+          <span>看片</span>
+        </button>
+        <button type="button" id="view-grid" class="rail-btn" aria-pressed="false" title="总览 (Esc)">
+          <svg aria-hidden="true"><use href="#icon-grid"/></svg>
+          <span>总览</span>
+        </button>
+        <button type="button" id="nav-trash" class="rail-btn" aria-pressed="false" title="待删清单">
+          <svg aria-hidden="true"><use href="#icon-trash"/></svg>
+          <span>待删</span>
+          <span id="trash-badge" class="rail-badge" hidden>0</span>
+        </button>
+      </div>
+      <div class="rail-footer">
+        <button type="button" id="theme-toggle" class="rail-btn" aria-label="切换到日光模式" title="切换到日光模式">
+          <svg aria-hidden="true"><use id="theme-toggle-icon" href="#icon-sun"/></svg>
+          <span id="theme-toggle-label">日光</span>
+        </button>
+        <button type="button" id="nav-library" class="rail-btn" aria-pressed="false" title="图库信息">
+          <svg aria-hidden="true"><use href="#icon-info"/></svg>
+          <span>图库</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="app-main">
+      <!-- 轻提示条：只按需浮现，不常驻占位 -->
+      <div class="toast-stack">
+        <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+        <div id="batch-bar" class="batch-bar" role="status" hidden>
+          <span id="batch-text"></span>
+          <button type="button" id="batch-undo">撤销这一批</button>
+          <button type="button" id="batch-dismiss" class="icon-close" aria-label="关闭">×</button>
+        </div>
+        <div id="done-bar" class="batch-bar is-done" role="status" hidden>
+          <span id="done-text"></span>
+          <button type="button" id="done-review" class="primary">查看待删清单</button>
+          <button type="button" id="done-dismiss" class="icon-close" aria-label="关闭">×</button>
+        </div>
+      </div>
+
+      <!-- 1. 看片（默认）：全屏光学暗房画布 -->
+      <section id="workbench" class="workbench" aria-label="看片" tabindex="-1">
+        <header class="wb-head">
+          <div class="wb-head-left">
+            <button type="button" id="wb-queue-toggle" class="ghost-btn wb-head-btn" aria-controls="wb-queue" aria-expanded="false" title="展开/收起组列表 (Q)">
+              <svg aria-hidden="true"><use href="#icon-sidebar"/></svg>
+              <span>组列表</span>
+              <kbd class="keycap">Q</kbd>
+            </button>
+            <div class="wb-position">
+              <span id="wb-title" class="wb-title">正在读取…</span>
+              <span id="wb-position" class="wb-sub"></span>
+            </div>
+          </div>
+          <div class="wb-head-actions">
+            <div class="segmented" role="group" aria-label="看片范围">
+              <button type="button" id="wb-filter-unreviewed" aria-pressed="true">待看 <span id="wb-unreviewed-count" class="seg-count"></span></button>
+              <button type="button" id="wb-filter-all" aria-pressed="false">全部 <span id="wb-all-count" class="seg-count"></span></button>
+            </div>
+            <button type="button" id="wb-continue" class="ghost-btn" hidden>继续未看</button>
+            <div class="segmented" role="group" aria-label="缩放">
+              <button type="button" id="wb-fit" aria-pressed="true">适屏</button>
+              <button type="button" id="wb-100" aria-pressed="false" title="原图像素 (Enter)">100%</button>
+            </div>
+            <button type="button" id="wb-info-toggle" class="ghost-btn wb-head-btn" aria-controls="wb-info-panel" aria-expanded="false" title="展开/收起照片详情 (I)">
+              <svg aria-hidden="true"><use href="#icon-info"/></svg>
+              <span>详情</span>
+              <kbd class="keycap">I</kbd>
+            </button>
+          </div>
+        </header>
+
+        <!-- 左侧轻量滑出组列表抽屉（默认收起） -->
+        <aside id="wb-queue" class="wb-queue" aria-label="照片组列表" hidden>
+          <div class="drawer-head">
+            <h3>照片组列表</h3>
+            <kbd class="keycap">Q</kbd>
+          </div>
+          <div id="wb-queue-list" class="wb-queue-list"></div>
+        </aside>
+
+        <div class="wb-stage" id="wb-stage">
+          <!-- 600ms 克制 HUD 印记 -->
+          <div id="wb-hud" class="hud-overlay" role="status" aria-live="polite" aria-atomic="true">
+            <span id="wb-hud-dot" class="dot"></span>
+            <span id="wb-hud-text"></span>
+          </div>
+
+          <div id="wb-empty" class="wb-empty" hidden>
+            <p id="wb-empty-title" class="wb-empty-title">待看收件箱已清空</p>
+            <p id="wb-empty-sub" class="wb-empty-sub"></p>
+            <div class="wb-empty-actions">
+              <button type="button" id="wb-show-all" class="primary">查看全部照片</button>
+              <button type="button" id="wb-empty-grid" class="ghost-btn">去照片总览</button>
+            </div>
+          </div>
+
+          <figure class="wb-slot" id="wb-slot">
+            <div class="wb-frame" id="wb-frame">
+              <img id="wb-img-b" alt="" draggable="false" fetchpriority="high">
+              <div class="wb-drop-vignette" aria-hidden="true"></div>
+            </div>
+            <figcaption class="wb-caption">
+              <span id="wb-photo-state" class="wb-photo-state"></span>
+              <span id="wb-cap-b" class="wb-cap"></span>
+            </figcaption>
+          </figure>
+        </div>
+
+        <!-- 底部暗房悬浮毛玻璃胶囊（Floating Dock） -->
+        <footer class="wb-foot">
+          <span id="wb-counts" class="wb-counts"></span>
+          <div class="wb-actions-center floating-dock" role="toolbar" aria-label="看片操作">
+            <button type="button" id="wb-prev-photo" class="nav-pill" aria-label="上一张" title="上一张 (←)">
+              <svg aria-hidden="true"><use href="#icon-chevron-left"/></svg>
+            </button>
+            <span class="dock-sep" aria-hidden="true"></span>
+            <button type="button" id="wb-lock" class="action-pill" aria-label="保护" aria-pressed="false" title="保护不删 (A)">
+              <svg aria-hidden="true"><use href="#icon-lock"/></svg>
+              <span>保护</span>
+              <kbd class="keycap" data-keycap="lock">A</kbd>
+            </button>
+            <button type="button" id="wb-drop" class="action-pill is-danger-action" title="标为不要 (C)">
+              <svg aria-hidden="true"><use href="#icon-trash"/></svg>
+              <span id="wb-drop-label">不要</span>
+              <kbd class="keycap" data-keycap="drop">C</kbd>
+            </button>
+            <span class="dock-sep" aria-hidden="true"></span>
+            <button type="button" id="wb-next-photo" class="nav-pill" aria-label="下一张" title="下一张 (→)">
+              <svg aria-hidden="true"><use href="#icon-chevron-right"/></svg>
+            </button>
+          </div>
+          <div class="wb-review">
+            <button type="button" id="wb-skip" class="ghost-btn wb-skip-btn" aria-label="下一组" title="跳到下一组 (↓)">
+              <span>下一组</span>
+              <kbd class="keycap">↓</kbd>
+            </button>
+          </div>
+        </footer>
+
+        <!-- 底部连续暗房胶片带 -->
+        <div class="wb-strip" id="wb-strip" role="group" aria-label="本组照片"></div>
+
+        <!-- 右侧结构化 EXIF & 瑕疵信号滑出抽屉（默认收起） -->
+        <aside class="wb-info" id="wb-info-panel" aria-label="照片详情" hidden>
+          <div class="wb-info-head">
+            <h2>照片详情</h2>
+            <button type="button" id="wb-star" class="ghost-btn star-btn" aria-label="星标" aria-pressed="false" title="喜欢 / 星标 (S)">
+              <svg aria-hidden="true"><use href="#icon-star"/></svg>
+              <span>星标</span>
+              <kbd class="keycap" data-keycap="star">S</kbd>
+            </button>
+          </div>
+          <div id="wb-info-body" class="wb-info-body"></div>
+          <div id="wb-feedback" class="group-feedback" role="group" aria-label="分组反馈"></div>
+          <ul id="wb-signals" class="signal-list"></ul>
+          <p id="wb-note" class="note" hidden></p>
+        </aside>
+      </section>
+
+      <!-- 2. 总览：无框灯箱（Light Table） -->
+      <section id="grid-view" class="grid-view" hidden aria-label="照片总览">
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1>照片总览</h1>
+            <span id="progress" class="progress-text">正在读库…</span>
+            <progress id="review-meter" class="review-meter" aria-label="浏览进度" value="0" max="1"></progress>
+          </div>
+          <div class="view-filters" role="group" aria-label="筛选">
+            <label class="filter-chip"><input type="checkbox" id="only-unviewed"> <span>只看未看</span></label>
+            <label class="filter-chip"><input type="checkbox" id="only-undone"> <span>只看未处理</span></label>
+            <label class="filter-chip"><input type="checkbox" id="only-starred"> <span>只看星标</span></label>
+            <label class="filter-chip" hidden><input type="checkbox" id="only-flagged"> <span>只看有瑕疵</span></label>
+          </div>
+        </header>
+        <div class="grid-body">
+          <nav class="day-nav" aria-labelledby="dates-heading">
+            <h2 id="dates-heading">按日期跳转</h2>
+            <ul id="day-list"></ul>
+          </nav>
+          <main class="timeline" id="timeline">
+            <p class="empty">正在读库…</p>
+          </main>
+        </div>
+      </section>
+
+      <!-- 3. 待删清单：安全同盘隔离 + 历史批次一键放回 -->
+      <section id="trash-view" class="trash-view" hidden aria-label="待删清单">
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1>待删清单（<span id="wrapup-count" class="tabular">0</span> 张）</h1>
+            <p id="wrapup-progress" class="progress-text"></p>
+          </div>
+          <div class="trash-actions">
+            <button type="button" id="wrapup-continue" class="primary">继续看未看的照片</button>
+            <button type="button" id="wrapup-resume" class="ghost-btn">回到上次位置</button>
+            <button type="button" id="wrapup-copy" class="ghost-btn">复制路径清单</button>
+            <button type="button" id="wrapup-purge" class="danger-btn" disabled>移到隔离目录…</button>
+          </div>
+        </header>
+        <p class="trash-reassure">
+          <span class="dot dot-done" aria-hidden="true"></span>
+          <span>这里仅列出你标了「不要」的照片，原片仍在硬盘原处；确认移出后只同盘移入 <code>_cull_trash</code>，随时可从下方批次记录或命令行原路放回。</span>
+        </p>
+        <p id="wrapup-note" class="note toast-inline" role="status" hidden></p>
+        <ul id="wrapup-list" class="wrapup-list"></ul>
+        <section id="quarantine-history" class="quarantine-history" hidden>
+          <h2>已隔离批次（可原路放回）</h2>
+          <ul id="quarantine-batches" class="quarantine-batches"></ul>
+        </section>
+      </section>
+
+      <!-- 毛玻璃景深隔离确认弹窗 -->
+      <div id="purge-modal" class="purge-dialog" role="dialog" aria-modal="true" aria-labelledby="purge-modal-title" hidden>
+        <div class="purge-dialog-card">
+          <h2 id="purge-modal-title">确认移到隔离目录</h2>
+          <p id="purge-modal-summary" class="purge-modal-summary"></p>
+          <p id="purge-modal-roots" class="purge-modal-roots"></p>
+          <p class="purge-modal-safe-note">
+            <span class="dot dot-done" aria-hidden="true"></span>
+            <span>不会永久删除文件；移出后可随时整批或单张原路放回。</span>
+          </p>
+          <div class="purge-dialog-actions">
+            <button type="button" id="purge-modal-cancel" class="ghost-btn">取消</button>
+            <button type="button" id="purge-modal-confirm" class="danger-btn is-solid">确认移入隔离目录</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. 图库概况与物理键帽快捷键设置 -->
+      <section id="library-view" class="library-view" hidden aria-label="图库信息">
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1>图库概况</h1>
+            <p class="progress-text">所有操作仅保存在本地数据库中，绝不上传或直接删除原图。</p>
+          </div>
+        </header>
+        <div class="library-cards">
+          <div class="lib-card">
+            <h2>索引记录</h2>
+            <p id="scan-note" class="lib-value"></p>
+          </div>
+          <div class="lib-card">
+            <h2>分组状态</h2>
+            <p id="window-note" class="lib-value"></p>
+          </div>
+          <div class="lib-card">
+            <h2>保护锁</h2>
+            <p id="locked-count" class="lib-value">已保护 0 张</p>
+          </div>
+          <div class="lib-card lib-card-wide">
+            <div class="shortcut-head">
+              <h2>快捷键设置（避开 Vim 插件冲突）</h2>
+              <button type="button" id="shortcut-reset" class="ghost-btn">恢复默认</button>
+            </div>
+            <div class="shortcut-grid" id="shortcut-list">
+              <div class="shortcut-row">
+                <span>不要 / 恢复保留（兼 Delete）</span>
+                <button type="button" class="shortcut-key" data-shortcut="drop">C</button>
+              </div>
+              <div class="shortcut-row">
+                <span>保护 / 取消保护</span>
+                <button type="button" class="shortcut-key" data-shortcut="lock">A</button>
+              </div>
+              <div class="shortcut-row">
+                <span>喜欢 / 星标</span>
+                <button type="button" class="shortcut-key" data-shortcut="star">S</button>
+              </div>
+            </div>
+            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">Enter</kbd> 100% · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
+            <p id="shortcut-note" class="note" role="status" hidden></p>
+          </div>
+          <div class="lib-card" id="calibrate-card" hidden>
+            <h2>标定诊断（仅 --calibrate）</h2>
+            <label class="filter-chip"><input type="checkbox" id="diagnostic"> <span>开启信号表态</span></label>
+            <p id="agreement" class="agreement" hidden></p>
+            <p id="agreement-note" class="note" hidden>展示默认值，非标定</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="icon-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></symbol>
+    <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="icon-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+    <symbol id="icon-star" viewBox="0 0 24 24"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/></symbol>
+    <symbol id="icon-lock" viewBox="0 0 24 24"><circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></symbol>
+    <symbol id="icon-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="icon-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="icon-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></symbol>
+    <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+    <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  </svg>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+
+# Cull 工作目录（默认落盘库与缩略图缓存）
+.cull/
+
+# 夹具（程序合成，可随时用 tests/fixtures/make_library.py 重建）
+fixtures-out/
+
+# Node（M3 若上本地网页再启用）
+node_modules/
+frontend/dist/
+
+# Data
+data/
+test-photos/
+
+# Research output
+research/*.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Evidence
+.sisyphus/evidence/
+
+# Local agent notes & skills (keep local, do not track)
+.agents/
