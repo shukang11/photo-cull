@@ -140,11 +140,8 @@ def test_review_completes_after_all_large_images_and_resumes_a_partial_group(gri
     with grid.expect_response(lambda r: r.url.endswith(f"/{ids[0]}/viewed") and r.ok):
         grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
     stage = grid.locator("#wb-img-b")
-    expect(grid.locator("#wb-counts")).to_contain_text(f"本组已看 1/{len(ids)}")
+    expect(grid.locator("#wb-counts")).to_have_text(f"本组 {len(ids)} 张 · 留 {len(ids)} / 不要 0")
     expect(stage).to_have_attribute("data-photo", str(ids[0]))
-    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
-        grid.locator("#wb-drop").click()
-    expect(grid.locator("#wb-drop-label")).to_have_text("恢复保留")
 
     # Out-of-order viewing leaves an earlier gap. A later load failure does not fill it.
     later = grid.locator("#wb-strip .strip-group.is-current-group .strip-item").nth(2)
@@ -162,7 +159,6 @@ def test_review_completes_after_all_large_images_and_resumes_a_partial_group(gri
     grid.locator("#nav-trash").click()
     grid.locator("#wrapup-continue").click()
     expect(stage).to_have_attribute("data-photo", str(ids[1]))
-    expect(grid.locator("#wb-counts")).to_contain_text(f"本组已看 3/{len(ids)}")
     for position, photo_id in enumerate(ids[3:], start=3):
         with grid.expect_response(
             lambda r, target=photo_id: r.url.endswith(f"/{target}/viewed") and r.ok
@@ -170,8 +166,22 @@ def test_review_completes_after_all_large_images_and_resumes_a_partial_group(gri
             grid.locator(
                 "#wb-strip .strip-group.is-current-group .strip-item"
             ).nth(position).click()
-    expect(grid.locator("#wb-counts")).to_contain_text("本组已看完")
+    expect(grid.locator("#wb-counts")).not_to_contain_text("本组已看")
     expect(stage).to_have_attribute("data-photo", str(ids[-1]))
+
+    # 标不要后自动前进到下一张，回退确认处于已标不要态且计数更新
+    grid.locator("#wb-strip .strip-group.is-current-group .strip-item").first.click()
+    expect(stage).to_have_attribute("data-photo", str(ids[0]))
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.locator("#wb-drop").click()
+    expect(stage).to_have_attribute("data-photo", str(ids[1]))
+    expect(grid.locator("#wb-counts")).to_have_text(
+        f"本组 {len(ids)} 张 · 留 {len(ids) - 1} / 不要 1"
+    )
+    grid.keyboard.press("ArrowLeft")
+    expect(stage).to_have_attribute("data-photo", str(ids[0]))
+    expect(grid.locator("#wb-drop-label")).to_have_text("恢复保留")
+
     payload = grid.evaluate(session)
     assert payload["review"]["statuses"][str(group["id"])] == "done"
     assert len(payload["dropped"]) == 1
@@ -306,15 +316,21 @@ def test_review_preview_preserves_strip_and_protects_wrapup(grid: Any) -> None:
     expect(stage).to_have_attribute("data-photo", photo)
     payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
     assert payload["dropped"] == []
-    # 默认快捷键：c 标不要，a 保护，s 星标
+    # 默认快捷键：c 标不要（自动前进下一张），回退再按 c 恢复保留（留在当前张），a 保护，s 星标
     with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
         grid.keyboard.press("c")
+    expect(stage).not_to_have_attribute("data-photo", photo)
+    grid.keyboard.press("ArrowLeft")
+    expect(stage).to_have_attribute("data-photo", photo)
     expect(status).to_have_text("已标不要")
     grid.keyboard.press("c")
+    expect(stage).to_have_attribute("data-photo", photo)
     expect(status).to_have_text("默认保留")
     grid.keyboard.press("a")
+    expect(stage).to_have_attribute("data-photo", photo)
     expect(status).to_have_text("已保护")
     grid.keyboard.press("s")
+    expect(stage).to_have_attribute("data-photo", photo)
     expect(grid.locator("#wb-star")).to_have_attribute("aria-pressed", "true")
     grid.keyboard.press("a")
     expect(status).to_have_text("默认保留")
@@ -331,10 +347,16 @@ def test_customizable_shortcuts_rebind_and_persist(grid: Any) -> None:
     expect(drop_btn).to_have_text("Q")
 
     grid.locator("#view-review").click()
+    stage = grid.locator("#wb-img-b")
+    target_photo = stage.get_attribute("data-photo")
     grid.keyboard.press("c")
+    expect(stage).to_have_attribute("data-photo", target_photo)
     expect(grid.locator("#wb-photo-state")).to_have_text("默认保留")
     with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
         grid.keyboard.press("q")
+    expect(stage).not_to_have_attribute("data-photo", target_photo)
+    grid.keyboard.press("ArrowLeft")
+    expect(stage).to_have_attribute("data-photo", target_photo)
     expect(grid.locator("#wb-photo-state")).to_have_text("已标不要")
 
     grid.reload()
@@ -553,7 +575,7 @@ def test_review_queue_and_strip_show_adjacent_groups_and_navigate(grid: Any) -> 
 
 
 def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(grid: Any) -> None:
-    """看片默认只展示待看组，队列与胶片带跟随筛选；全看完留空态并提供一键切全部。"""
+    """看片默认「全部」稳定时间轴且自动定位第 1 组未看；切到「待看」才排除已看组，全看完留空态。"""
     expect = pytest.importorskip("playwright.sync_api").expect
     grid.set_viewport_size({"width": 1280, "height": 800})
     payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
@@ -564,20 +586,35 @@ def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(
     first_id = unviewed[0]["id"]
     second_id = unviewed[1]["id"]
 
-    # 1. 在总览将第 1 个未看组「标为已看」，看片默认「待看」应排除它，且可切到「全部」看回
+    # 1. 在总览将第 1 个未看组「标为已看」，刷新进入看片默认「全部」时间轴并自动定位到第 1 组未看
     first_cluster = grid.locator(f'.cluster[data-cluster="{first_id}"]')
     with grid.expect_response(lambda r: r.url.endswith(f"/groups/{first_id}/review") and r.ok):
         first_cluster.get_by_role("button", name="标为已看").click()
     expect(first_cluster.get_by_role("button", name="已看 ✓")).to_be_visible()
 
-    grid.locator("#view-review").click()
+    grid.reload()
+    grid.locator("#wb-img-b").wait_for()
+    expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
+    expect(grid.locator("#wb-queue-list .queue-item")).to_have_count(len(groups))
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(unviewed[1]["photos"][0]["id"])
+    )
+    # 稳定时间轴下按 ArrowUp / ArrowLeft 可随时退回前面已看组
+    grid.keyboard.press("ArrowUp")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(unviewed[0]["photos"][0]["id"])
+    )
+    grid.keyboard.press("ArrowDown")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(unviewed[1]["photos"][0]["id"])
+    )
+
+    # 主动切到「待看」筛选时排除已看组，切回「全部」可再看到全部组
+    grid.locator("#wb-filter-unreviewed").click()
     expect(grid.locator("#wb-filter-unreviewed")).to_have_attribute("aria-pressed", "true")
     expect(grid.locator("#wb-queue-list .queue-item")).to_have_count(len(unviewed) - 1)
     expect(grid.locator(f'#wb-queue-list .queue-item[data-cluster="{first_id}"]')).to_have_count(0)
     expect(grid.locator(f'#wb-strip .strip-group[data-cluster="{first_id}"]')).to_have_count(0)
-    expect(grid.locator("#wb-img-b")).to_have_attribute(
-        "data-photo", str(unviewed[1]["photos"][0]["id"])
-    )
 
     grid.locator("#wb-filter-all").click()
     expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
@@ -598,7 +635,7 @@ def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(
         grid.locator("#batch-undo").click()
     expect(second_cluster.get_by_role("button", name="标为已看")).to_be_visible()
 
-    # 3. 用「当天标为已看」快速清空全部待看组后，看片停留在空态并提供「查看全部照片」
+    # 3. 用「当天标为已看」快速清空全部待看组后，切「待看」停留在空态并提供「查看全部照片」
     while (remaining_days := grid.locator(".day-mark-done").count()) > 0:
         grid.locator(".day-mark-done").first.click()
         expect(grid.locator(".day-mark-done")).to_have_count(remaining_days - 1)
@@ -612,6 +649,60 @@ def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(
     grid.locator("#wb-show-all").click()
     expect(grid.locator("#wb-empty")).to_be_hidden()
     expect(grid.locator("#wb-img-b")).to_be_visible()
+
+
+def test_review_stable_timeline_auto_advance_and_boundary_hud(grid: Any) -> None:
+    """稳定时间轴回退、待看模式会话保活、标不要自动前进以及方向键边界 HUD。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    groups = payload["groups"]
+    statuses = payload["review"]["statuses"]
+    unviewed = [g for g in groups if statuses.get(str(g["id"])) != "done"]
+    assert len(groups) >= 3
+    assert len(unviewed) >= 2
+    first_photo = str(groups[0]["photos"][0]["id"])
+    first_unviewed_photo = str(unviewed[0]["photos"][0]["id"])
+    second_unviewed_photo = str(unviewed[1]["photos"][0]["id"])
+
+    grid.goto("http://localhost/")
+    stage = grid.locator("#wb-img-b")
+    expect(stage).to_be_visible()
+    expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
+
+    # 默认进入「全部」稳定时间轴，且初始焦点自动定位到第 1 组未看
+    expect(stage).to_have_attribute("data-photo", first_unviewed_photo)
+
+    # 随时按 ArrowUp 可回退到前面已看组，到达首张/首组时给轻 HUD 提示
+    grid.keyboard.press("ArrowUp")
+    expect(stage).to_have_attribute("data-photo", first_photo)
+    grid.keyboard.press("ArrowLeft")
+    expect(grid.locator("#wb-hud-text")).to_have_text("已是第一张")
+    grid.keyboard.press("ArrowUp")
+    expect(grid.locator("#wb-hud-text")).to_have_text("已是第一组")
+
+    # 切到「待看」筛选：看完当前组后往后翻组，按 ArrowUp 仍能退回本次会话刚看过的组
+    grid.locator("#wb-filter-unreviewed").click()
+    grid.wait_for_function("document.querySelector('#wb-img-b').naturalWidth > 0")
+    cur_in_unreviewed = stage.get_attribute("data-photo")
+    grid.keyboard.press("ArrowDown")
+    expect(stage).not_to_have_attribute("data-photo", cur_in_unreviewed)
+    grid.keyboard.press("ArrowUp")
+    expect(stage).to_have_attribute("data-photo", cur_in_unreviewed)
+
+    # 切回全部，按 C 标不要自动前进下一张，回退确认处于 drop 状态，再按 C 恢复保留不跳转
+    grid.locator("#wb-filter-all").click()
+    current_photo = stage.get_attribute("data-photo")
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.keyboard.press("c")
+    expect(stage).not_to_have_attribute("data-photo", current_photo)
+    grid.keyboard.press("ArrowLeft")
+    expect(stage).to_have_attribute("data-photo", current_photo)
+    expect(grid.locator("#wb-photo-state")).to_have_text("已标不要")
+    grid.keyboard.press("c")
+    expect(stage).to_have_attribute("data-photo", current_photo)
+    expect(grid.locator("#wb-photo-state")).to_have_text("默认保留")
+    expect(grid.locator("#wb-counts")).not_to_contain_text("本组已看")
+    assert second_unviewed_photo != first_unviewed_photo
 
 
 def test_trash_view_quarantines_after_confirm_and_restores_batch(
@@ -710,3 +801,139 @@ def test_theme_toggle_switches_and_persists_across_reload(grid: Any) -> None:
     assert grid.evaluate("document.documentElement.dataset.theme") == "dark"
     assert grid.evaluate("localStorage.getItem('cull:theme')") == "dark"
     expect(grid.locator("#theme-toggle-label")).to_have_text("日光")
+
+
+def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
+    writable_library: LibraryManifest, tmp_path: Path
+) -> None:
+    """无图库启动显示引导页，支持切主题、输入路径开扫进入暗房、? 快捷键浮层与切库返回。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    folder = writable_library.library_root / "scene-01"
+    recent_file = tmp_path / "recent.json"
+
+    with (
+        TestClient(create_app(None, None, recent_file=recent_file)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            request = route.request
+            response = client.request(
+                request.method,
+                request.url,
+                content=request.post_data_buffer,
+                headers=request.headers,
+            )
+            route.fulfill(
+                status=response.status_code,
+                headers=dict(response.headers),
+                body=response.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/")
+
+        expect(page.locator("#launch-view")).to_be_visible()
+        expect(page.locator("#app-rail")).to_be_hidden()
+        expect(page.locator("#workbench")).to_be_hidden()
+
+        # 启动页右上角切换暗黑 / 日光模式
+        page.locator("#launch-theme-toggle").click()
+        assert page.evaluate("document.documentElement.dataset.theme") == "light"
+        page.locator("#launch-theme-toggle").click()
+        assert page.evaluate("document.documentElement.dataset.theme") == "dark"
+
+        # 错误路径温和行内提示
+        page.locator("#launch-folder-input").fill(str(tmp_path / "not-found"))
+        page.locator("#launch-open-btn").click()
+        expect(page.locator("#launch-error")).to_be_visible()
+        expect(page.locator("#launch-error")).to_contain_text("找不到这个文件夹")
+
+        # 输入真实合成样张目录并进入暗房
+        page.locator("#launch-folder-input").fill(str(folder))
+        with page.expect_response(lambda r: r.url.endswith("/api/workspace/open") and r.ok):
+            page.locator("#launch-open-btn").click()
+
+        expect(page.locator("#launch-view")).to_be_hidden()
+        expect(page.locator("#app-rail")).to_be_visible()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+
+        # 暗房按 ? 唤出快捷键轻浮层，Esc 关闭
+        page.keyboard.press("?")
+        expect(page.locator("#shortcut-modal")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#shortcut-modal")).to_be_hidden()
+
+        # 点击左侧光圈 Logo 切回引导页，可见返回按钮与最近打开记录
+        page.locator("#rail-brand-btn").click()
+        expect(page.locator("#launch-view")).to_be_visible()
+        expect(page.locator("#launch-back")).to_be_visible()
+        expect(page.locator("#launch-recent")).to_be_visible()
+        expect(page.locator("#launch-recent-list .launch-recent-item")).to_have_count(1)
+
+        page.locator("#launch-back").click()
+        expect(page.locator("#launch-view")).to_be_hidden()
+        expect(page.locator("#workbench")).to_be_visible()
+
+        context.close()
+        browser.close()
+
+
+def test_review_group_dots_and_cross_group_anchor(grid: Any) -> None:
+    """多张组展示可点击微圆点与托盘微标签，跨组移动轻现组锚点提示，单张组自动隐藏圆点。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": 1280, "height": 800})
+    grid.locator("#view-review").click()
+    grid.locator("#wb-filter-all").click()
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    groups = payload["groups"]
+    multi_idx, multi = next((i, g) for i, g in enumerate(groups) if g["size"] >= 3)
+    single = next((g for g in groups if g["size"] == 1), None)
+
+    # 通过组列表跳到多张组，验证组内微圆点数量、点击跳转与不要/保护圆点语义
+    grid.locator("#wb-queue-toggle").click()
+    grid.locator(f'#wb-queue-list .queue-item[data-cluster="{multi["id"]}"]').click()
+    grid.locator("#wb-queue-toggle").click()
+
+    dots = grid.locator("#wb-group-dots")
+    expect(dots).to_be_visible()
+    expect(dots.locator(".wb-group-dot")).to_have_count(multi["size"])
+    expect(dots.locator(".wb-group-dot").first).to_have_class(
+        "wb-group-dot is-current"
+    )
+
+    # 点击第 3 个圆点跳到组内第 3 张
+    dots.locator(".wb-group-dot").nth(2).click()
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(multi["photos"][2]["id"])
+    )
+    expect(dots.locator(".wb-group-dot").nth(2)).to_have_attribute("aria-current", "true")
+
+    # 底部胶片带当前分组托盘展示微标签
+    current_tray = grid.locator("#wb-strip .strip-group.is-current-group")
+    expect(current_tray.locator(".strip-group-head")).to_be_visible()
+    expect(current_tray.locator(".strip-group-label")).to_contain_text(f"{multi['size']}张")
+
+    # 跨组移动触发顶部轻锚点胶囊
+    if multi_idx + 1 < len(groups):
+        grid.keyboard.press("ArrowDown")
+        expected_pos = multi_idx + 2
+        expected_size = groups[multi_idx + 1]["size"]
+    else:
+        grid.keyboard.press("ArrowUp")
+        expected_pos = multi_idx
+        expected_size = groups[multi_idx - 1]["size"]
+    anchor = grid.locator("#wb-group-anchor")
+    expect(anchor).to_contain_text(f"第 {expected_pos} / {len(groups)} 组")
+    expect(anchor).to_contain_text(f"{expected_size} 张")
+
+    # 单张组时隐藏组内圆点
+    if single is not None:
+        grid.locator("#wb-queue-toggle").click()
+        grid.locator(f'#wb-queue-list .queue-item[data-cluster="{single["id"]}"]').click()
+        expect(dots).to_be_hidden()
+

@@ -573,3 +573,102 @@ def test_quarantine_routes_preview_purge_list_and_restore(
         assert restored.json()["restore"]["restored"] == 1
         assert photo_path.exists()
         assert _session(local)["scan"]["quarantined"] == 0
+
+
+# ------------------------------------------------------- 工作区与启动引导页 API
+
+
+def test_unloaded_workspace_serves_launch_page_and_returns_409_for_data_apis(
+    tmp_path: Path,
+) -> None:
+    recent_file = tmp_path / "recent.json"
+    with TestClient(create_app(None, None, recent_file=recent_file)) as local:
+        page = local.get("/")
+        assert page.status_code == 200
+        assert 'data-loaded="0"' in page.text
+        assert 'id="launch-view"' in page.text
+
+        ws = local.get("/api/workspace")
+        assert ws.status_code == 200
+        payload = ws.json()
+        assert payload["loaded"] is False
+        assert payload["folder"] is None
+        assert payload["db_path"] is None
+        assert payload["recent"] == []
+
+        session_res = local.get("/api/session")
+        assert session_res.status_code == 409
+        assert "未选择图库" in session_res.json()["detail"]
+        assert local.get("/api/clusters/1").status_code == 409
+
+
+def test_workspace_open_valid_and_invalid_folder_and_persists_recent(
+    writable_library: LibraryManifest, tmp_path: Path
+) -> None:
+    recent_file = tmp_path / "recent.json"
+    folder = writable_library.library_root / "scene-01"
+
+    with TestClient(create_app(None, None, recent_file=recent_file)) as local:
+        bad = local.post("/api/workspace/open", json={"folder": str(tmp_path / "missing")})
+        assert bad.status_code == 400
+
+        opened = local.post("/api/workspace/open", json={"folder": str(folder)})
+        assert opened.status_code == 200
+        data = opened.json()
+        assert data["folder"] == str(folder.resolve())
+        assert data["photos"] == 5
+        assert data["clusters"] == 1
+        assert data["hashed"] == 5
+        assert (folder / ".cull" / "cull.sqlite").is_file()
+
+        ws = local.get("/api/workspace").json()
+        assert ws["loaded"] is True
+        assert ws["folder"] == str(folder.resolve())
+        assert len(ws["recent"]) == 1
+        assert ws["recent"][0]["name"] == "scene-01"
+        assert ws["recent"][0]["total_photos"] == 5
+        assert ws["recent"][0]["total_clusters"] == 1
+
+        session = _session(local)
+        assert session["progress"] == {"decided": 0, "total": 5}
+
+    # 重启空应用后，最近记录仍可读取
+    with TestClient(create_app(None, None, recent_file=recent_file)) as fresh:
+        ws = fresh.get("/api/workspace").json()
+        assert ws["loaded"] is False
+        assert len(ws["recent"]) == 1
+        assert ws["recent"][0]["folder"] == str(folder.resolve())
+
+
+def test_workspace_pick_folder_handles_macos_and_non_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    recent_file = tmp_path / "recent.json"
+    with TestClient(create_app(None, None, recent_file=recent_file)) as local:
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert local.post("/api/workspace/pick-folder").status_code == 501
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="-128"),
+        )
+        cancelled = local.post("/api/workspace/pick-folder")
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"folder": None, "cancelled": True}
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(
+                returncode=0, stdout="/tmp/my-photos/\n", stderr=""
+            ),
+        )
+        picked = local.post("/api/workspace/pick-folder")
+        assert picked.status_code == 200
+        assert picked.json() == {"folder": "/tmp/my-photos", "cancelled": False}

@@ -36,8 +36,8 @@ def test_version_text_mode_stays_human(cull: Callable[[Sequence[str]], CullRun])
     assert re.fullmatch(r"cull \d+\.\d+\.\d+\n", run.stdout)
 
 
-def test_no_command_is_a_usage_error(cull: Callable[[Sequence[str]], CullRun]) -> None:
-    run = cull([])
+def test_unknown_command_is_a_usage_error(cull: Callable[[Sequence[str]], CullRun]) -> None:
+    run = cull(["no-such-command"])
 
     assert run.exit_code == 2
     assert run.stdout == ""

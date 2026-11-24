@@ -72,26 +72,40 @@ function applyTheme(theme, persist = false) {
   const icon = el("theme-toggle-icon");
   const label = el("theme-toggle-label");
   const isLight = next === "light";
+  const tip = isLight ? "切换到暗黑模式" : "切换到日光模式";
   if (icon) icon.setAttribute("href", isLight ? "#icon-moon" : "#icon-sun");
   if (label) label.textContent = isLight ? "暗黑" : "日光";
   if (btn) {
-    const tip = isLight ? "切换到暗黑模式" : "切换到日光模式";
     btn.title = tip;
     btn.setAttribute("aria-label", tip);
+  }
+  const launchBtn = el("launch-theme-toggle");
+  const launchIcon = el("launch-theme-icon");
+  const launchLabel = el("launch-theme-label");
+  if (launchIcon) launchIcon.setAttribute("href", isLight ? "#icon-moon" : "#icon-sun");
+  if (launchLabel) launchLabel.textContent = isLight ? "暗黑" : "日光";
+  if (launchBtn) {
+    launchBtn.title = tip;
+    launchBtn.setAttribute("aria-label", tip);
   }
 }
 
 const state = {
   session: null,
-  activeView: "review", // "review" | "grid" | "trash" | "library"
-  wbFilter: "unreviewed", // "unreviewed" | "all"
-  wbKeepGroupId: null,
+  workspaceLoaded: document.body.dataset.loaded === "1",
+  workspace: null,
+  launchBusy: false,
+  activeView: document.body.dataset.loaded === "1" ? "review" : "launch", // "launch" | "review" | "grid" | "trash" | "library"
+  wbFilter: "all", // "all" | "unreviewed"
+  wbSessionSeenGroupIds: new Set(),
   onlyUnviewed: false,
   onlyUndone: false,
   onlyStarred: false,
   onlyFlagged: false,
   diagnostic: false,
   focus: null, // {groupId, index}
+  stripInitialized: false,
+  pendingNav: null, // {dir: -1 | 0 | 1, crossedGroup: boolean}
   queueOpen: false,
   zoom: false,
   info: false,
@@ -189,6 +203,7 @@ async function flushTrace() {
 }
 
 function flushTraceOnExit() {
+  if (!state.workspaceLoaded) return;
   record("session_end");
   if (!trace.queue.length || typeof navigator.sendBeacon !== "function") return;
   const blob = new Blob([JSON.stringify({ events: trace.queue })], {
@@ -229,7 +244,7 @@ function visibleGroups() {
 function reviewGroups() {
   const all = groups();
   if (state.wbFilter === "all") return all;
-  return all.filter((g) => reviewOf(g.id) !== "done" || g.id === state.wbKeepGroupId);
+  return all.filter((g) => reviewOf(g.id) !== "done" || state.wbSessionSeenGroupIds.has(g.id));
 }
 
 function activeList() {
@@ -304,6 +319,14 @@ async function refresh() {
     const resume = state.session && state.session.resume;
     if (resume && reviewOf(resume.group_id) !== "done" && goToResume()) {
       showStatus(`已自动回到上次看的位置（第 ${state.focus.index + 1} 张）`);
+    } else {
+      const firstUnreviewed = groups().find((g) => reviewOf(g.id) !== "done");
+      if (firstUnreviewed) {
+        const idx = Math.max(0, firstUnreviewed.photos.findIndex((p) => !wasViewed(p.id)));
+        state.focus = { groupId: firstUnreviewed.id, index: idx };
+      } else {
+        goToResume();
+      }
     }
   }
   const list = activeList();
@@ -318,11 +341,22 @@ async function refresh() {
 }
 
 function setActiveView(view) {
-  if (view !== "review") state.wbKeepGroupId = null;
+  const prevView = state.activeView;
   if (view === "review") {
+    if (prevView !== "review") {
+      state.stripInitialized = false;
+      state.pendingNav = null;
+    }
     const list = reviewGroups();
     if (!state.focus || !list.some((g) => g.id === state.focus.groupId)) {
-      state.focus = list[0] ? { groupId: list[0].id, index: 0 } : null;
+      const firstUnreviewed = list.find((g) => reviewOf(g.id) !== "done");
+      const fallback = firstUnreviewed || list[0] || null;
+      state.focus = fallback
+        ? {
+          groupId: fallback.id,
+          index: Math.max(0, fallback.photos.findIndex((p) => !wasViewed(p.id))),
+        }
+        : null;
     }
   }
   state.activeView = view;
@@ -352,7 +386,9 @@ function setActiveView(view) {
 
 function setWorkbenchFilter(filter) {
   state.wbFilter = filter;
-  state.wbKeepGroupId = null;
+  state.wbSessionSeenGroupIds.clear();
+  state.stripInitialized = false;
+  state.pendingNav = null;
   const list = reviewGroups();
   if (!state.focus || !list.some((g) => g.id === state.focus.groupId)) {
     state.focus = list[0] ? { groupId: list[0].id, index: 0 } : null;
@@ -365,7 +401,11 @@ function setWorkbenchFilter(filter) {
 
 function syncViewMode() {
   const view = state.activeView;
+  const isLaunch = view === "launch";
+  document.body.classList.toggle("launch-open", isLaunch);
   document.body.classList.toggle("wb-open", view === "review");
+  el("app-rail").hidden = isLaunch;
+  el("launch-view").hidden = !isLaunch;
   el("workbench").hidden = view !== "review";
   el("grid-view").hidden = view !== "grid";
   el("trash-view").hidden = view !== "trash";
@@ -382,6 +422,205 @@ function syncViewMode() {
     updateActiveDay();
   } else {
     syncStickyOffsets();
+  }
+}
+
+// ------------------------------------------------------------------ 启动引导页与切库
+
+let launchProgressTimer = null;
+
+function setLaunchError(message) {
+  const node = el("launch-error");
+  if (!node) return;
+  node.textContent = message || "";
+  node.hidden = !message;
+}
+
+function setLaunchStep(activeStep) {
+  const steps = document.querySelectorAll("#launch-steps .launch-step");
+  for (const step of steps) {
+    const idx = Number(step.dataset.step);
+    step.classList.toggle("is-done", idx < activeStep);
+    step.classList.toggle("is-active", idx === activeStep);
+  }
+}
+
+function setLaunchBusy(busy, folder = "") {
+  state.launchBusy = busy;
+  el("launch-form-panel").hidden = busy;
+  el("launch-progress-panel").hidden = !busy;
+  if (launchProgressTimer) {
+    clearInterval(launchProgressTimer);
+    launchProgressTimer = null;
+  }
+  if (busy) {
+    el("launch-progress-folder").textContent = folder;
+    let step = 0;
+    setLaunchStep(step);
+    launchProgressTimer = setInterval(() => {
+      if (step < 2) {
+        step += 1;
+        setLaunchStep(step);
+      }
+    }, 650);
+  }
+}
+
+function formatRecentMeta(entry) {
+  const parts = [];
+  if (entry.total_clusters > 0) {
+    parts.push(`已看 ${entry.reviewed_clusters}/${entry.total_clusters} 组`);
+  } else if (entry.total_photos > 0) {
+    parts.push(`共 ${entry.total_photos} 张`);
+  }
+  return parts;
+}
+
+function renderLaunchView() {
+  const ws = state.workspace;
+  el("launch-back").hidden = !state.workspaceLoaded;
+  el("launch-pick-btn").hidden = !(ws && ws.can_pick_folder);
+  const recentSection = el("launch-recent");
+  const recentList = el("launch-recent-list");
+  const recent = (ws && ws.recent) || [];
+  recentSection.hidden = recent.length === 0;
+  recentList.textContent = "";
+  for (const entry of recent) {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "launch-recent-item";
+    button.addEventListener("click", () => openWorkspace(entry.folder));
+
+    const main = document.createElement("div");
+    main.className = "launch-recent-main";
+    const name = document.createElement("span");
+    name.className = "launch-recent-name";
+    name.textContent = entry.name || shortName(entry.folder);
+    const path = document.createElement("span");
+    path.className = "launch-recent-path";
+    path.textContent = entry.folder;
+    path.title = entry.folder;
+    main.append(name, path);
+
+    const meta = document.createElement("div");
+    meta.className = "launch-recent-meta";
+    const summaryParts = formatRecentMeta(entry);
+    if (summaryParts.length) {
+      const span = document.createElement("span");
+      span.textContent = summaryParts.join(" · ");
+      meta.append(span);
+    }
+    if (entry.dropped > 0) {
+      const dropSpan = document.createElement("span");
+      dropSpan.className = "is-drop";
+      dropSpan.textContent = `待删 ${entry.dropped} 张`;
+      meta.append(dropSpan);
+    }
+
+    button.append(main, meta);
+    li.append(button);
+    recentList.append(li);
+  }
+  syncShortcutUI();
+}
+
+async function fetchWorkspace() {
+  try {
+    const ws = await api("/api/workspace");
+    state.workspace = ws;
+    state.workspaceLoaded = Boolean(ws.loaded);
+    document.body.dataset.loaded = state.workspaceLoaded ? "1" : "0";
+    renderLaunchView();
+    return ws;
+  } catch {
+    return null;
+  }
+}
+
+async function openLaunchView() {
+  setLaunchError("");
+  setLaunchBusy(false);
+  setActiveView("launch");
+  await fetchWorkspace();
+  if (state.workspace && state.workspace.folder) {
+    el("launch-folder-input").value = state.workspace.folder;
+  }
+}
+
+async function pickFolder() {
+  if (state.launchBusy) return;
+  setLaunchError("");
+  const btn = el("launch-pick-btn");
+  btn.disabled = true;
+  try {
+    const result = await api("/api/workspace/pick-folder", { method: "POST" });
+    if (result && !result.cancelled && result.folder) {
+      el("launch-folder-input").value = result.folder;
+      await openWorkspace(result.folder);
+    }
+  } catch (error) {
+    setLaunchError(error.message || "无法打开系统文件夹选择器，请直接粘贴路径");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function openWorkspace(folder) {
+  const cleaned = (folder || "").trim();
+  if (!cleaned) {
+    setLaunchError("请先选择或粘贴照片文件夹路径");
+    el("launch-folder-input").focus();
+    return;
+  }
+  if (state.launchBusy) return;
+  setLaunchError("");
+  setLaunchBusy(true, cleaned);
+  try {
+    await api("/api/workspace/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder: cleaned }),
+    });
+    setLaunchStep(3);
+    state.workspaceLoaded = true;
+    document.body.dataset.loaded = "1";
+    state.session = null;
+    state.resumed = false;
+    state.focus = null;
+    state.stripInitialized = false;
+    state.pendingNav = null;
+    state.wbFilter = "all";
+    state.wbSessionSeenGroupIds = new Set();
+    state.batch = null;
+    state.batches = [];
+    state.doneDismissed = false;
+    clusterEls.clear();
+    dayEls.clear();
+    queueEls.clear();
+    pendingViews.clear();
+    showStatus("");
+    showBatchBar();
+    state.activeView = "review";
+    await refresh();
+    record("session_start");
+    setLaunchBusy(false);
+    el("workbench").focus({ preventScroll: true });
+  } catch (error) {
+    setLaunchBusy(false);
+    setLaunchError(error.message || "无法打开该文件夹，请检查路径是否存在");
+    el("launch-folder-input").focus();
+  }
+}
+
+function toggleShortcutModal(open) {
+  const modal = el("shortcut-modal");
+  if (!modal) return;
+  const shouldOpen = open === undefined ? modal.hidden : Boolean(open);
+  modal.hidden = !shouldOpen;
+  if (shouldOpen) {
+    syncShortcutUI();
+    el("shortcut-modal-close").focus({ preventScroll: true });
   }
 }
 
@@ -448,6 +687,21 @@ function showHud(text, tone = "muted") {
     hud.classList.remove("is-visible");
     hudTimer = null;
   }, reduced ? 400 : 600);
+}
+
+let groupAnchorTimer = null;
+function showGroupAnchor(group, position, totalGroups) {
+  const anchor = el("wb-group-anchor");
+  if (!anchor || !group || position < 0) return;
+  const timePart = group.started_at ? ` · ${group.started_at.slice(11, 19)}` : "";
+  anchor.textContent = `第 ${position + 1} / ${totalGroups} 组${timePart} · ${group.size} 张`;
+  anchor.classList.add("is-visible");
+  if (groupAnchorTimer) clearTimeout(groupAnchorTimer);
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  groupAnchorTimer = setTimeout(() => {
+    anchor.classList.remove("is-visible");
+    groupAnchorTimer = null;
+  }, reduced ? 450 : 750);
 }
 
 function renderProgress() {
@@ -709,8 +963,7 @@ async function continueFromNextUnreviewed() {
     setActiveView("grid");
     return;
   }
-  state.wbFilter = "unreviewed";
-  state.wbKeepGroupId = null;
+  state.wbSessionSeenGroupIds.clear();
   for (const [key, id] of [
     ["onlyUnviewed", "only-unviewed"], ["onlyUndone", "only-undone"],
     ["onlyStarred", "only-starred"], ["onlyFlagged", "only-flagged"],
@@ -783,7 +1036,7 @@ function recordDisplayedPhoto() {
       if (state.activeView === "review" && state.wbFilter === "unreviewed" && currentGroup
           && reviewOf(currentGroup.id) !== "done"
           && review.statuses[String(currentGroup.id)] === "done") {
-        state.wbKeepGroupId = currentGroup.id;
+        state.wbSessionSeenGroupIds.add(currentGroup.id);
       }
       state.session.review = review;
       renderProgress();
@@ -1007,10 +1260,10 @@ function photoCard(group, photo, index) {
 // ------------------------------------------------------------------ 看片暗房
 
 function openWorkbench(group, index) {
-  if (state.wbFilter === "unreviewed" && reviewOf(group.id) === "done") {
+  if (state.wbFilter === "unreviewed" && reviewOf(group.id) === "done"
+      && !state.wbSessionSeenGroupIds.has(group.id)) {
     state.wbFilter = "all";
   }
-  state.wbKeepGroupId = null;
   state.focus = { groupId: group.id, index: Math.max(0, index) };
   state.zoom = false;
   const image = el("wb-img-b");
@@ -1022,7 +1275,6 @@ function openWorkbench(group, index) {
 
 function closeWorkbench() {
   if (state.activeView !== "review") return;
-  state.wbKeepGroupId = null;
   setActiveView("grid");
   updateFocusRing(true);
   const photo = focusedPhoto();
@@ -1049,6 +1301,8 @@ function renderWorkbench() {
   el("wb-empty").hidden = hasContent;
   el("wb-slot").hidden = !hasContent;
   el("wb-strip").hidden = !hasContent;
+  const stripWrap = el("wb-strip-wrap");
+  if (stripWrap) stripWrap.hidden = !hasContent;
   document.querySelector("#workbench .wb-foot").hidden = !hasContent;
   if (!hasContent) {
     el("wb-queue").hidden = true;
@@ -1083,10 +1337,17 @@ function renderWorkbench() {
   el("wb-queue").hidden = !state.queueOpen;
   el("wb-queue-toggle").setAttribute("aria-expanded", String(state.queueOpen));
 
+  const nav = state.pendingNav;
+  state.pendingNav = null;
+
   renderQueue(list, group);
-  paintStage(photo);
+  paintStage(photo, nav);
+  renderGroupDots(group, photo);
   el("wb-cap-b").textContent = shortName(photo.path);
   renderStrip(list, group, photo);
+  if (nav && nav.crossedGroup) {
+    showGroupAnchor(group, position, list.length);
+  }
   renderWorkbenchCounts(group);
   renderInfoPanel(photo);
   el("wb-skip").disabled = position < 0 || position === list.length - 1;
@@ -1110,14 +1371,23 @@ function renderWorkbench() {
   el("wb-drop").disabled = !drop && locked;
 }
 
-function paintStage(photo) {
+function paintStage(photo, nav = null) {
   const image = el("wb-img-b");
   const frame = image.parentElement;
   const source = state.zoom ? `/full/${photo.id}` : `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
-  if (image.dataset.photo !== String(photo.id) || image.dataset.zoom !== String(state.zoom)) {
+  const photoChanged = image.dataset.photo !== String(photo.id);
+  if (photoChanged || image.dataset.zoom !== String(state.zoom)) {
     image.src = source;
     image.dataset.photo = String(photo.id);
     image.dataset.zoom = String(state.zoom);
+  }
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (photoChanged && !state.zoom && nav && nav.dir && !reduced) {
+    image.classList.remove("is-nav-next", "is-nav-prev");
+    void image.offsetWidth;
+    image.classList.add(nav.dir > 0 ? "is-nav-next" : "is-nav-prev");
+  } else if (state.zoom) {
+    image.classList.remove("is-nav-next", "is-nav-prev");
   }
   image.alt = photo.path;
   image.classList.toggle("is-zoomed", state.zoom);
@@ -1130,6 +1400,50 @@ function paintStage(photo) {
     frame.scrollTo(0, 0);
   }
   recordDisplayedPhoto();
+}
+
+function renderGroupDots(group, photo) {
+  const container = el("wb-group-dots");
+  if (!container) return;
+  if (!group || group.size <= 1) {
+    container.hidden = true;
+    container.textContent = "";
+    return;
+  }
+  container.hidden = false;
+  const currentIdx = Math.max(0, group.photos.findIndex((p) => p.id === photo.id));
+  if (group.size > 20) {
+    const pill = document.createElement("span");
+    pill.className = "wb-group-dots-pill tabular";
+    pill.textContent = `${currentIdx + 1} / ${group.size}`;
+    container.replaceChildren(pill);
+    return;
+  }
+  container.replaceChildren(...group.photos.map((entry, idx) => {
+    const dot = document.createElement("button");
+    dot.type = "button";
+    dot.className = "wb-group-dot";
+    const isCurrent = entry.id === photo.id;
+    const isDrop = entry.decision === "drop";
+    const isLock = entry.marks.includes("lock");
+    dot.classList.toggle("is-current", isCurrent);
+    dot.classList.toggle("is-drop", isDrop);
+    dot.classList.toggle("is-lock", isLock);
+    dot.setAttribute("aria-current", String(isCurrent));
+    const stateNote = isDrop ? " · 已标不要" : isLock ? " · 已保护" : "";
+    const label = `第 ${idx + 1} / ${group.size} 张${stateNote} · ${shortName(entry.path)}`;
+    dot.setAttribute("aria-label", label);
+    dot.title = label;
+    dot.addEventListener("click", () => {
+      if (idx === currentIdx) return;
+      state.pendingNav = { dir: idx > currentIdx ? 1 : -1, crossedGroup: false };
+      state.focus = { groupId: group.id, index: idx };
+      renderWorkbench();
+      updateFocusRing();
+      recordFocus();
+    });
+    return dot;
+  }));
 }
 
 function centerFrame(frame) {
@@ -1212,7 +1526,6 @@ function renderQueue(visible, currentGroup) {
       item.append(thumb, meta);
 
       item.addEventListener("click", () => {
-        if (state.wbKeepGroupId !== group.id) state.wbKeepGroupId = null;
         state.focus = { groupId: group.id, index: 0 };
         renderWorkbench();
         updateFocusRing();
@@ -1250,9 +1563,18 @@ function renderStrip(visible, currentGroup, photo) {
   const slice = pos < 0 ? [currentGroup] : visible.slice(start, end);
   const windowKey = slice.map((g) => `${g.id}:${g.photos.map((p) => p.id).join(".")}`).join("|");
 
-  if (strip.dataset.members !== windowKey) {
+  const replacedMembers = strip.dataset.members !== windowKey;
+  let oldAnchorLeft = null;
+  if (replacedMembers && state.stripInitialized) {
+    const oldAnchor = strip.querySelector(`.strip-group[data-cluster="${currentGroup.id}"]`);
+    if (oldAnchor) {
+      oldAnchorLeft = oldAnchor.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+    }
+  }
+
+  if (replacedMembers) {
     strip.dataset.members = windowKey;
-    strip.replaceChildren(...slice.map((group) => {
+    strip.replaceChildren(...slice.map((group, gi) => {
       const box = document.createElement("div");
       box.className = "strip-group";
       box.dataset.cluster = group.id;
@@ -1260,9 +1582,11 @@ function renderStrip(visible, currentGroup, photo) {
       const head = document.createElement("div");
       head.className = "strip-group-head";
       const label = document.createElement("span");
+      label.className = "strip-group-label";
+      const groupNum = (pos < 0 ? 0 : start) + gi + 1;
       label.textContent = group.started_at
         ? `${group.started_at.slice(11, 16)} · ${group.size}张`
-        : `${group.size}张`;
+        : `#${groupNum} · ${group.size}张`;
       const stat = document.createElement("span");
       stat.className = "strip-group-stat";
       head.append(label, stat);
@@ -1284,7 +1608,19 @@ function renderStrip(visible, currentGroup, photo) {
         flags.className = "strip-flags";
         button.append(thumb, flags);
         button.addEventListener("click", () => {
-          if (state.wbKeepGroupId !== group.id) state.wbKeepGroupId = null;
+          const prevGroupId = state.focus?.groupId;
+          const prevIndex = state.focus?.index ?? 0;
+          const crossedGroup = prevGroupId !== group.id;
+          let dir = 0;
+          if (!crossedGroup) {
+            dir = index > prevIndex ? 1 : index < prevIndex ? -1 : 0;
+          } else {
+            const listNow = reviewGroups();
+            const fromPos = listNow.findIndex((g) => g.id === prevGroupId);
+            const toPos = listNow.findIndex((g) => g.id === group.id);
+            dir = toPos >= fromPos ? 1 : -1;
+          }
+          state.pendingNav = { dir, crossedGroup };
           state.focus = { groupId: group.id, index };
           renderWorkbench();
           updateFocusRing();
@@ -1298,11 +1634,20 @@ function renderStrip(visible, currentGroup, photo) {
   }
 
   let current = null;
+  const currentSliceIdx = Math.max(0, slice.findIndex((g) => g.id === currentGroup.id));
   for (let gi = 0; gi < slice.length; gi++) {
     const group = slice[gi];
     const box = strip.children[gi];
     const isCurrentGroup = group.id === currentGroup.id;
     box.classList.toggle("is-current-group", isCurrentGroup);
+    box.dataset.dist = String(Math.min(3, Math.abs(gi - currentSliceIdx)));
+    const label = box.querySelector(".strip-group-label");
+    if (label) {
+      const groupNum = (pos < 0 ? 0 : start) + gi + 1;
+      label.textContent = group.started_at
+        ? `${group.started_at.slice(11, 16)} · ${group.size}张`
+        : `#${groupNum} · ${group.size}张`;
+    }
     const stat = box.querySelector(".strip-group-stat");
     const dropped = group.photos.filter((p) => p.decision === "drop").length;
     const done = reviewOf(group.id) === "done";
@@ -1334,19 +1679,43 @@ function renderStrip(visible, currentGroup, photo) {
     });
   }
   if (!current) return;
+
+  if (replacedMembers && oldAnchorLeft !== null) {
+    const newAnchor = strip.querySelector(`.strip-group[data-cluster="${currentGroup.id}"]`);
+    if (newAnchor) {
+      const newAnchorLeft = newAnchor.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+      strip.scrollLeft += newAnchorLeft - oldAnchorLeft;
+    }
+  }
+
   const bounds = strip.getBoundingClientRect();
   const card = current.getBoundingClientRect();
   const delta = (card.left + card.width / 2) - (bounds.left + bounds.width / 2);
-  if (Math.abs(delta) > 8) strip.scrollBy({ left: delta, behavior: "instant" });
+  const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
+  const targetLeft = Math.max(0, Math.min(maxScroll, strip.scrollLeft + delta));
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const canSmooth = state.stripInitialized && !reduced && (!replacedMembers || oldAnchorLeft !== null);
+  if (Math.abs(targetLeft - strip.scrollLeft) > 2) {
+    strip.scrollTo({ left: targetLeft, behavior: canSmooth ? "smooth" : "instant" });
+  }
+  state.stripInitialized = true;
 }
 
 function renderWorkbenchCounts(group) {
   const dropped = group.photos.filter((p) => p.decision === "drop").length;
+  const kept = group.size - dropped;
   const status = reviewOf(group.id);
-  const viewed = group.photos.filter((photo) => wasViewed(photo.id)).length;
-  const label = status === "done" ? "本组已看完" : `本组已看 ${viewed}/${group.size}`;
-  el("wb-counts").textContent =
-    `${label} · 留 ${group.size - dropped} / 不要 ${dropped}`;
+  if (group.size > 1) {
+    el("wb-counts").textContent = `本组 ${group.size} 张 · 留 ${kept} / 不要 ${dropped}`;
+  } else {
+    const photo = group.photos[0];
+    const stateLabel = photo && photo.decision === "drop"
+      ? "已标不要"
+      : photo && photo.marks.includes("lock")
+        ? "已保护"
+        : "保留";
+    el("wb-counts").textContent = `单张 · ${stateLabel}`;
+  }
   el("wb-counts").dataset.reviewed = String(status === "done");
 }
 
@@ -1694,7 +2063,7 @@ async function setPhotoDrop(group, photo, drop) {
   } catch (error) {
     showRequestError(error);
     await refresh();
-    return;
+    return false;
   }
   record("mark", {
     clusterId: group.id,
@@ -1714,13 +2083,15 @@ async function setPhotoDrop(group, photo, drop) {
     ref.counter.textContent = `已标 ${group.decided}/${group.size}`;
   }
   if (state.activeView === "review") {
-    showHud(drop ? "已标不要" : "已恢复保留", drop ? "drop" : "done");
+    const dropKey = (state.shortcuts.drop || "c").toUpperCase();
+    showHud(drop ? `已标不要 · ${dropKey}` : "已恢复保留", drop ? "drop" : "done");
   }
   renderProgress();
   updateDayStats();
   updateFocusRing();
   renderWorkbench();
   if (state.onlyUndone || state.onlyStarred) await refresh();
+  return true;
 }
 
 async function toggleClusterDone(group, isDone) {
@@ -1834,7 +2205,15 @@ async function toggleFocused() {
   const group = focusedGroup();
   const photo = focusedPhoto();
   if (!group || !photo) return;
-  await setPhotoDrop(group, photo, photo.decision !== "drop");
+  const drop = photo.decision !== "drop";
+  if (drop && photo.marks.includes("lock")) {
+    if (state.activeView === "review") showHud("已保护，无法标不要", "lock");
+    return;
+  }
+  const ok = await setPhotoDrop(group, photo, drop);
+  if (ok && drop && state.activeView === "review") {
+    moveFocus(1, { silentBoundary: true });
+  }
 }
 
 function findPhoto(group, photoId) {
@@ -1884,50 +2263,60 @@ function updateFocusRing(ensureVisible = false) {
   }
 }
 
-function moveFocus(step) {
+function moveFocus(step, { silentBoundary = false } = {}) {
   const group = focusedGroup();
-  if (!group) return;
+  if (!group) return false;
+  const dir = step > 0 ? 1 : -1;
   const next = state.focus.index + step;
   if (next >= 0 && next < group.photos.length) {
     state.focus.index = next;
+    state.pendingNav = { dir, crossedGroup: false };
     if (state.activeView === "review") renderWorkbench();
     updateFocusRing(true);
     recordFocus();
-    return;
+    return true;
   }
   const list = activeList();
   const position = list.findIndex((entry) => entry.id === group.id);
   const target = position < 0 ? null : list[position + step];
-  if (!target || !target.photos.length) return;
-  if (state.activeView === "review" && state.wbKeepGroupId !== target.id) {
-    state.wbKeepGroupId = null;
+  if (!target || !target.photos.length) {
+    if (state.activeView === "review" && !silentBoundary) {
+      showHud(step < 0 ? "已是第一张" : "已是最后一张", "muted");
+    }
+    return false;
   }
   state.focus = {
     groupId: target.id,
     index: step > 0 ? 0 : target.photos.length - 1,
   };
+  state.pendingNav = { dir, crossedGroup: true };
   if (state.activeView === "review") {
     renderWorkbench();
   } else {
     updateFocusRing(true);
   }
   recordFocus();
+  return true;
 }
 
-function moveCluster(step) {
+function moveCluster(step, { silentBoundary = false } = {}) {
   const list = activeList();
-  if (!list.length) return;
+  if (!list.length) return false;
   const current = state.focus ? list.findIndex((g) => g.id === state.focus.groupId) : -1;
   const next = Math.max(0, Math.min(list.length - 1, current + step));
   const group = list[next];
-  if (next === current) return;
-  if (state.activeView === "review" && state.wbKeepGroupId !== group.id) {
-    state.wbKeepGroupId = null;
+  if (next === current) {
+    if (state.activeView === "review" && !silentBoundary) {
+      showHud(step < 0 ? "已是第一组" : "已是最后一组", "muted");
+    }
+    return false;
   }
   state.focus = { groupId: group.id, index: 0 };
+  state.pendingNav = { dir: step > 0 ? 1 : -1, crossedGroup: true };
   if (state.activeView === "review") renderWorkbench();
   else updateFocusRing(true);
   recordFocus();
+  return true;
 }
 
 // ------------------------------------------------------------------ 格式化
@@ -1982,6 +2371,20 @@ document.addEventListener("keydown", async (event) => {
   }
 
   if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const shortcutModal = el("shortcut-modal");
+  if (shortcutModal && !shortcutModal.hidden) {
+    if (event.key === "Escape" || event.key === "?") {
+      event.preventDefault();
+      toggleShortcutModal(false);
+    }
+    return;
+  }
+  if (state.activeView === "launch") {
+    if (event.key === "Escape" && state.workspaceLoaded && !state.launchBusy) {
+      setActiveView("review");
+    }
+    return;
+  }
   if (state.activeView === "trash" || state.activeView === "library") {
     if (event.key === "Escape") {
       if (state.activeView === "trash" && !el("purge-modal").hidden) {
@@ -1994,6 +2397,11 @@ document.addEventListener("keydown", async (event) => {
   }
   const tag = event.target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (event.key === "?") {
+    event.preventDefault();
+    toggleShortcutModal(true);
+    return;
+  }
   if (state.activeView === "review" && !event.shiftKey) {
     if (event.key === "ArrowRight") {
       event.preventDefault();
@@ -2178,10 +2586,27 @@ el("view-review").addEventListener("click", () => setActiveView("review"));
 el("view-grid").addEventListener("click", () => setActiveView("grid"));
 el("nav-trash").addEventListener("click", () => setActiveView("trash"));
 el("nav-library").addEventListener("click", () => setActiveView("library"));
-el("theme-toggle").addEventListener("click", () => {
+el("rail-brand-btn").addEventListener("click", () => openLaunchView());
+el("library-switch-folder").addEventListener("click", () => openLaunchView());
+el("launch-back").addEventListener("click", () => {
+  if (state.workspaceLoaded) setActiveView("review");
+});
+el("launch-pick-btn").addEventListener("click", () => pickFolder());
+el("launch-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  openWorkspace(el("launch-folder-input").value);
+});
+el("launch-folder-input").addEventListener("input", () => setLaunchError(""));
+el("shortcut-modal-close").addEventListener("click", () => toggleShortcutModal(false));
+el("shortcut-modal").addEventListener("click", (event) => {
+  if (event.target === el("shortcut-modal")) toggleShortcutModal(false);
+});
+const toggleTheme = () => {
   const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
   applyTheme(current === "light" ? "dark" : "light", true);
-});
+};
+el("theme-toggle").addEventListener("click", toggleTheme);
+el("launch-theme-toggle").addEventListener("click", toggleTheme);
 applyTheme(loadTheme(), false);
 
 el("wb-filter-unreviewed").addEventListener("click", () => setWorkbenchFilter("unreviewed"));
@@ -2213,5 +2638,15 @@ el("shortcut-reset").addEventListener("click", () => {
   el("shortcut-note").textContent = "已恢复默认快捷键（不要 C · 保护 A · 星标 S）";
 });
 
-record("session_start");
-refresh();
+async function bootstrap() {
+  syncShortcutUI();
+  if (state.workspaceLoaded) {
+    record("session_start");
+    await refresh();
+    return;
+  }
+  syncViewMode();
+  await fetchWorkspace();
+}
+
+bootstrap();

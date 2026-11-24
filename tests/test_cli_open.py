@@ -192,3 +192,71 @@ def test_open_missing_folder_returns_error_without_creating_dot_cull(
 
     assert code == int(cli.ExitCode.ERROR)
     assert not (missing / ".cull").exists()
+
+
+def test_open_without_folder_starts_launch_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: dict[str, object] = {}
+
+    def fake_create_app(
+        db_path: Path | None, thumbs_root: Path | None, *, calibrate: bool
+    ) -> object:
+        recorded["db"] = db_path
+        recorded["thumbs"] = thumbs_root
+        recorded["calibrate"] = calibrate
+        return object()
+
+    def fake_run(app: object, **kwargs: object) -> None:
+        recorded["app"] = app
+        recorded.update(kwargs)
+
+    monkeypatch.setattr(review, "create_app", fake_create_app)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+
+    code = cli.main(["open", "--port", "9012", "--no-browser"])
+
+    assert code == 0
+    assert recorded["db"] is None
+    assert recorded["thumbs"] is None
+    assert recorded["calibrate"] is False
+    assert recorded["host"] == "127.0.0.1", "P3：不允许绑 0.0.0.0"
+    assert recorded["port"] == 9012
+
+
+def test_bare_cull_starts_launch_mode_and_schedules_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: dict[str, object] = {}
+    opened_urls: list[str] = []
+
+    class FakeTimer:
+        def cancel(self) -> None:
+            recorded["cancelled"] = True
+
+    def fake_schedule(url: str) -> FakeTimer:
+        opened_urls.append(url)
+        return FakeTimer()
+
+    def fake_create_app(
+        db_path: Path | None, thumbs_root: Path | None, *, calibrate: bool
+    ) -> object:
+        recorded["db"] = db_path
+        recorded["thumbs"] = thumbs_root
+        recorded["calibrate"] = calibrate
+        return object()
+
+    def fake_run(app: object, **kwargs: object) -> None:
+        recorded.update(kwargs)
+
+    monkeypatch.setattr(cli, "_schedule_browser_open", fake_schedule)
+    monkeypatch.setattr(review, "create_app", fake_create_app)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+
+    code = cli.main([])
+
+    assert code == 0
+    assert recorded["db"] is None
+    assert recorded["thumbs"] is None
+    assert recorded["host"] == "127.0.0.1"
+    assert recorded["port"] == 8765
+    assert opened_urls == ["http://127.0.0.1:8765"]
+    assert recorded["cancelled"] is True

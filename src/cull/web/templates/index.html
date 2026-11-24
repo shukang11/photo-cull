@@ -17,11 +17,11 @@
   </script>
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body data-calibrate="{{ '1' if calibrate else '0' }}">
+<body data-calibrate="{{ '1' if calibrate else '0' }}" data-loaded="{{ '1' if workspace_loaded else '0' }}" class="{{ '' if workspace_loaded else 'launch-open' }}">
   <div class="app-shell">
     <!-- 左侧 52px 极窄暗房功能轨 -->
-    <nav id="app-rail" class="app-rail" aria-label="功能导航">
-      <div class="rail-brand" title="Cull · Darkroom Craft">
+    <nav id="app-rail" class="app-rail" aria-label="功能导航"{{ '' if workspace_loaded else ' hidden' }}>
+      <button type="button" id="rail-brand-btn" class="rail-brand" title="切换照片文件夹" aria-label="切换照片文件夹">
         <svg class="aperture-icon" viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="12" cy="12" r="9.5"/>
           <line x1="14.31" y1="8" x2="20.05" y2="17.94"/>
@@ -31,7 +31,7 @@
           <line x1="14.31" y1="16" x2="2.83" y2="16"/>
           <line x1="16.62" y1="12" x2="10.88" y2="21.94"/>
         </svg>
-      </div>
+      </button>
       <div class="rail-primary" role="group" aria-label="主视图">
         <button type="button" id="view-review" class="rail-btn" aria-pressed="true" title="看片">
           <svg aria-hidden="true"><use href="#icon-eye"/></svg>
@@ -75,8 +75,126 @@
         </div>
       </div>
 
+      <!-- 0. 启动引导页：无图库或切换文件夹时全屏居中 -->
+      <section id="launch-view" class="launch-view" aria-label="开始挑片"{{ ' hidden' if workspace_loaded else '' }}>
+        <div class="launch-topbar">
+          <button type="button" id="launch-back" class="ghost-btn launch-back-btn" hidden>
+            <svg aria-hidden="true"><use href="#icon-chevron-left"/></svg>
+            <span>返回当前图库</span>
+          </button>
+          <button type="button" id="launch-theme-toggle" class="ghost-btn launch-theme-btn" aria-label="切换到日光模式" title="切换到日光模式">
+            <svg aria-hidden="true"><use id="launch-theme-icon" href="#icon-sun"/></svg>
+            <span id="launch-theme-label">日光</span>
+          </button>
+        </div>
+
+        <div class="launch-container">
+          <header class="launch-hero">
+            <div class="launch-brand-mark" aria-hidden="true">
+              <svg class="launch-aperture" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9.5"/>
+                <line x1="14.31" y1="8" x2="20.05" y2="17.94"/>
+                <line x1="9.69" y1="8" x2="21.17" y2="8"/>
+                <line x1="7.38" y1="12" x2="13.12" y2="2.06"/>
+                <line x1="9.69" y1="16" x2="3.95" y2="6.06"/>
+                <line x1="14.31" y1="16" x2="2.83" y2="16"/>
+                <line x1="16.62" y1="12" x2="10.88" y2="21.94"/>
+              </svg>
+            </div>
+            <h1 class="launch-wordmark">Cull</h1>
+            <p class="launch-tagline">本地暗房挑片 · 帮你归组排雷，由你拍板</p>
+          </header>
+
+          <!-- 主操作区：投片槽卡片 -->
+          <div class="launch-card">
+            <div id="launch-form-panel" class="launch-form-panel">
+              <button type="button" id="launch-pick-btn" class="launch-dropzone" hidden>
+                <span class="launch-dropzone-icon" aria-hidden="true">
+                  <svg><use href="#icon-folder"/></svg>
+                </span>
+                <span class="launch-dropzone-copy">
+                  <span class="launch-dropzone-title">选择照片文件夹</span>
+                  <span class="launch-dropzone-sub">在 Finder 中选取相册目录，自动索引并进入暗房</span>
+                </span>
+                <span class="launch-dropzone-arrow" aria-hidden="true">
+                  <svg><use href="#icon-chevron-right"/></svg>
+                </span>
+              </button>
+
+              <form id="launch-form" class="launch-form" novalidate>
+                <label class="launch-input-label" for="launch-folder-input">照片文件夹路径</label>
+                <div class="launch-input-row">
+                  <input
+                    type="text"
+                    id="launch-folder-input"
+                    class="launch-input mono"
+                    placeholder="粘贴路径，例如 /Users/you/Pictures/Trip"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <button type="submit" id="launch-open-btn" class="primary launch-open-btn">开始挑片</button>
+                </div>
+                <p id="launch-error" class="launch-error" role="alert" hidden></p>
+              </form>
+            </div>
+
+            <!-- 3 步光学进度态（原位平滑切换） -->
+            <div id="launch-progress-panel" class="launch-progress-panel" role="status" aria-live="polite" hidden>
+              <div class="launch-progress-head">
+                <span class="launch-progress-spinner" aria-hidden="true"></span>
+                <div class="launch-progress-meta">
+                  <p class="launch-progress-title">正在准备暗房…</p>
+                  <p id="launch-progress-folder" class="launch-progress-folder mono"></p>
+                </div>
+              </div>
+              <ol class="launch-steps" id="launch-steps">
+                <li class="launch-step" data-step="0">
+                  <span class="launch-step-dot" aria-hidden="true"></span>
+                  <span class="launch-step-name">索引照片</span>
+                </li>
+                <li class="launch-step" data-step="1">
+                  <span class="launch-step-dot" aria-hidden="true"></span>
+                  <span class="launch-step-name">连拍分组</span>
+                </li>
+                <li class="launch-step" data-step="2">
+                  <span class="launch-step-dot" aria-hidden="true"></span>
+                  <span class="launch-step-name">瑕疵检测</span>
+                </li>
+              </ol>
+              <p class="launch-progress-hint">所有索引均在本地完成，绝不改动或删除原图</p>
+            </div>
+          </div>
+
+          <!-- 零回忆「最近打开」区 -->
+          <section id="launch-recent" class="launch-recent" aria-labelledby="launch-recent-heading" hidden>
+            <h2 id="launch-recent-heading" class="launch-section-title">最近打开</h2>
+            <ul id="launch-recent-list" class="launch-recent-list"></ul>
+          </section>
+
+          <!-- 心理安全感微徽章 -->
+          <ul class="launch-badges" aria-label="安全承诺">
+            <li><span class="dot dot-done" aria-hidden="true"></span><span>100% 本地离线</span></li>
+            <li><span class="dot dot-done" aria-hidden="true"></span><span>永不直接删除原图</span></li>
+            <li><span class="dot dot-done" aria-hidden="true"></span><span>纯 CPU 零模型下载</span></li>
+          </ul>
+
+          <!-- 底部键盘节奏预告 -->
+          <div class="launch-keys" aria-label="常用快捷键预告">
+            <span><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片</span>
+            <span class="launch-keys-sep" aria-hidden="true">·</span>
+            <span><kbd class="keycap" data-keycap="drop">C</kbd> 标不要</span>
+            <span class="launch-keys-sep" aria-hidden="true">·</span>
+            <span><kbd class="keycap" data-keycap="lock">A</kbd> 保护</span>
+            <span class="launch-keys-sep" aria-hidden="true">·</span>
+            <span><kbd class="keycap">Enter</kbd> 100%</span>
+            <span class="launch-keys-sep" aria-hidden="true">·</span>
+            <span><kbd class="keycap">?</kbd> 快捷键</span>
+          </div>
+        </div>
+      </section>
+
       <!-- 1. 看片（默认）：全屏光学暗房画布 -->
-      <section id="workbench" class="workbench" aria-label="看片" tabindex="-1">
+      <section id="workbench" class="workbench" aria-label="看片" tabindex="-1"{{ '' if workspace_loaded else ' hidden' }}>
         <header class="wb-head">
           <div class="wb-head-left">
             <button type="button" id="wb-queue-toggle" class="ghost-btn wb-head-btn" aria-controls="wb-queue" aria-expanded="false" title="展开/收起组列表 (Q)">
@@ -91,8 +209,8 @@
           </div>
           <div class="wb-head-actions">
             <div class="segmented" role="group" aria-label="看片范围">
-              <button type="button" id="wb-filter-unreviewed" aria-pressed="true">待看 <span id="wb-unreviewed-count" class="seg-count"></span></button>
-              <button type="button" id="wb-filter-all" aria-pressed="false">全部 <span id="wb-all-count" class="seg-count"></span></button>
+              <button type="button" id="wb-filter-unreviewed" aria-pressed="false">待看 <span id="wb-unreviewed-count" class="seg-count"></span></button>
+              <button type="button" id="wb-filter-all" aria-pressed="true">全部 <span id="wb-all-count" class="seg-count"></span></button>
             </div>
             <button type="button" id="wb-continue" class="ghost-btn" hidden>继续未看</button>
             <div class="segmented" role="group" aria-label="缩放">
@@ -122,6 +240,8 @@
             <span id="wb-hud-dot" class="dot"></span>
             <span id="wb-hud-text"></span>
           </div>
+          <!-- 750ms 跨组轻锚点提示 -->
+          <div id="wb-group-anchor" class="group-anchor-overlay" role="status" aria-live="polite" aria-atomic="true"></div>
 
           <div id="wb-empty" class="wb-empty" hidden>
             <p id="wb-empty-title" class="wb-empty-title">待看收件箱已清空</p>
@@ -138,6 +258,7 @@
               <div class="wb-drop-vignette" aria-hidden="true"></div>
             </div>
             <figcaption class="wb-caption">
+              <div id="wb-group-dots" class="wb-group-dots" role="group" aria-label="组内照片" hidden></div>
               <span id="wb-photo-state" class="wb-photo-state"></span>
               <span id="wb-cap-b" class="wb-cap"></span>
             </figcaption>
@@ -175,8 +296,11 @@
           </div>
         </footer>
 
-        <!-- 底部连续暗房胶片带 -->
-        <div class="wb-strip" id="wb-strip" role="group" aria-label="本组照片"></div>
+        <!-- 底部连续暗房胶片带（微弧景深拨盘） -->
+        <div class="wb-strip-wrap" id="wb-strip-wrap">
+          <div class="wb-strip-playhead" aria-hidden="true"></div>
+          <div class="wb-strip" id="wb-strip" role="group" aria-label="本组照片"></div>
+        </div>
 
         <!-- 右侧结构化 EXIF & 瑕疵信号滑出抽屉（默认收起） -->
         <aside class="wb-info" id="wb-info-panel" aria-label="照片详情" hidden>
@@ -271,6 +395,9 @@
             <h1>图库概况</h1>
             <p class="progress-text">所有操作仅保存在本地数据库中，绝不上传或直接删除原图。</p>
           </div>
+          <div class="trash-actions">
+            <button type="button" id="library-switch-folder" class="ghost-btn">切换文件夹</button>
+          </div>
         </header>
         <div class="library-cards">
           <div class="lib-card">
@@ -315,6 +442,43 @@
           </div>
         </div>
       </section>
+      <!-- ? 快捷键速查轻浮层 -->
+      <div id="shortcut-modal" class="purge-dialog shortcut-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcut-modal-title" hidden>
+        <div class="purge-dialog-card shortcut-modal-card">
+          <div class="shortcut-modal-head">
+            <h2 id="shortcut-modal-title">快捷键速查</h2>
+            <button type="button" id="shortcut-modal-close" class="icon-close ghost-btn" aria-label="关闭">×</button>
+          </div>
+          <div class="shortcut-modal-groups">
+            <div class="shortcut-modal-group">
+              <h3>看片标定</h3>
+              <ul>
+                <li><span>不要 / 恢复保留</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="drop">C</kbd> <kbd class="keycap">Delete</kbd></span></li>
+                <li><span>保护不删 / 取消保护</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="lock">A</kbd></span></li>
+                <li><span>喜欢 / 星标</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="star">S</kbd></span></li>
+              </ul>
+            </div>
+            <div class="shortcut-modal-group">
+              <h3>导航与缩放</h3>
+              <ul>
+                <li><span>上一张 / 下一张</span><span class="shortcut-modal-keys"><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd></span></li>
+                <li><span>上一组 / 下一组</span><span class="shortcut-modal-keys"><kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd></span></li>
+                <li><span>切换 100% 原图像素</span><span class="shortcut-modal-keys"><kbd class="keycap">Enter</kbd></span></li>
+                <li><span>退出缩放 / 返回总览</span><span class="shortcut-modal-keys"><kbd class="keycap">Esc</kbd></span></li>
+              </ul>
+            </div>
+            <div class="shortcut-modal-group">
+              <h3>暗房面板</h3>
+              <ul>
+                <li><span>展开 / 收起组列表</span><span class="shortcut-modal-keys"><kbd class="keycap">Q</kbd></span></li>
+                <li><span>展开 / 收起照片详情</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd></span></li>
+                <li><span>打开 / 关闭本速查表</span><span class="shortcut-modal-keys"><kbd class="keycap">?</kbd></span></li>
+              </ul>
+            </div>
+          </div>
+          <p class="shortcut-modal-foot">可在左侧「图库」页自定义不要 / 保护 / 星标按键，按 <kbd class="keycap">Esc</kbd> 关闭</p>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -330,6 +494,7 @@
     <symbol id="icon-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></symbol>
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
     <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
   </svg>
 
   <script src="/static/app.js"></script>

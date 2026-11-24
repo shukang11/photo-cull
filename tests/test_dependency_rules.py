@@ -78,7 +78,7 @@ def test_signals_does_not_know_about_paths_or_the_database() -> None:
     assert not forbidden, f"signals 不再是纯函数模块：{sorted(forbidden)}"
 
 
-def test_review_exposes_exactly_twenty_three_routes() -> None:
+def test_review_exposes_exactly_twenty_six_routes() -> None:
     """路由计数不再靠文档自觉（module-boundaries §四之二）：直接数 @app. 装饰器。"""
     tree = ast.parse((SRC / "review.py").read_text(encoding="utf-8"))
     routes = [
@@ -92,8 +92,9 @@ def test_review_exposes_exactly_twenty_three_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 23, (
-        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由（preview / purge / batches / restore）"
+    assert len(routes) == 26, (
+        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 3 条工作区路由"
+        "（workspace / pick-folder / open）"
     )
 
 

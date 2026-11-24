@@ -61,6 +61,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.version:
         return _run_version(fmt, started)
 
+    if args.command is None:
+        launch_args = argparse.Namespace(
+            command="open",
+            folder=None,
+            db=None,
+            port=8765,
+            time_window=10,
+            no_browser=False,
+            calibrate=False,
+        )
+        return _guard(_run_open, launch_args, fmt, started)
+
     handler = _HANDLERS.get(args.command)
     if handler is None:
         parser.print_help(sys.stderr)
@@ -198,6 +210,26 @@ def _schedule_browser_open(url: str) -> threading.Timer:
 
 
 def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    port: int = args.port
+
+    if args.folder is None:
+        import uvicorn
+
+        from cull import review as review_module
+
+        db_path = None if args.db is None else Path(args.db)
+        thumbs_root = None if db_path is None else db_path.parent / "thumbs"
+        url = f"http://{review_module.HOST}:{port}"
+        _progress(f"open: 启动本地引导页 {url}（按 Ctrl+C 停止）")
+        app = review_module.create_app(db_path, thumbs_root, calibrate=args.calibrate)
+        timer = None if args.no_browser else _schedule_browser_open(url)
+        try:
+            uvicorn.run(app, host=review_module.HOST, port=port, log_level="warning")
+        finally:
+            if timer is not None:
+                timer.cancel()
+        return int(ExitCode.OK)
+
     root = Path(args.folder).resolve()
     if not root.is_dir():
         msg = f"不是文件夹：{root}"
@@ -206,7 +238,6 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     db_path = root / ".cull" / "cull.sqlite" if args.db is None else Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     window_s: int = args.time_window
-    port: int = args.port
 
     _progress(f"open: [1/4] 索引 {root}（db {db_path}）")
     scan_report = index.scan_folder(root, db_path)
@@ -365,7 +396,12 @@ def _build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="一行启动：增量 scan → group → rate → 打开本地审查页（只绑 127.0.0.1）",
     )
-    open_command.add_argument("folder", help="要索引并打开审查页的照片文件夹")
+    open_command.add_argument(
+        "folder",
+        nargs="?",
+        default=None,
+        help="要索引并打开审查页的照片文件夹（省略则进入应用内启动引导页）",
+    )
     open_command.add_argument(
         "--db",
         default=None,
