@@ -626,30 +626,214 @@ function toggleShortcutModal(open) {
 
 // ------------------------------------------------------------------ 全局状态与图库信息
 
+function clusterReasonLabel(reason, size) {
+  if (reason === "near-duplicate") return "相似图";
+  if (reason === "visual-similar") return "画面相似";
+  if (reason === "no-time") return "独照";
+  return size >= 2 ? "连拍" : "独照";
+}
+
+function renderClusteringSettings() {
+  const cfg = state.session && state.session.clustering;
+  if (!cfg) return;
+  const modeEl = el("cfg-group-mode");
+  const modelEl = el("cfg-visual-model");
+  const visThEl = el("cfg-visual-threshold");
+  const phashEl = el("cfg-phash-threshold");
+  const maxEl = el("cfg-max-group-size");
+  const winEl = el("cfg-window-s");
+  const noteEl = el("model-status-note");
+  const embedBtn = el("btn-run-embed");
+  if (!modeEl || !modelEl) return;
+
+  modeEl.value = cfg.mode || "auto";
+  visThEl.value = String(cfg.visual_threshold ?? 0.82);
+  phashEl.value = String(cfg.phash_threshold ?? 8);
+  maxEl.value = String(cfg.max_group_size ?? 24);
+  winEl.value = String(cfg.window_s ?? 10);
+
+  const models = Array.isArray(cfg.models) ? cfg.models : [];
+  const modelFieldEl = el("cfg-visual-model-field");
+  const dotEl = el("model-status-dot");
+  const setupEl = el("model-setup-action");
+  const prev = modelEl.value;
+  modelEl.innerHTML = "";
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.kind;
+    opt.textContent = m.label;
+    modelEl.appendChild(opt);
+  }
+  const activeKind = cfg.visual_algo || prev || (models[0] && models[0].kind) || "dinov2-small/1";
+  if ([...modelEl.options].some((o) => o.value === activeKind)) {
+    modelEl.value = activeKind;
+  }
+  // 只有一个模型时不露出无意义的下拉框，未来扩展多模型时自动显示
+  if (modelFieldEl) {
+    modelFieldEl.hidden = models.length <= 1;
+  }
+
+  const chosen = models.find((m) => m.kind === modelEl.value) || models[0];
+  const covered = (cfg.embedded_by_kind && cfg.embedded_by_kind[modelEl.value]) || 0;
+  if (!chosen) {
+    noteEl.textContent = "未检测到可用的画面识别模型。";
+    if (dotEl) dotEl.classList.remove("is-ready");
+    if (setupEl) setupEl.hidden = true;
+    embedBtn.hidden = true;
+    embedBtn.disabled = true;
+  } else if (chosen.available) {
+    noteEl.textContent =
+      `本地画面识别已就绪（已分析 ${covered} / ${cfg.total_photos} 张）· 重新分组不影响已有标记`;
+    if (dotEl) dotEl.classList.add("is-ready");
+    if (setupEl) setupEl.hidden = true;
+    embedBtn.hidden = false;
+    embedBtn.disabled = false;
+  } else {
+    noteEl.textContent =
+      "画面识别尚未就绪（当前按拍摄时间与相似图自动归组）· 点击右侧按钮即可本地离线启用";
+    if (dotEl) dotEl.classList.remove("is-ready");
+    if (setupEl) setupEl.hidden = false;
+    embedBtn.hidden = true;
+    embedBtn.disabled = true;
+  }
+}
+
+async function setupVisionModel() {
+  const btn = el("btn-setup-model");
+  const fallbackEl = el("model-setup-fallback");
+  const statusEl = el("clustering-status");
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = "正在准备模型…";
+  if (fallbackEl) fallbackEl.hidden = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在安装并下载本地模型（仅需一次，完成后完全离线可用），请稍候…";
+  try {
+    await api("/api/model/setup", { method: "POST" });
+    await refresh();
+    statusEl.textContent = "本地画面识别已就绪，可点击「分析画面特征」后重新分组。";
+  } catch (err) {
+    statusEl.textContent = `启用未完成：${err.message}。也可在终端运行右侧命令完成配置。`;
+    if (fallbackEl) fallbackEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "一键启用画面识别";
+  }
+}
+
+async function applyGroupSettings() {
+  const btn = el("btn-rebuild-group");
+  const statusEl = el("clustering-status");
+  const payload = {
+    mode: el("cfg-group-mode").value,
+    window_s: Math.max(0, parseInt(el("cfg-window-s").value, 10) || 0),
+    phash_threshold: Math.max(0, parseInt(el("cfg-phash-threshold").value, 10) || 0),
+    visual_threshold: Math.min(1, Math.max(0, parseFloat(el("cfg-visual-threshold").value) || 0.82)),
+    max_group_size: Math.max(2, parseInt(el("cfg-max-group-size").value, 10) || 24),
+    visual_model: el("cfg-visual-model").value || "dinov2-small/1",
+  };
+  btn.disabled = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在重新分组…";
+  try {
+    const res = await api("/api/group/rebuild", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.focus = null;
+    state.stripInitialized = false;
+    await refresh();
+    const g = res.group;
+    statusEl.textContent =
+      `分组完成：共 ${g.clusters} 组（相似图 ${g.near_duplicate} 组，画面相似 ${g.visual_similar} 组），原有标记已全部保留。`;
+  } catch (err) {
+    statusEl.textContent = `重新分组失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveDefaultConfig() {
+  const btn = el("btn-save-default-config");
+  const statusEl = el("clustering-status");
+  const mode = el("cfg-group-mode").value;
+  const payload = {
+    default_mode: mode,
+    time_window: Math.max(0, parseInt(el("cfg-window-s").value, 10) || 0),
+    phash_threshold: Math.max(0, parseInt(el("cfg-phash-threshold").value, 10) || 0),
+    visual_threshold: Math.min(1, Math.max(0, parseFloat(el("cfg-visual-threshold").value) || 0.82)),
+    max_group_size: Math.max(2, parseInt(el("cfg-max-group-size").value, 10) || 24),
+  };
+  btn.disabled = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在保存默认配置…";
+  try {
+    await api("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    statusEl.textContent = "已设为默认配置，后续打开新相册将自动生效。";
+  } catch (err) {
+    statusEl.textContent = `保存默认配置失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function triggerEmbed() {
+  const btn = el("btn-run-embed");
+  const statusEl = el("clustering-status");
+  const model = el("cfg-visual-model").value || "dinov2-small/1";
+  btn.disabled = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在本地分析画面特征，请稍候…";
+  try {
+    const res = await api("/api/embed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
+    });
+    const e = res.embed;
+    await refresh();
+    statusEl.textContent =
+      `画面分析完成（共 ${e.photos} 张，新分析 ${e.computed} 张）。点击「应用并重新分组」立即生效。`;
+  } catch (err) {
+    statusEl.textContent = `画面分析失败：${err.message}`;
+  } finally {
+    renderClusteringSettings();
+  }
+}
+
 function renderHeader() {
   renderProgress();
   const scan = state.session.scan;
   const note = el("scan-note");
   if (!scan) {
-    note.textContent = "还没有扫描记录：请先执行 cull scan";
+    note.textContent = "尚未扫描当前目录";
   } else {
     const excluded = scan.excluded;
-    const skippedText = scan.skipped ? `，跳过 ${scan.skipped} 个异常文件` : "";
-    const quarantinedText = scan.quarantined ? `，已安全隔离 ${scan.quarantined} 张` : "";
-    const missingText = scan.missing ? `，另有 ${scan.missing} 张盘外失联（历史标记已保留）` : "";
+    const skippedText = scan.skipped ? `，跳过 ${scan.skipped} 个无法读取的文件` : "";
+    const quarantinedText = scan.quarantined ? `，已移入隔离区 ${scan.quarantined} 张` : "";
+    const missingText = scan.missing ? `，另有 ${scan.missing} 张原文件已移走（标记已保留）` : "";
     const otherCount = excluded.videos + excluded.png + excluded.raw + excluded.sidecars;
     note.textContent =
       `已索引 ${scan.photos} 张照片${skippedText}${quarantinedText}${missingText}` +
-      (otherCount ? `（另跳过未纳入的文件 ${otherCount} 个：视频 ${excluded.videos} / PNG ${excluded.png} / RAW ${excluded.raw}）` : "");
+      (otherCount ? `（已忽略其他文件 ${otherCount} 个：视频 ${excluded.videos} / PNG ${excluded.png} / RAW ${excluded.raw}）` : "");
   }
+  const cfg = state.session.clustering;
+  const modeNames = { auto: "智能融合", visual: "按画面相似", time: "仅按拍摄时间" };
   el("window-note").textContent =
     state.session.window_s === null
-      ? "还没有分组记录：请先执行 cull group"
-      : (CALIBRATE
-        ? `按拍摄时间自动分组（时间窗 ${state.session.window_s}s：展示默认值，非标定）`
-        : "已按拍摄时间与设备自动分好组");
+      ? "尚未分组"
+      : (cfg
+        ? `${modeNames[cfg.mode] || cfg.mode} · 连拍 ${cfg.window_s} 秒内 · 每组最多 ${cfg.max_group_size} 张` +
+          (state.calibrate ? `（pHash≤${cfg.phash_threshold} · 视觉≥${cfg.visual_threshold}）` : "")
+        : "已自动分好组");
   el("locked-count").textContent = `已保护 ${groups().reduce(
     (sum, g) => sum + g.photos.filter((p) => p.marks.includes("lock")).length, 0)} 张`;
+  renderClusteringSettings();
   syncShortcutUI();
   renderTrashBadge();
   renderAgreement();
@@ -693,8 +877,9 @@ let groupAnchorTimer = null;
 function showGroupAnchor(group, position, totalGroups) {
   const anchor = el("wb-group-anchor");
   if (!anchor || !group || position < 0) return;
+  const reasonTag = clusterReasonLabel(group.reason, group.size);
   const timePart = group.started_at ? ` · ${group.started_at.slice(11, 19)}` : "";
-  anchor.textContent = `第 ${position + 1} / ${totalGroups} 组${timePart} · ${group.size} 张`;
+  anchor.textContent = `第 ${position + 1} / ${totalGroups} 组 · ${reasonTag}${timePart} · ${group.size} 张`;
   anchor.classList.add("is-visible");
   if (groupAnchorTimer) clearTimeout(groupAnchorTimer);
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -2636,6 +2821,25 @@ el("shortcut-reset").addEventListener("click", () => {
   syncShortcutUI();
   el("shortcut-note").hidden = false;
   el("shortcut-note").textContent = "已恢复默认快捷键（不要 C · 保护 A · 星标 S）";
+});
+
+el("btn-rebuild-group").addEventListener("click", applyGroupSettings);
+el("btn-save-default-config").addEventListener("click", saveDefaultConfig);
+el("btn-run-embed").addEventListener("click", triggerEmbed);
+el("btn-setup-model").addEventListener("click", setupVisionModel);
+el("cfg-visual-model").addEventListener("change", renderClusteringSettings);
+el("btn-copy-setup-cmd").addEventListener("click", async () => {
+  const cmd = el("model-setup-cmd")?.textContent?.trim() || "uv run cull config";
+  const btn = el("btn-copy-setup-cmd");
+  try {
+    await navigator.clipboard.writeText(cmd);
+    btn.textContent = "已复制";
+  } catch {
+    btn.textContent = "请手动复制";
+  }
+  window.setTimeout(() => {
+    btn.textContent = "复制命令";
+  }, 1800);
 });
 
 async function bootstrap() {

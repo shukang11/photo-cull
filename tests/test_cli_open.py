@@ -115,6 +115,8 @@ def test_open_forwards_custom_db_port_time_window_and_calibrate(
             "9123",
             "--time-window",
             "0",
+            "--mode",
+            "time",
             "--calibrate",
             "--no-browser",
         ]

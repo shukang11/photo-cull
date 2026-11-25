@@ -32,6 +32,13 @@ def test_group_reports_what_it_covered(
         "photos": 5,
         "no_time": 0,
         "window_s": 10,
+        "mode": "auto",
+        "phash_threshold": 8,
+        "visual_threshold": 0.82,
+        "max_group_size": 24,
+        "visual_algo": None,
+        "near_duplicate": 0,
+        "visual_similar": 0,
     }
 
 

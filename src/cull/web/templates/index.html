@@ -114,7 +114,7 @@
                 </span>
                 <span class="launch-dropzone-copy">
                   <span class="launch-dropzone-title">选择照片文件夹</span>
-                  <span class="launch-dropzone-sub">在 Finder 中选取相册目录，自动索引并进入暗房</span>
+                  <span class="launch-dropzone-sub">选择本地相册目录，自动整理分组并进入暗房</span>
                 </span>
                 <span class="launch-dropzone-arrow" aria-hidden="true">
                   <svg><use href="#icon-chevron-right"/></svg>
@@ -128,7 +128,7 @@
                     type="text"
                     id="launch-folder-input"
                     class="launch-input mono"
-                    placeholder="粘贴路径，例如 /Users/you/Pictures/Trip"
+                    placeholder="输入或粘贴文件夹路径，例如 /Users/you/Pictures/Trip"
                     autocomplete="off"
                     spellcheck="false"
                   >
@@ -143,18 +143,18 @@
               <div class="launch-progress-head">
                 <span class="launch-progress-spinner" aria-hidden="true"></span>
                 <div class="launch-progress-meta">
-                  <p class="launch-progress-title">正在准备暗房…</p>
+                  <p class="launch-progress-title">正在整理相册…</p>
                   <p id="launch-progress-folder" class="launch-progress-folder mono"></p>
                 </div>
               </div>
               <ol class="launch-steps" id="launch-steps">
                 <li class="launch-step" data-step="0">
                   <span class="launch-step-dot" aria-hidden="true"></span>
-                  <span class="launch-step-name">索引照片</span>
+                  <span class="launch-step-name">扫描照片</span>
                 </li>
                 <li class="launch-step" data-step="1">
                   <span class="launch-step-dot" aria-hidden="true"></span>
-                  <span class="launch-step-name">连拍分组</span>
+                  <span class="launch-step-name">智能分组</span>
                 </li>
                 <li class="launch-step" data-step="2">
                   <span class="launch-step-dot" aria-hidden="true"></span>
@@ -393,7 +393,7 @@
         <header class="view-head">
           <div class="view-title-group">
             <h1>图库概况</h1>
-            <p class="progress-text">所有操作仅保存在本地数据库中，绝不上传或直接删除原图。</p>
+            <p class="progress-text">所有操作仅保存在本地，不上传云端，也不直接删除原图。</p>
           </div>
           <div class="trash-actions">
             <button type="button" id="library-switch-folder" class="ghost-btn">切换文件夹</button>
@@ -412,9 +412,63 @@
             <h2>保护锁</h2>
             <p id="locked-count" class="lib-value">已保护 0 张</p>
           </div>
+          <div class="lib-card lib-card-wide" id="clustering-card">
+            <div class="shortcut-head">
+              <h2>智能分组</h2>
+              <div class="cluster-head-actions">
+                <button type="button" id="btn-run-embed" class="ghost-btn">分析画面特征</button>
+                <button type="button" id="btn-save-default-config" class="ghost-btn">设为全局默认</button>
+                <button type="button" id="btn-rebuild-group" class="primary">应用并重新分组</button>
+              </div>
+            </div>
+            <div class="cluster-model-bar" id="model-status-bar">
+              <div class="cluster-model-info">
+                <span class="cluster-status-dot" id="model-status-dot" aria-hidden="true"></span>
+                <p id="model-status-note" class="note cluster-model-note"></p>
+              </div>
+              <div class="cluster-setup-action" id="model-setup-action" hidden>
+                <button type="button" id="btn-setup-model" class="primary">一键启用画面识别</button>
+                <div class="cluster-setup-action" id="model-setup-fallback" hidden>
+                  <code class="cluster-cmd" id="model-setup-cmd">uv run cull config</code>
+                  <button type="button" id="btn-copy-setup-cmd" class="ghost-btn">复制命令</button>
+                </div>
+              </div>
+            </div>
+            <div class="cluster-settings-grid">
+              <label class="cluster-field">
+                <span>分组方式</span>
+                <select id="cfg-group-mode">
+                  <option value="auto">智能融合（推荐）</option>
+                  <option value="visual">按画面相似（忽略拍摄时间）</option>
+                  <option value="time">仅按拍摄时间</option>
+                </select>
+              </label>
+              <label class="cluster-field" id="cfg-visual-model-field" hidden>
+                <span>画面识别模型</span>
+                <select id="cfg-visual-model"></select>
+              </label>
+              <label class="cluster-field">
+                <span>画面匹配严格度（0.50–0.99）</span>
+                <input id="cfg-visual-threshold" type="number" min="0.50" max="0.99" step="0.01" value="0.82">
+              </label>
+              <label class="cluster-field">
+                <span>重复图容差（0–32）</span>
+                <input id="cfg-phash-threshold" type="number" min="0" max="32" step="1" value="8">
+              </label>
+              <label class="cluster-field">
+                <span>单组照片上限</span>
+                <input id="cfg-max-group-size" type="number" min="2" max="200" step="1" value="24">
+              </label>
+              <label class="cluster-field">
+                <span>连拍间隔（秒）</span>
+                <input id="cfg-window-s" type="number" min="0" max="3600" step="1" value="10">
+              </label>
+            </div>
+            <p id="clustering-status" class="note" role="status" hidden></p>
+          </div>
           <div class="lib-card lib-card-wide">
             <div class="shortcut-head">
-              <h2>快捷键设置（避开 Vim 插件冲突）</h2>
+              <h2>快捷键设置</h2>
               <button type="button" id="shortcut-reset" class="ghost-btn">恢复默认</button>
             </div>
             <div class="shortcut-grid" id="shortcut-list">
@@ -451,7 +505,7 @@
           </div>
           <div class="shortcut-modal-groups">
             <div class="shortcut-modal-group">
-              <h3>看片标定</h3>
+              <h3>挑片标记</h3>
               <ul>
                 <li><span>不要 / 恢复保留</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="drop">C</kbd> <kbd class="keycap">Delete</kbd></span></li>
                 <li><span>保护不删 / 取消保护</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="lock">A</kbd></span></li>

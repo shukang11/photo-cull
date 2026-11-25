@@ -672,3 +672,59 @@ def test_workspace_pick_folder_handles_macos_and_non_macos(
         picked = local.post("/api/workspace/pick-folder")
         assert picked.status_code == 200
         assert picked.json() == {"folder": "/tmp/my-photos", "cancelled": False}
+
+
+# ------------------------------------------------------- 分组设置与视觉嵌入路由
+
+
+def test_clustering_routes_rebuild_and_embed_status(
+    writable_library: LibraryManifest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CULL_MODEL_DIR", str(tmp_path / "empty-models"))
+    folder = writable_library.library_root / "scene-01"
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db)
+    scores.run(db)
+    group.rebuild(db, window_s=10)
+
+    with TestClient(create_app(db, tmp_path / "thumbs")) as local:
+        session_data = _session(local)
+        clustering = session_data["clustering"]
+        assert clustering["mode"] == "auto"
+        assert clustering["window_s"] == 10
+        assert clustering["total_photos"] == 5
+        assert len(clustering["models"]) == 1
+        assert clustering["models"][0]["available"] is False
+
+        # 本地无模型时 POST /api/embed 返回 409 而不是静默联网
+        embed_res = local.post("/api/embed", json={"model": "dinov2-small/1"})
+        assert embed_res.status_code == 409
+
+        # 先标一张不要，验证在线重分组不丢决策
+        first_photo_id = session_data["groups"][0]["photos"][0]["id"]
+        assert local.post(
+            "/api/decisions", json={"photo_id": first_photo_id, "action": "drop"}
+        ).status_code == 200
+
+        rebuilt = local.post(
+            "/api/group/rebuild",
+            json={
+                "mode": "time",
+                "window_s": 0,
+                "phash_threshold": 6,
+                "visual_threshold": 0.85,
+                "max_group_size": 12,
+            },
+        )
+        assert rebuilt.status_code == 200
+        assert rebuilt.json()["group"]["mode"] == "time"
+        assert rebuilt.json()["group"]["clusters"] == 5
+
+        after = _session(local)
+        assert after["clustering"]["mode"] == "time"
+        assert after["clustering"]["window_s"] == 0
+        assert after["clustering"]["max_group_size"] == 12
+        assert len(after["dropped"]) == 1
+        assert after["dropped"][0]["photo_id"] == first_photo_id

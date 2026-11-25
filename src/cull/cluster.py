@@ -11,9 +11,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
+
+GroupMode = Literal["auto", "time", "visual"]
+ClusterReason = Literal["time-window", "no-time", "near-duplicate", "visual-similar"]
+
+DEFAULT_PHASH_THRESHOLD = 8
+DEFAULT_VISUAL_THRESHOLD = 0.82
+DEFAULT_MAX_GROUP_SIZE = 24
 
 # 设备键是 ``Make|Model|LensModel[|Serial]`` 的字符串：M1 不拆开比较，
 # 只要求"不同设备/不同镜头绝不相等"。原样保留空段（缺镜头就是空段），
@@ -135,6 +144,279 @@ def _slice_device(
     if current:
         clusters.append(Cluster(reason="time-window", members=_members(current)))
     return clusters
+
+
+@dataclass(frozen=True)
+class GroupConfig:
+    """混合成簇参数：初始阈值均为展示默认值，非标定（M5）。"""
+
+    mode: GroupMode = "auto"
+    window_s: int = 10
+    max_span_s: int = 60
+    phash_threshold: int = DEFAULT_PHASH_THRESHOLD
+    visual_threshold: float = DEFAULT_VISUAL_THRESHOLD
+    max_group_size: int = DEFAULT_MAX_GROUP_SIZE
+
+
+def hamming_distance_64(a: int, b: int) -> int:
+    """两个 64-bit 感知哈希的汉明距离。"""
+    return ((a ^ b) & 0xFFFFFFFFFFFFFFFF).bit_count()
+
+
+def group_photos_hybrid(
+    facts: Iterable[PhotoFact],
+    *,
+    config: GroupConfig = GroupConfig(),
+    phashes: Mapping[int, int] | None = None,
+    embeddings: Mapping[int, Sequence[float]] | None = None,
+) -> list[Cluster]:
+    """三层漏斗成簇：L0 时间窗 + A(pHash 近似副本) + B(视觉质心约束聚类)。
+
+    * ``mode == "time"``：仅跑 L0，保持原有纯时间窗语义。
+    * ``mode == "auto"``：L0 先锁定 ``size >= 2`` 的连拍组，不拆不并；
+      其余散图依次走 A (pHash) → B (视觉质心)。
+    * ``mode == "visual"``：跳过 L0，全量走 A → B。
+    """
+    fact_list = list(facts)
+    if config.mode == "time":
+        return group_photos(fact_list, window_s=config.window_s, max_span_s=config.max_span_s)
+
+    max_size = max(2, config.max_group_size)
+    fixed_clusters: list[Cluster] = []
+    pool: list[PhotoFact] = []
+
+    if config.mode == "auto":
+        for cluster in group_photos(
+            fact_list, window_s=config.window_s, max_span_s=config.max_span_s
+        ):
+            if len(cluster.members) >= 2:
+                fixed_clusters.append(cluster)
+            else:
+                pool.extend(cluster.members)
+    else:
+        pool = sorted(fact_list, key=lambda item: item.id)
+
+    # A 阶段：pHash 近似副本
+    dup_clusters, remaining = _cluster_phash(
+        pool, phashes or {}, threshold=config.phash_threshold, max_size=max_size
+    )
+
+    # B 阶段：视觉向量质心约束聚类
+    vis_clusters, leftovers = _cluster_visual(
+        remaining, embeddings or {}, threshold=config.visual_threshold, max_size=max_size
+    )
+
+    # 仍未成组的照片退回单张簇
+    singles = [
+        Cluster(reason="no-time" if fact.taken is None else "time-window", members=(fact,))
+        for fact in sorted(leftovers, key=lambda item: item.id)
+    ]
+
+    result = [*fixed_clusters, *dup_clusters, *vis_clusters, *singles]
+    result.sort(key=_cluster_sort_key)
+    return result
+
+
+def _cluster_sort_key(cluster: Cluster) -> tuple[int, str, int]:
+    """稳定排序：有时间的簇排在前（按最早时间），无时间的排在后（按最小 id）。"""
+    timed = [m.taken.sort_key() for m in cluster.members if m.taken is not None]
+    min_id = min(m.id for m in cluster.members)
+    if timed:
+        return (0, min(timed).isoformat(), min_id)
+    return (1, "", min_id)
+
+
+def _sort_members(members: list[PhotoFact]) -> tuple[PhotoFact, ...]:
+    return tuple(
+        sorted(
+            members,
+            key=lambda m: (
+                0 if m.taken is not None else 1,
+                "" if m.taken is None else m.taken.sort_key().isoformat(),
+                m.id,
+            ),
+        )
+    )
+
+
+def _cluster_phash(
+    pool: list[PhotoFact],
+    phashes: Mapping[int, int],
+    *,
+    threshold: int,
+    max_size: int,
+) -> tuple[list[Cluster], list[PhotoFact]]:
+    if threshold < 0 or not phashes:
+        return [], pool
+
+    hashed = sorted((fact for fact in pool if fact.id in phashes), key=lambda f: f.id)
+    unhashed = [fact for fact in pool if fact.id not in phashes]
+    if len(hashed) < 2:
+        return [], pool
+
+    edges: list[tuple[int, int, int]] = []
+    for i in range(len(hashed)):
+        id_a = hashed[i].id
+        hash_a = phashes[id_a]
+        for j in range(i + 1, len(hashed)):
+            id_b = hashed[j].id
+            dist = hamming_distance_64(hash_a, phashes[id_b])
+            if dist <= threshold:
+                edges.append((dist, id_a, id_b))
+    edges.sort()
+
+    parent: dict[int, int] = {f.id: f.id for f in hashed}
+    members: dict[int, list[PhotoFact]] = {f.id: [f] for f in hashed}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _, id_a, id_b in edges:
+        ra, rb = find(id_a), find(id_b)
+        if ra == rb:
+            continue
+        if len(members[ra]) + len(members[rb]) > max_size:
+            continue
+        if ra > rb:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        members[ra].extend(members.pop(rb))
+
+    clusters: list[Cluster] = []
+    remaining: list[PhotoFact] = list(unhashed)
+    for root in sorted(members):
+        group = members[root]
+        if len(group) >= 2:
+            clusters.append(Cluster(reason="near-duplicate", members=_sort_members(group)))
+        else:
+            remaining.extend(group)
+    return clusters, remaining
+
+
+def _normalize_vec(raw: Sequence[float]) -> tuple[float, ...] | None:
+    if not raw:
+        return None
+    norm = math.sqrt(sum(v * v for v in raw))
+    if norm <= 1e-12:
+        return None
+    inv = 1.0 / norm
+    return tuple(v * inv for v in raw)
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def _pairwise_visual_edges(
+    ids: list[int],
+    vecs: list[tuple[float, ...]],
+    threshold: float,
+) -> list[tuple[float, int, int]]:
+    """计算两两余弦相似度并抽取超过阈值的候选边；若已装 numpy 则走矩阵乘加速。"""
+    edges: list[tuple[float, int, int]] = []
+    n = len(ids)
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        for i in range(n):
+            vi = vecs[i]
+            id_a = ids[i]
+            for j in range(i + 1, n):
+                sim = _dot(vi, vecs[j])
+                if sim >= threshold:
+                    edges.append((-sim, id_a, ids[j]))
+        edges.sort()
+        return edges
+
+    mat = np.asarray(vecs, dtype=np.float32)
+    sim_mat = mat @ mat.T
+    rows, cols = np.where(np.triu(sim_mat >= threshold, k=1))
+    for r, c in zip(rows.tolist(), cols.tolist(), strict=True):
+        edges.append((-float(sim_mat[r, c]), ids[r], ids[c]))
+    edges.sort()
+    return edges
+
+
+def _cluster_visual(
+    pool: list[PhotoFact],
+    embeddings: Mapping[int, Sequence[float]],
+    *,
+    threshold: float,
+    max_size: int,
+) -> tuple[list[Cluster], list[PhotoFact]]:
+    if not embeddings or len(pool) < 2:
+        return [], pool
+
+    embedded: list[PhotoFact] = []
+    unembedded: list[PhotoFact] = []
+    normed: dict[int, tuple[float, ...]] = {}
+    dim: int | None = None
+
+    for fact in sorted(pool, key=lambda f: f.id):
+        raw = embeddings.get(fact.id)
+        vec = None if raw is None else _normalize_vec(raw)
+        if vec is None:
+            unembedded.append(fact)
+            continue
+        if dim is None:
+            dim = len(vec)
+        if len(vec) != dim:
+            unembedded.append(fact)
+            continue
+        embedded.append(fact)
+        normed[fact.id] = vec
+
+    if len(embedded) < 2:
+        return [], pool
+
+    ids = [f.id for f in embedded]
+    vecs = [normed[pid] for pid in ids]
+    edges = _pairwise_visual_edges(ids, vecs, threshold)
+
+    parent: dict[int, int] = {f.id: f.id for f in embedded}
+    members: dict[int, list[PhotoFact]] = {f.id: [f] for f in embedded}
+    sum_vecs: dict[int, list[float]] = {pid: list(normed[pid]) for pid in ids}
+    centroids: dict[int, tuple[float, ...]] = {pid: normed[pid] for pid in ids}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _, id_a, id_b in edges:
+        ra, rb = find(id_a), find(id_b)
+        if ra == rb:
+            continue
+        if len(members[ra]) + len(members[rb]) > max_size:
+            continue
+        if _dot(centroids[ra], centroids[rb]) < threshold:
+            continue
+        if ra > rb:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        members[ra].extend(members.pop(rb))
+        vec_a = sum_vecs[ra]
+        vec_b = sum_vecs.pop(rb)
+        merged_sum = [x + y for x, y in zip(vec_a, vec_b, strict=True)]
+        sum_vecs[ra] = merged_sum
+        centroids.pop(rb)
+        merged_centroid = _normalize_vec(merged_sum)
+        if merged_centroid is not None:
+            centroids[ra] = merged_centroid
+
+    clusters: list[Cluster] = []
+    leftovers: list[PhotoFact] = list(unembedded)
+    for root in sorted(members):
+        group = members[root]
+        if len(group) >= 2:
+            clusters.append(Cluster(reason="visual-similar", members=_sort_members(group)))
+        else:
+            leftovers.extend(group)
+    return clusters, leftovers
 
 
 def _members(items: list[tuple[datetime, PhotoFact]]) -> tuple[PhotoFact, ...]:

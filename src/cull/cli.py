@@ -21,9 +21,22 @@ from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from importlib.metadata import version as distribution_version
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
-from cull import decisions, group, group_review, index, marks, quarantine, report, scores, signals
+from cull import (
+    cluster,
+    config,
+    decisions,
+    embed,
+    group,
+    group_review,
+    index,
+    marks,
+    quarantine,
+    report,
+    scores,
+    signals,
+)
 
 OutputFormat = Literal["text", "json"]
 
@@ -48,12 +61,53 @@ class ExitCode(IntEnum):
     ERROR = 3
 
 
+_OPEN_FLAGS: Final = frozenset(
+    {"--db", "--port", "--time-window", "--mode", "--no-browser", "--calibrate"}
+)
+
+
+def _looks_like_folder_arg(token: str) -> bool:
+    if token.startswith("-"):
+        return token.split("=", 1)[0] in _OPEN_FLAGS
+    if "/" in token or "\\" in token or token in {".", ".."} or token.startswith("~"):
+        return True
+    return Path(token).expanduser().is_dir()
+
+
+def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
+    """支持单命令启动：``cull <照片目录>`` 或 ``cull --port 9000`` 自动映射到 ``open``。"""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if not tokens:
+        return tokens
+    if any(tok in {"-h", "--help", "--version"} for tok in tokens):
+        return tokens
+
+    # 检查第一个有效位置/选项词：已知子命令保持原样；目录路径或 open 选项自动补 open；
+    # 其余未知词原样交给 argparse 报用法错误（ExitCode.USAGE）。
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--format":
+            idx += 2
+            continue
+        if tok.startswith("--format="):
+            idx += 1
+            continue
+        if tok in _HANDLERS:
+            return tokens
+        if _looks_like_folder_arg(tok):
+            return ["open", *tokens]
+        return tokens
+    return tokens
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数、执行一个子命令，返回进程退出码。"""
     started = time.perf_counter()
     parser = _build_parser()
+    normalized = _normalize_argv(argv)
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(normalized)
     except SystemExit as exc:  # argparse 用 SystemExit 表达 --help(0) 与用法错误(2)
         return _exit_code(exc)
 
@@ -66,8 +120,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             command="open",
             folder=None,
             db=None,
-            port=8765,
-            time_window=10,
+            port=None,
+            time_window=None,
+            mode=None,
             no_browser=False,
             calibrate=False,
         )
@@ -189,16 +244,85 @@ def _requested_action(args: argparse.Namespace) -> str:
 def _run_group(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
     db_path = Path(args.db)
     window_s: int = args.time_window
-    _progress(f"group: 切簇 {db_path}（窗口 {window_s}s）")
-    report = group.rebuild(db_path, window_s=window_s)
+    mode: cluster.GroupMode = args.mode
+    phash_threshold: int = args.phash_threshold
+    visual_threshold: float = args.visual_threshold
+    max_group_size: int = args.max_group_size
+    visual_model: str = args.visual_model
+    _progress(
+        f"group: 切簇 {db_path}（模式 {mode}，窗口 {window_s}s，"
+        f"pHash≤{phash_threshold}，视觉≥{visual_threshold:.2f}，上限 {max_group_size}）"
+    )
+    report = group.rebuild(
+        db_path,
+        window_s=window_s,
+        mode=mode,
+        phash_threshold=phash_threshold,
+        visual_threshold=visual_threshold,
+        max_group_size=max_group_size,
+        visual_kind=visual_model,
+    )
 
     summary = (
         f"group: {report.clusters} 簇 / {report.photos} 张"
-        f"（无时间 {report.no_time} 张）；"
-        f"窗口 {report.window_s}s 是展示默认值，非标定"
+        f"（模式 {report.mode}，近似 {report.near_duplicate} 簇，视觉 {report.visual_similar} 簇，"
+        f"无时间 {report.no_time} 张）；"
+        f"窗口 {report.window_s}s 与阈值均为展示默认值，非标定"
     )
     _emit(fmt, "group", report.as_payload(), summary, started)
     return int(ExitCode.OK)
+
+
+def _run_embed(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = Path(args.db)
+    kind: str = args.model
+    model_path = None if args.model_path is None else Path(args.model_path)
+    batch_size: int = args.batch_size
+    _progress(f"embed: 计算视觉向量 {db_path}（模型 {kind}，batch {batch_size}）")
+    try:
+        report_obj = embed.embed_library(
+            db_path, kind=kind, model_path=model_path, batch_size=batch_size
+        )
+    except (embed.ModelNotReadyError, embed.UnknownModelError) as exc:
+        raise _UsageError(str(exc)) from exc
+
+    summary = (
+        f"embed: {report_obj.photos} 张（模型 {report_obj.kind}，"
+        f"新算 {report_obj.computed} / 复用 {report_obj.reused} / 读不出 {report_obj.unreadable}）"
+    )
+    _emit(fmt, "embed", report_obj.as_payload(), summary, started)
+    return report_obj.exit_code
+
+
+def _run_model(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    action: str = args.model_action
+    model_dir = None if args.model_dir is None else Path(args.model_dir)
+    if action == "status":
+        statuses = embed.list_models(model_dir=model_dir)
+        payload = {"models": [s.as_payload() for s in statuses]}
+        lines = [
+            f"model: {s.kind} -> {'就绪' if s.available else '未就绪'}"
+            + (f"（{s.reason}）" if s.reason else f"（{s.weights_path}）")
+            for s in statuses
+        ]
+        _emit(fmt, "model", payload, "\n".join(lines), started)
+        return int(ExitCode.OK)
+
+    if action == "pull":
+        kind: str = args.model
+        _progress(f"model pull: 下载 {kind} 到本地缓存")
+        try:
+            result = embed.pull_model(kind, model_dir=model_dir, url=args.url)
+        except embed.UnknownModelError as exc:
+            raise _UsageError(str(exc)) from exc
+        summary = (
+            f"model pull: 已保存 {result.kind} -> {result.weights_path}"
+            f"（{result.size_bytes} bytes，sha256 {result.sha256[:12]}…）"
+        )
+        _emit(fmt, "model", result.as_payload(), summary, started)
+        return int(ExitCode.OK)
+
+    raise _UsageError(f"不支持的 model 子命令：{action}")
 
 
 def _schedule_browser_open(url: str) -> threading.Timer:
@@ -209,8 +333,48 @@ def _schedule_browser_open(url: str) -> threading.Timer:
     return timer
 
 
+def _run_config(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    action: str | None = getattr(args, "config_action", None)
+    cfg_file = config.config_path()
+
+    if action == "reset":
+        cfg = config.reset(cfg_file)
+        payload: dict[str, object] = {
+            "path": str(cfg_file),
+            "configured": True,
+            "config": cfg.as_payload(),
+        }
+        _emit(fmt, "config", payload, f"config: 已重置为默认配置（{cfg_file}）", started)
+        return int(ExitCode.OK)
+
+    if action is None and fmt != "json" and config.is_interactive():
+        config.run_interactive_config(path=cfg_file)
+        return int(ExitCode.OK)
+
+    configured = config.exists(cfg_file)
+    cfg = config.load(cfg_file)
+    payload = {
+        "path": str(cfg_file),
+        "configured": configured,
+        "config": cfg.as_payload(),
+    }
+    mode_desc = "智能模式（含本地画面识别）" if cfg.vision_enabled else "轻量模式"
+    summary = (
+        f"config: {mode_desc} · 模式 {cfg.default_mode} · 端口 {cfg.port} · "
+        f"自动打开浏览器={'是' if cfg.open_browser else '否'}（{cfg_file}）"
+    )
+    _emit(fmt, "config", payload, summary, started)
+    return int(ExitCode.OK)
+
+
 def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
-    port: int = args.port
+    if not config.exists() and fmt != "json" and config.is_interactive():
+        cfg = config.run_first_time_setup(port_override=args.port)
+    else:
+        cfg = config.load()
+
+    port: int = cfg.port if args.port is None else args.port
+    open_browser = False if args.no_browser else cfg.open_browser
 
     if args.folder is None:
         import uvicorn
@@ -220,9 +384,9 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
         db_path = None if args.db is None else Path(args.db)
         thumbs_root = None if db_path is None else db_path.parent / "thumbs"
         url = f"http://{review_module.HOST}:{port}"
-        _progress(f"open: 启动本地引导页 {url}（按 Ctrl+C 停止）")
+        _progress(f"Cull 已启动：{url}（按 Ctrl+C 退出）")
         app = review_module.create_app(db_path, thumbs_root, calibrate=args.calibrate)
-        timer = None if args.no_browser else _schedule_browser_open(url)
+        timer = _schedule_browser_open(url) if open_browser else None
         try:
             uvicorn.run(app, host=review_module.HOST, port=port, log_level="warning")
         finally:
@@ -237,39 +401,63 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
 
     db_path = root / ".cull" / "cull.sqlite" if args.db is None else Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    window_s: int = args.time_window
+    window_s: int = cfg.time_window if args.time_window is None else args.time_window
 
-    _progress(f"open: [1/4] 索引 {root}（db {db_path}）")
+    _progress(f"[1/5] 正在扫描照片：{root}")
     scan_report = index.scan_folder(root, db_path)
     _progress(
-        f"open: 索引完成 {len(scan_report.photos)} 张"
-        f"（新算 {scan_report.stats.hashed} / 复用 {scan_report.stats.unchanged}"
+        f"      已扫描 {len(scan_report.photos)} 张"
+        f"（新增 {scan_report.stats.hashed} / 复用 {scan_report.stats.unchanged}"
         f"，跳过 {scan_report.stats.skipped}）"
     )
 
-    _progress(f"open: [2/4] 切簇（窗口 {window_s}s）")
-    group_report = group.rebuild(db_path, window_s=window_s)
-    _progress(f"open: 切簇完成 {group_report.clusters} 簇 / {group_report.photos} 张")
-
-    _progress("open: [3/4] 计算瑕疵信号")
+    _progress("[2/5] 正在检测清晰度与曝光")
     rate_report = scores.run(db_path)
     _progress(
-        f"open: 评分完成 {rate_report.photos} 张"
+        f"      检测完成 {rate_report.photos} 张"
         f"（新算 {rate_report.computed} / 复用 {rate_report.reused}）"
     )
+
+    group_mode: cluster.GroupMode = cfg.default_mode if args.mode is None else args.mode
+    if group_mode != "time" and cfg.vision_enabled:
+        status = embed.model_status()
+        if status.available:
+            _progress("[3/5] 正在本地分析画面特征")
+            embed_report = embed.embed_library(db_path, kind=status.kind)
+            _progress(
+                f"      分析完成 {embed_report.photos} 张"
+                f"（新分析 {embed_report.computed} / 复用 {embed_report.reused}）"
+            )
+        else:
+            _progress(f"[3/5] 画面识别尚未就绪，自动使用轻量分组（{status.reason}）")
+    elif not cfg.vision_enabled and group_mode != "time":
+        _progress("[3/5] 当前为轻量模式，跳过画面识别")
+    else:
+        _progress("[3/5] 仅按拍摄时间分组，跳过画面识别")
+
+    _progress(f"[4/5] 正在智能分组（间隔 {window_s} 秒）")
+    group_report = group.rebuild(
+        db_path,
+        window_s=window_s,
+        mode=group_mode,
+        phash_threshold=cfg.phash_threshold,
+        visual_threshold=cfg.visual_threshold,
+        max_group_size=cfg.max_group_size,
+    )
+    _progress(f"      分组完成：{group_report.clusters} 组 / {group_report.photos} 张")
 
     import uvicorn
 
     from cull import review as review_module
 
     url = f"http://{review_module.HOST}:{port}"
-    mode = "标定模式（含分组反馈与信号表态）" if args.calibrate else "只读审片"
-    _progress(f"open: [4/4] 启动本地页面 {url}（{mode}，按 Ctrl+C 停止）")
+    mode_note = "标定模式" if args.calibrate else "本地暗房"
+    _progress(f"[5/5] Cull 已就绪：{url}（{mode_note}，按 Ctrl+C 退出）")
     app = review_module.create_app(
         db_path, db_path.parent / "thumbs", calibrate=args.calibrate
     )
 
-    timer = None if args.no_browser else _schedule_browser_open(url)
+    timer = _schedule_browser_open(url) if open_browser else None
     try:
         uvicorn.run(app, host=review_module.HOST, port=port, log_level="warning")
     finally:
@@ -356,8 +544,11 @@ def _run_restore(args: argparse.Namespace, fmt: OutputFormat, started: float) ->
 
 _HANDLERS: dict[str, _Handler] = {
     "open": _run_open,
+    "config": _run_config,
     "scan": _run_scan,
     "group": _run_group,
+    "embed": _run_embed,
+    "model": _run_model,
     "rate": _run_rate,
     "report": _run_report,
     "review": _run_review,
@@ -368,6 +559,17 @@ _HANDLERS: dict[str, _Handler] = {
 
 
 # --------------------------------------------------------------------------- 参数
+
+
+_HELP_EPILOG = """\
+常用命令：
+  cull                  打开本地启动页（首次运行自动引导配置）
+  cull <照片文件夹>      直接索引并进入暗房审片
+  cull config           查看或重新配置本地模型与默认偏好
+
+高级 / 脚本命令（均支持 --format json，用 cull <子命令> --help 查看详情）：
+  scan / group / embed / model / rate / review / report / decide / purge / restore
+"""
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -384,7 +586,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog=_PROGRAM,
-        description="给一个装照片的文件夹，把同一时刻拍的与明显重复的归组，再让人做最后的保留/不留决定。",
+        description="本地离线照片挑片工具：自动归组、标记清晰度/曝光瑕疵，在暗房快速拍板，永不真删。",
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[common],
     )
     parser.add_argument("--version", action="store_true", help="打印版本")
@@ -394,7 +598,7 @@ def _build_parser() -> argparse.ArgumentParser:
     open_command = commands.add_parser(
         "open",
         parents=[common],
-        help="一行启动：增量 scan → group → rate → 打开本地审查页（只绑 127.0.0.1）",
+        help="启动本地暗房审查页（可省略 open，直接运行 cull [目录]）",
     )
     open_command.add_argument(
         "folder",
@@ -407,13 +611,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="SQLite 数据库路径（默认 <folder>/.cull/cull.sqlite）",
     )
-    open_command.add_argument("--port", type=int, default=8765, help="本地端口（默认 8765）")
+    open_command.add_argument(
+        "--port", type=int, default=None, help="本地端口（默认读取全局配置，内置 8765）"
+    )
     open_command.add_argument(
         "--time-window",
         dest="time_window",
         type=int,
-        default=10,
-        help="相邻照片的最大间隔秒数（默认 10，展示默认值，非标定）",
+        default=None,
+        help="相邻照片的最大间隔秒数（默认读取全局配置，内置 10）",
+    )
+    open_command.add_argument(
+        "--mode",
+        choices=("auto", "time", "visual"),
+        default=None,
+        help="成簇模式：auto（融合）/ visual（纯视觉）/ time（仅时间窗）",
     )
     open_command.add_argument(
         "--no-browser",
@@ -427,10 +639,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="露出标定用的分组反馈与信号表态（默认关闭：日常只做看照片、标要不要）",
     )
 
+    config_command = commands.add_parser(
+        "config",
+        parents=[common],
+        help="交互式查看或修改全局默认配置（支持 show / reset）",
+    )
+    config_sub = config_command.add_subparsers(dest="config_action")
+    config_sub.add_parser("show", parents=[common], help="查看当前全局配置")
+    config_sub.add_parser("reset", parents=[common], help="恢复内置默认配置")
+
+    # 以下 10 个底层/脚本子命令故意不传顶层 help=，使其在顶层 --help 中归入底部 epilog，
+    # 同时保留各自的 `cull <cmd> --help` 与全部脚本契约。
     scan = commands.add_parser(
         "scan",
         parents=[common],
-        help="索引一个文件夹（文件事实 + EXIF，不分组）",
+        description="索引一个文件夹（文件事实 + EXIF，不分组）",
     )
     scan.add_argument("folder", help="要索引的文件夹")
     scan.add_argument("--db", required=True, help="SQLite 数据库路径")
@@ -438,9 +661,15 @@ def _build_parser() -> argparse.ArgumentParser:
     group_command = commands.add_parser(
         "group",
         parents=[common],
-        help="按「同设备 + 时间相邻」切簇并落库（窗口是展示默认值，非标定）",
+        description="混合切簇并落库（时间窗 + pHash 近似副本 + 视觉向量；默认阈值非标定）",
     )
     group_command.add_argument("--db", required=True, help="SQLite 数据库路径")
+    group_command.add_argument(
+        "--mode",
+        choices=("auto", "time", "visual"),
+        default="auto",
+        help="成簇模式：auto（默认融合）/ visual（纯视觉）/ time（仅时间窗）",
+    )
     group_command.add_argument(
         "--time-window",
         dest="time_window",
@@ -448,11 +677,82 @@ def _build_parser() -> argparse.ArgumentParser:
         default=10,
         help="相邻照片的最大间隔秒数（默认 10，展示默认值，非标定）",
     )
+    group_command.add_argument(
+        "--phash-threshold",
+        dest="phash_threshold",
+        type=int,
+        default=cluster.DEFAULT_PHASH_THRESHOLD,
+        help="pHash 64-bit 汉明距离上限（默认 8，展示默认值，非标定）",
+    )
+    group_command.add_argument(
+        "--visual-threshold",
+        dest="visual_threshold",
+        type=float,
+        default=cluster.DEFAULT_VISUAL_THRESHOLD,
+        help="视觉向量余弦相似度下限（默认 0.82，展示默认值，非标定）",
+    )
+    group_command.add_argument(
+        "--max-group-size",
+        dest="max_group_size",
+        type=int,
+        default=cluster.DEFAULT_MAX_GROUP_SIZE,
+        help="单组最大照片数上限（默认 24，防日常照链式漂移）",
+    )
+    group_command.add_argument(
+        "--visual-model",
+        dest="visual_model",
+        default=embed.DEFAULT_MODEL_KIND,
+        help=f"使用的视觉向量模型标识（默认 {embed.DEFAULT_MODEL_KIND}）",
+    )
+
+    embed_command = commands.add_parser(
+        "embed",
+        parents=[common],
+        description="使用本地视觉模型增量计算照片向量并落库（纯离线）",
+    )
+    embed_command.add_argument("--db", required=True, help="SQLite 数据库路径")
+    embed_command.add_argument(
+        "--model",
+        default=embed.DEFAULT_MODEL_KIND,
+        help=f"视觉模型标识（默认 {embed.DEFAULT_MODEL_KIND}）",
+    )
+    embed_command.add_argument(
+        "--model-path",
+        dest="model_path",
+        default=None,
+        help="自定义本地 ONNX 模型权重文件路径",
+    )
+    embed_command.add_argument(
+        "--batch-size",
+        dest="batch_size",
+        type=int,
+        default=16,
+        help="单次推理批量大小（默认 16）",
+    )
+
+    model_command = commands.add_parser(
+        "model",
+        parents=[common],
+        description="查看或显式下载本地视觉模型权重（绝不静默联网）",
+    )
+    model_sub = model_command.add_subparsers(dest="model_action", required=True)
+    model_status_cmd = model_sub.add_parser("status", parents=[common], help="查看本地视觉模型状态")
+    model_status_cmd.add_argument(
+        "--model-dir", dest="model_dir", default=None, help="自定义模型缓存目录"
+    )
+    model_pull_cmd = model_sub.add_parser("pull", parents=[common], help="显式下载 ONNX 模型权重")
+    model_pull_cmd.add_argument(
+        "--model", default=embed.DEFAULT_MODEL_KIND, help="要下载的模型标识"
+    )
+    model_pull_cmd.add_argument(
+        "--model-dir", dest="model_dir", default=None, help="自定义模型缓存目录"
+    )
+    model_pull_cmd.add_argument("--url", default=None, help="自定义镜像下载地址")
 
     review_command = commands.add_parser(
         "review",
         parents=[common],
-        help="起本地审查页（只绑 127.0.0.1，只读簇、只写标记）",
+        description="起本地审查页（只绑 127.0.0.1，只读簇、只写标记）",
     )
     review_command.add_argument("--db", required=True, help="SQLite 数据库路径")
     review_command.add_argument("--port", type=int, default=8765, help="本地端口（默认 8765）")
@@ -465,7 +765,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rate = commands.add_parser(
         "rate",
         parents=[common],
-        help="算瑕疵信号（糊 / 过曝 / 欠曝）并落库（切点是展示默认值，非标定）",
+        description="算瑕疵信号（糊 / 过曝 / 欠曝）并落库（切点是展示默认值，非标定）",
     )
     rate.add_argument("--db", required=True, help="SQLite 数据库路径")
     rate.add_argument("--force", action="store_true", help="忽略缓存，全部重算")
@@ -495,14 +795,14 @@ def _build_parser() -> argparse.ArgumentParser:
     report_command = commands.add_parser(
         "report",
         parents=[common],
-        help="只读地报告：簇数、测量条件与试用轨迹（不重建、不写业务表）",
+        description="只读地报告：簇数、测量条件与试用轨迹（不重建、不写业务表）",
     )
     report_command.add_argument("--db", required=True, help="SQLite 数据库路径")
 
     decide = commands.add_parser(
         "decide",
         parents=[common],
-        help="给一张照片记 keep/drop 标记（只写库，不碰文件）",
+        description="给一张照片记 keep/drop 标记（只写库，不碰文件）",
     )
     decide.add_argument("--db", required=True, help="SQLite 数据库路径")
     decide.add_argument("--photo", type=int, help="照片 id（scan 的产物）")
@@ -513,7 +813,7 @@ def _build_parser() -> argparse.ArgumentParser:
     purge_command = commands.add_parser(
         "purge",
         parents=[common],
-        help="把已标不要且未锁定的照片移到隔离目录（默认仅预览，加 --apply 执行）",
+        description="把已标不要且未锁定的照片移到隔离目录（默认仅预览，加 --apply 执行）",
     )
     purge_command.add_argument("--db", required=True, help="SQLite 数据库路径")
     purge_command.add_argument("--trash-dir", dest="trash_dir", help="自定义隔离根目录")
@@ -522,7 +822,7 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_command = commands.add_parser(
         "restore",
         parents=[common],
-        help="从隔离目录按批次或单张原路放回",
+        description="从隔离目录按批次或单张原路放回",
     )
     restore_command.add_argument("--db", required=True, help="SQLite 数据库路径")
     restore_command.add_argument("--batch", type=int, help="按隔离批次 id 整批放回")

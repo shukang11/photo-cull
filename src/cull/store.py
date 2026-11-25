@@ -28,6 +28,8 @@ scan_run（一次扫描的计数，页面抬头要读它）。
 版本 10 = M2-2：group_feedback（分组反馈与写反馈时的成员快照）。
 版本 11 = 增量重扫感知：photo.missing_at（盘上消失软标记）、scan_run.missing、mark_batch_review。
 版本 12 = 第二阶段：quarantine_batch / quarantine_item（安全隔离移出与按批放回台账）。
+版本 13 = 视觉成簇：photo_group.reason 扩展（near-duplicate / visual-similar）、
+group_run 参数列、embedding / embed_run。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -299,6 +301,48 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_item_active
     ON quarantine_item(photo_id) WHERE restored_at IS NULL;
 """
 
+_VISUAL_CLUSTER_DDL = """
+PRAGMA foreign_keys = OFF;
+
+CREATE TABLE photo_group_v13 (
+    id     INTEGER PRIMARY KEY,
+    reason TEXT    NOT NULL CHECK (
+        reason IN ('time-window', 'no-time', 'near-duplicate', 'visual-similar')
+    )
+);
+INSERT INTO photo_group_v13 (id, reason) SELECT id, reason FROM photo_group;
+DROP TABLE photo_group;
+ALTER TABLE photo_group_v13 RENAME TO photo_group;
+
+PRAGMA foreign_keys = ON;
+
+ALTER TABLE group_run ADD COLUMN mode TEXT NOT NULL DEFAULT 'time';
+ALTER TABLE group_run ADD COLUMN phash_threshold INTEGER;
+ALTER TABLE group_run ADD COLUMN visual_threshold REAL;
+ALTER TABLE group_run ADD COLUMN max_group_size INTEGER;
+ALTER TABLE group_run ADD COLUMN visual_algo TEXT;
+
+CREATE TABLE IF NOT EXISTS embedding (
+    photo_id    INTEGER NOT NULL REFERENCES photo(id),
+    kind        TEXT    NOT NULL,
+    dim         INTEGER NOT NULL,
+    vec         BLOB    NOT NULL,
+    computed_at TEXT    NOT NULL,
+    PRIMARY KEY (photo_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS embed_run (
+    id          INTEGER PRIMARY KEY,
+    embedded_at TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,
+    dim         INTEGER NOT NULL,
+    photos      INTEGER NOT NULL,
+    computed    INTEGER NOT NULL,
+    reused      INTEGER NOT NULL,
+    unreadable  INTEGER NOT NULL
+);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -311,6 +355,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (10, _GROUP_FEEDBACK_DDL),
     (11, _MISSING_PHOTO_DDL),
     (12, _QUARANTINE_DDL),
+    (13, _VISUAL_CLUSTER_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 
@@ -700,6 +745,32 @@ class SessionGroup:
 
 
 @dataclass(frozen=True)
+class ClusteringState:
+    mode: str
+    window_s: int
+    max_span_s: int
+    phash_threshold: int
+    visual_threshold: float
+    max_group_size: int
+    visual_algo: str | None
+    embedded_by_kind: dict[str, int]
+    total_photos: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "window_s": self.window_s,
+            "max_span_s": self.max_span_s,
+            "phash_threshold": self.phash_threshold,
+            "visual_threshold": self.visual_threshold,
+            "max_group_size": self.max_group_size,
+            "visual_algo": self.visual_algo,
+            "embedded_by_kind": dict(self.embedded_by_kind),
+            "total_photos": self.total_photos,
+        }
+
+
+@dataclass(frozen=True)
 class SessionState:
     scan: ScanSummary | None
     window_s: int | None
@@ -711,6 +782,7 @@ class SessionState:
     signals: SignalState | None
     review: GroupReviewSummary | None
     resume: ResumePoint | None
+    clustering: ClusteringState | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -723,6 +795,7 @@ class SessionState:
             "signals": None if self.signals is None else self.signals.as_payload(),
             "review": None if self.review is None else self.review.as_payload(),
             "resume": None if self.resume is None else self.resume.as_payload(),
+            "clustering": None if self.clustering is None else self.clustering.as_payload(),
         }
 
 
@@ -731,8 +804,35 @@ def session_state(db_path: Path) -> SessionState:
     with connect(db_path.resolve()) as db:
         decided, total, missing, quarantined = _photo_counts(db)
         scan = _scan_summary(db, missing=missing, quarantined=quarantined)
-        run = db.execute("SELECT window_s, max_span_s FROM group_run ORDER BY id DESC LIMIT 1")
+        run = db.execute(
+            "SELECT window_s, max_span_s, mode, phash_threshold,"
+            " visual_threshold, max_group_size, visual_algo"
+            " FROM group_run ORDER BY id DESC LIMIT 1"
+        )
         run_row = run.fetchone()
+        embedded_by_kind = {
+            str(r[0]): int(r[1])
+            for r in db.execute(
+                "SELECT e.kind, COUNT(*)"
+                " FROM embedding e"
+                " JOIN photo p ON p.id = e.photo_id"
+                " WHERE p.missing_at IS NULL"
+                " GROUP BY e.kind"
+            ).fetchall()
+        }
+        clustering = ClusteringState(
+            mode="auto" if run_row is None else str(run_row[2]),
+            window_s=10 if run_row is None else int(run_row[0]),
+            max_span_s=60 if run_row is None else int(run_row[1]),
+            phash_threshold=8 if (run_row is None or run_row[3] is None) else int(run_row[3]),
+            visual_threshold=(
+                0.82 if (run_row is None or run_row[4] is None) else float(run_row[4])
+            ),
+            max_group_size=24 if (run_row is None or run_row[5] is None) else int(run_row[5]),
+            visual_algo=None if (run_row is None or run_row[6] is None) else str(run_row[6]),
+            embedded_by_kind=embedded_by_kind,
+            total_photos=total,
+        )
         signal_state_ = signal_state(db)
         flags = {} if signal_state_ is None else signal_state_.by_photo
         feedback = group_feedback_summary(db)
@@ -751,6 +851,7 @@ def session_state(db_path: Path) -> SessionState:
         signals=signal_state_,
         review=review,
         resume=resume,
+        clustering=clustering,
     )
 
 

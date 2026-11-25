@@ -50,8 +50,10 @@ def test_cluster_is_a_pure_function_module() -> None:
     forbidden = {
         name
         for name in imports
-        if name == "pathlib" or name.split(".")[0] == "pathlib"
-        or name.startswith("cull.store") or name.startswith("cull.imaging")
+        if name == "pathlib" or name.split(".")[0] in {"pathlib", "sqlite3", "onnxruntime"}
+        or name.startswith("cull.store")
+        or name.startswith("cull.imaging")
+        or name.startswith("cull.embed")
     }
     assert not forbidden, f"cluster 不再是纯函数模块：{sorted(forbidden)}"
 
@@ -92,9 +94,11 @@ def test_review_exposes_exactly_twenty_six_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 26, (
+    assert len(routes) == 31, (
         "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 3 条工作区路由"
-        "（workspace / pick-folder / open）"
+        " + 2 条视觉成簇与嵌入路由（group/rebuild、embed）"
+        " + 2 条全局配置路由（GET/POST /api/config）"
+        " + 1 条本地模型一键启用路由（POST /api/model/setup）"
     )
 
 

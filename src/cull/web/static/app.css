@@ -2082,6 +2082,71 @@ body.wb-open .app-shell { height: 100dvh; }
 }
 .lib-value { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .lib-card-wide { grid-column: 1 / -1; }
+.cluster-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cluster-model-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin: 0 0 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+}
+.cluster-model-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 280px; }
+.cluster-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--text-muted);
+}
+.cluster-status-dot.is-ready { background: #34c759; }
+.cluster-model-note { margin: 0; line-height: 1.5; }
+.cluster-setup-action { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.cluster-cmd {
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  user-select: all;
+}
+.cluster-setup-action button { min-height: 26px; font-size: 12px; padding: 2px 10px; }
+.cluster-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px 14px;
+}
+.cluster-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.cluster-field select,
+.cluster-field input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+.cluster-field input { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.cluster-field select:focus,
+.cluster-field input:focus {
+  outline: none;
+  border-color: var(--accent-lock-ring);
+}
 .shortcut-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .shortcut-head h2 { margin: 0; }
 .shortcut-head button { min-height: 26px; font-size: 12px; }

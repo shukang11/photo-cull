@@ -937,3 +937,20 @@ def test_review_group_dots_and_cross_group_anchor(grid: Any) -> None:
         grid.locator(f'#wb-queue-list .queue-item[data-cluster="{single["id"]}"]').click()
         expect(dots).to_be_hidden()
 
+
+
+def test_library_clustering_settings_rebuilds_groups_in_ui(grid: Any) -> None:
+    """图库页可查看模型状态、调整分组模式与参数并实时重分组。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.locator("#nav-library").click()
+    expect(grid.locator("#clustering-card")).to_be_visible()
+    expect(grid.locator("#cfg-group-mode")).to_have_value("auto")
+
+    grid.locator("#cfg-group-mode").select_option("time")
+    grid.locator("#cfg-window-s").fill("0")
+    with grid.expect_response(lambda r: r.url.endswith("/api/group/rebuild") and r.ok):
+        grid.locator("#btn-rebuild-group").click()
+
+    expect(grid.locator("#clustering-status")).to_be_visible()
+    expect(grid.locator("#clustering-status")).to_contain_text("重新分组完成")
+    expect(grid.locator("#window-note")).to_contain_text("仅时间窗")

@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
@@ -26,7 +27,10 @@ from jinja2 import Environment, PackageLoader, select_autoescape
 from pydantic import BaseModel, ConfigDict, Field
 
 from cull import (
+    cluster,
+    config,
     decisions,
+    embed,
     feedback,
     group,
     group_review,
@@ -121,7 +125,39 @@ class OpenWorkspaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     folder: str = Field(min_length=1)
-    time_window: int = Field(default=10, ge=0, le=3600)
+    time_window: int | None = Field(default=None, ge=0, le=3600)
+    mode: cluster.GroupMode | None = None
+
+
+class ConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vision_enabled: bool | None = None
+    default_mode: cluster.GroupMode | None = None
+    port: int | None = Field(default=None, ge=1024, le=65535)
+    open_browser: bool | None = None
+    time_window: int | None = Field(default=None, ge=0, le=3600)
+    phash_threshold: int | None = Field(default=None, ge=0, le=64)
+    visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_group_size: int | None = Field(default=None, ge=2, le=200)
+
+
+class GroupRebuildRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: cluster.GroupMode = "auto"
+    window_s: int = Field(default=10, ge=0, le=3600)
+    phash_threshold: int = Field(default=cluster.DEFAULT_PHASH_THRESHOLD, ge=0, le=64)
+    visual_threshold: float = Field(default=cluster.DEFAULT_VISUAL_THRESHOLD, ge=0.0, le=1.0)
+    max_group_size: int = Field(default=cluster.DEFAULT_MAX_GROUP_SIZE, ge=2, le=200)
+    visual_model: str = embed.DEFAULT_MODEL_KIND
+
+
+class EmbedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = embed.DEFAULT_MODEL_KIND
+    batch_size: int = Field(default=16, ge=1, le=128)
 
 
 @dataclass
@@ -245,6 +281,7 @@ def create_app(
     ``calibrate`` 默认关：页面上只留「看照片 → 要不要 → 确认」。分组反馈与信号表态是
     给标定用的量具，不是给人日常用的功能（作者 2026-11-20），要开就显式 ``--calibrate``。
     """
+    model_setup_lock = threading.Lock()
     if db_path is not None:
         resolved_db = db_path.resolve()
         resolved_thumbs = (
@@ -311,6 +348,92 @@ def create_app(
         chosen = completed.stdout.strip().rstrip("/") or "/"
         return {"folder": chosen, "cancelled": False}
 
+    @app.get("/api/config", response_model=None)
+    def get_config() -> dict[str, object]:
+        cfg_file = config.config_path()
+        return {
+            "path": str(cfg_file),
+            "configured": config.exists(cfg_file),
+            "config": config.load(cfg_file).as_payload(),
+        }
+
+    @app.post("/api/config", response_model=None)
+    def update_config(request: ConfigUpdateRequest) -> dict[str, object]:
+        cfg_file = config.config_path()
+        current = config.load(cfg_file)
+        updated = replace(
+            current,
+            vision_enabled=(
+                current.vision_enabled if request.vision_enabled is None else request.vision_enabled
+            ),
+            default_mode=(
+                current.default_mode if request.default_mode is None else request.default_mode
+            ),
+            port=current.port if request.port is None else request.port,
+            open_browser=(
+                current.open_browser if request.open_browser is None else request.open_browser
+            ),
+            time_window=(
+                current.time_window if request.time_window is None else request.time_window
+            ),
+            phash_threshold=(
+                current.phash_threshold
+                if request.phash_threshold is None
+                else request.phash_threshold
+            ),
+            visual_threshold=(
+                current.visual_threshold
+                if request.visual_threshold is None
+                else request.visual_threshold
+            ),
+            max_group_size=(
+                current.max_group_size if request.max_group_size is None else request.max_group_size
+            ),
+        )
+        saved_path = config.save(updated, cfg_file)
+        return {
+            "path": str(saved_path),
+            "configured": True,
+            "config": updated.as_payload(),
+        }
+
+    @app.post("/api/model/setup", response_model=None)
+    def setup_vision_model() -> dict[str, object]:
+        """用户主动点击后，按需安装 vision 组件并下载本地模型权重（绝不静默联网）。"""
+        if not model_setup_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="正在准备本地模型，请稍候")
+        try:
+            status = embed.model_status()
+            if not status.vision_installed:
+                ok, msg = config.install_vision_extra()
+                if not ok:
+                    raise HTTPException(status_code=503, detail=msg)
+                status = embed.model_status()
+                if not status.vision_installed:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="组件已安装但当前进程尚未加载，请重启 Cull 后重试",
+                    )
+
+            if not status.weights_present:
+                try:
+                    embed.pull_model(status.kind)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=502, detail=f"模型下载失败：{exc}"
+                    ) from exc
+                status = embed.model_status()
+
+            cfg_file = config.config_path()
+            updated = replace(config.load(cfg_file), vision_enabled=True)
+            config.save(updated, cfg_file)
+            return {
+                "model": status.as_payload(),
+                "config": updated.as_payload(),
+            }
+        finally:
+            model_setup_lock.release()
+
     @app.post("/api/workspace/open", response_model=None)
     def workspace_open(request: OpenWorkspaceRequest) -> dict[str, object]:
         raw = request.folder.strip()
@@ -322,9 +445,24 @@ def create_app(
         target_db.parent.mkdir(parents=True, exist_ok=True)
         target_thumbs = target_db.parent / "thumbs"
 
+        cfg = config.load()
+        effective_mode = cfg.default_mode if request.mode is None else request.mode
+        effective_window = cfg.time_window if request.time_window is None else request.time_window
+
         scan_report = index.scan_folder(root, target_db)
-        group_report = group.rebuild(target_db, window_s=request.time_window)
         scores.run(target_db)
+        if effective_mode != "time" and cfg.vision_enabled:
+            status = embed.model_status()
+            if status.available:
+                embed.embed_library(target_db, kind=status.kind)
+        group_report = group.rebuild(
+            target_db,
+            window_s=effective_window,
+            mode=effective_mode,
+            phash_threshold=cfg.phash_threshold,
+            visual_threshold=cfg.visual_threshold,
+            max_group_size=cfg.max_group_size,
+        )
 
         workspace.database = target_db
         workspace.cache = ThumbnailCache(target_thumbs)
@@ -344,7 +482,38 @@ def create_app(
     @app.get("/api/session", response_model=None)
     def session() -> dict[str, object]:
         database, _ = workspace.require_loaded()
-        return store.session_state(database).as_payload()
+        payload = store.session_state(database).as_payload()
+        clustering = payload.get("clustering")
+        if isinstance(clustering, dict):
+            clustering["models"] = [m.as_payload() for m in embed.list_models()]
+        return payload
+
+    @app.post("/api/group/rebuild", response_model=None)
+    def rebuild_groups(request: GroupRebuildRequest) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        report_obj = group.rebuild(
+            database,
+            window_s=request.window_s,
+            mode=request.mode,
+            phash_threshold=request.phash_threshold,
+            visual_threshold=request.visual_threshold,
+            max_group_size=request.max_group_size,
+            visual_kind=request.visual_model,
+        )
+        return {"group": report_obj.as_payload()}
+
+    @app.post("/api/embed", response_model=None)
+    def run_embed(request: EmbedRequest) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        try:
+            report_obj = embed.embed_library(
+                database, kind=request.model, batch_size=request.batch_size
+            )
+        except embed.UnknownModelError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except embed.ModelNotReadyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"embed": report_obj.as_payload()}
 
     @app.get("/api/clusters/{cluster_id}", response_model=None)
     def cluster(cluster_id: int) -> dict[str, object]:
