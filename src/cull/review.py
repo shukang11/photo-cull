@@ -14,14 +14,15 @@ import json
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, PackageLoader, select_autoescape
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +47,7 @@ from cull.thumbs import ThumbnailCache
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 THUMB_SIZES = (160, 320, 960, 1600)
+LIVE_CHUNK = 64 * 1024
 DEFAULT_RECENT_FILE = Path.home() / ".cull" / "recent.json"
 _MAX_RECENT = 8
 
@@ -127,6 +129,12 @@ class OpenWorkspaceRequest(BaseModel):
     folder: str = Field(min_length=1)
     time_window: int | None = Field(default=None, ge=0, le=3600)
     mode: cluster.GroupMode | None = None
+
+
+class RemoveRecentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    folder: str = Field(min_length=1)
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -268,6 +276,128 @@ def _record_recent(recent_path: Path, folder: Path, session: store.SessionState)
         pass
 
 
+def _drop_recent(recent_path: Path, folder: str) -> None:
+    """仅从最近打开历史移除记录，绝不碰磁盘照片或数据库。"""
+    existing = [
+        entry
+        for entry in _read_recent_raw(recent_path)
+        if entry.get("folder") != folder
+    ]
+    try:
+        recent_path.parent.mkdir(parents=True, exist_ok=True)
+        recent_path.write_text(
+            json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _parse_single_range(value: str, total: int) -> tuple[int, int] | None:
+    """只接受单段 ``bytes=``：返回闭区间 (start, end)，其余一律 ``None``。"""
+    unit, sep, spec = value.partition("=")
+    if sep != "=" or unit.strip().lower() != "bytes":
+        return None
+    spec = spec.strip()
+    if not spec or "," in spec:
+        return None
+    start_text, sep, end_text = spec.partition("-")
+    if sep != "-":
+        return None
+    start_text = start_text.strip()
+    end_text = end_text.strip()
+    if start_text == "":
+        if end_text == "" or not end_text.isdigit():
+            return None
+        suffix = int(end_text)
+        if suffix == 0 or total == 0:
+            return None
+        return max(total - suffix, 0), total - 1
+    if not start_text.isdigit() or total == 0:
+        return None
+    start = int(start_text)
+    if start >= total:
+        return None
+    if end_text == "":
+        return start, total - 1
+    if not end_text.isdigit():
+        return None
+    end = int(end_text)
+    if end < start:
+        return None
+    return start, min(end, total - 1)
+
+
+def _stream_file(path: Path, *, start: int, length: int) -> Iterator[bytes]:
+    """按 64KB 分块读 —— 视频远大于缩略图，绝不整文件 ``read_bytes()``。"""
+    with path.open("rb") as handle:
+        handle.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(LIVE_CHUNK, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
+
+
+class _ProgressTracker:
+    """一个应用一份的内存进度快照；写入在锁内，读取返回副本。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, object] = {
+            "active": False,
+            "task": None,
+            "stage": None,
+            "stage_label": "",
+            "done": 0,
+            "total": 0,
+            "percent": None,
+            "message": "",
+        }
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            return dict(self._state)
+
+    def begin(self, task: str, stage: str, stage_label: str, message: str = "") -> None:
+        with self._lock:
+            self._state.update(
+                active=True,
+                task=task,
+                stage=stage,
+                stage_label=stage_label,
+                done=0,
+                total=0,
+                percent=None,
+                message=message,
+            )
+
+    def stage(self, stage: str, stage_label: str, message: str = "") -> None:
+        with self._lock:
+            self._state.update(
+                stage=stage,
+                stage_label=stage_label,
+                done=0,
+                total=0,
+                percent=None,
+                message=message,
+            )
+
+    def on_progress(self, done: int, total: int) -> None:
+        with self._lock:
+            self._state["done"] = done
+            self._state["total"] = total
+            self._state["percent"] = (
+                None if total <= 0 else max(0, min(100, round(done * 100 / total)))
+            )
+
+    def finish(self) -> None:
+        with self._lock:
+            self._state["active"] = False
+
+
 def create_app(
     db_path: Path | None = None,
     thumbs_root: Path | None = None,
@@ -282,6 +412,7 @@ def create_app(
     给标定用的量具，不是给人日常用的功能（作者 2026-11-20），要开就显式 ``--calibrate``。
     """
     model_setup_lock = threading.Lock()
+    progress = _ProgressTracker()
     if db_path is not None:
         resolved_db = db_path.resolve()
         resolved_thumbs = (
@@ -321,31 +452,52 @@ def create_app(
             "loaded": workspace.database is not None,
             "folder": None if workspace.root_folder is None else str(workspace.root_folder),
             "db_path": None if workspace.database is None else str(workspace.database),
-            "can_pick_folder": sys.platform == "darwin",
+            "can_pick_folder": sys.platform in {"darwin", "win32"},
             "recent": _list_recent(recent_path),
         }
 
+    @app.get("/api/progress", response_model=None)
+    def progress_status() -> dict[str, object]:
+        return progress.snapshot()
+
+    @app.post("/api/workspace/recent/remove", response_model=None)
+    def workspace_remove_recent(request: RemoveRecentRequest) -> dict[str, object]:
+        _drop_recent(recent_path, request.folder)
+        return {"recent": _list_recent(recent_path)}
+
     @app.post("/api/workspace/pick-folder", response_model=None)
     def workspace_pick_folder() -> dict[str, object]:
-        if sys.platform != "darwin":
+        if sys.platform == "darwin":
+            cmd = [
+                "osascript",
+                "-e",
+                'POSIX path of (choose folder with prompt "选择要挑片的照片文件夹")',
+            ]
+        elif sys.platform == "win32":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$d.Description = '选择要挑片的照片文件夹'; "
+                "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+            )
+            cmd = ["powershell", "-NoProfile", "-Command", ps]
+        else:
             raise HTTPException(
                 status_code=501,
                 detail="当前系统不支持原生文件夹选择器，请直接粘贴路径",
             )
         completed = subprocess.run(
-            [
-                "osascript",
-                "-e",
-                'POSIX path of (choose folder with prompt "选择要挑片的照片文件夹")',
-            ],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
             timeout=120,
         )
-        if completed.returncode != 0:
+        chosen = completed.stdout.strip()
+        if completed.returncode != 0 or not chosen:
             return {"folder": None, "cancelled": True}
-        chosen = completed.stdout.strip().rstrip("/") or "/"
+        if sys.platform == "darwin":
+            chosen = chosen.rstrip("/") or "/"
         return {"folder": chosen, "cancelled": False}
 
     @app.get("/api/config", response_model=None)
@@ -402,9 +554,11 @@ def create_app(
         """用户主动点击后，按需安装 vision 组件并下载本地模型权重（绝不静默联网）。"""
         if not model_setup_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="正在准备本地模型，请稍候")
+        progress.begin("model-setup", "install", "准备本地模型", "正在准备本地模型")
         try:
             status = embed.model_status()
             if not status.vision_installed:
+                progress.stage("install", "安装画面识别组件", "正在安装画面识别组件")
                 ok, msg = config.install_vision_extra()
                 if not ok:
                     raise HTTPException(status_code=503, detail=msg)
@@ -416,6 +570,7 @@ def create_app(
                     )
 
             if not status.weights_present:
+                progress.stage("download", "下载模型权重", "正在下载本地模型权重")
                 try:
                     embed.pull_model(status.kind)
                 except (OSError, ValueError) as exc:
@@ -424,6 +579,7 @@ def create_app(
                     ) from exc
                 status = embed.model_status()
 
+            progress.stage("config", "保存配置", "正在保存配置")
             cfg_file = config.config_path()
             updated = replace(config.load(cfg_file), vision_enabled=True)
             config.save(updated, cfg_file)
@@ -432,6 +588,7 @@ def create_app(
                 "config": updated.as_payload(),
             }
         finally:
+            progress.finish()
             model_setup_lock.release()
 
     @app.post("/api/workspace/open", response_model=None)
@@ -449,35 +606,46 @@ def create_app(
         effective_mode = cfg.default_mode if request.mode is None else request.mode
         effective_window = cfg.time_window if request.time_window is None else request.time_window
 
-        scan_report = index.scan_folder(root, target_db)
-        scores.run(target_db)
-        if effective_mode != "time" and cfg.vision_enabled:
-            status = embed.model_status()
-            if status.available:
-                embed.embed_library(target_db, kind=status.kind)
-        group_report = group.rebuild(
-            target_db,
-            window_s=effective_window,
-            mode=effective_mode,
-            phash_threshold=cfg.phash_threshold,
-            visual_threshold=cfg.visual_threshold,
-            max_group_size=cfg.max_group_size,
-        )
+        progress.begin("workspace-open", "scan", "扫描照片", "正在扫描照片")
+        try:
+            scan_report = index.scan_folder(
+                root, target_db, on_progress=progress.on_progress
+            )
+            progress.stage("rate", "检测清晰度与曝光", "正在检测清晰度与曝光")
+            scores.run(target_db, on_progress=progress.on_progress)
+            if effective_mode != "time" and cfg.vision_enabled:
+                status = embed.model_status()
+                if status.available:
+                    progress.stage("embed", "分析画面特征", "正在本地分析画面特征")
+                    embed.embed_library(
+                        target_db, kind=status.kind, on_progress=progress.on_progress
+                    )
+            progress.stage("group", "智能分组", "正在智能分组")
+            group_report = group.rebuild(
+                target_db,
+                window_s=effective_window,
+                mode=effective_mode,
+                phash_threshold=cfg.phash_threshold,
+                visual_threshold=cfg.visual_threshold,
+                max_group_size=cfg.max_group_size,
+            )
 
-        workspace.database = target_db
-        workspace.cache = ThumbnailCache(target_thumbs)
-        workspace.root_folder = root
+            workspace.database = target_db
+            workspace.cache = ThumbnailCache(target_thumbs)
+            workspace.root_folder = root
 
-        live_session = store.session_state(target_db)
-        _record_recent(recent_path, root, live_session)
+            live_session = store.session_state(target_db)
+            _record_recent(recent_path, root, live_session)
 
-        return {
-            "folder": str(root),
-            "photos": len(scan_report.photos),
-            "clusters": group_report.clusters,
-            "hashed": scan_report.stats.hashed,
-            "unchanged": scan_report.stats.unchanged,
-        }
+            return {
+                "folder": str(root),
+                "photos": len(scan_report.photos),
+                "clusters": group_report.clusters,
+                "hashed": scan_report.stats.hashed,
+                "unchanged": scan_report.stats.unchanged,
+            }
+        finally:
+            progress.finish()
 
     @app.get("/api/session", response_model=None)
     def session() -> dict[str, object]:
@@ -505,14 +673,20 @@ def create_app(
     @app.post("/api/embed", response_model=None)
     def run_embed(request: EmbedRequest) -> dict[str, object]:
         database, _ = workspace.require_loaded()
+        progress.begin("embed", "embed", "计算视觉向量", "正在计算视觉向量")
         try:
             report_obj = embed.embed_library(
-                database, kind=request.model, batch_size=request.batch_size
+                database,
+                kind=request.model,
+                batch_size=request.batch_size,
+                on_progress=progress.on_progress,
             )
         except embed.UnknownModelError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except embed.ModelNotReadyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            progress.finish()
         return {"embed": report_obj.as_payload()}
 
     @app.get("/api/clusters/{cluster_id}", response_model=None)
@@ -596,6 +770,47 @@ def create_app(
         if payload is None:
             raise HTTPException(status_code=404, detail="这张图解不出原图")
         return Response(content=payload, media_type="image/jpeg")
+
+    @app.get("/live/{photo_id}")
+    def live(photo_id: int, request: Request) -> Response:
+        """Live Photo 的最小单段 Range 流：Safari 的 ``<video>`` 只认 206。"""
+        database, _ = workspace.require_loaded()
+        with store.connect(database) as db:
+            path = store.live_photo_path(db, photo_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="这张照片没有可播放的 Live Photo")
+        total = path.stat().st_size
+        range_header = request.headers.get("range")
+        if range_header is None:
+            start, end = 0, total - 1
+            status = 200
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(total),
+            }
+        else:
+            parsed = _parse_single_range(range_header, total)
+            if parsed is None:
+                return Response(
+                    status_code=416,
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes */{total}",
+                    },
+                )
+            start, end = parsed
+            status = 206
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(end - start + 1),
+            }
+        return StreamingResponse(
+            _stream_file(path, start=start, length=max(end - start + 1, 0)),
+            status_code=status,
+            media_type="video/quicktime",
+            headers=headers,
+        )
 
     @app.post("/api/decisions/batch", response_model=None)
     def record_batch(request: BatchDecisionRequest) -> dict[str, object]:

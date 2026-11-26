@@ -369,9 +369,12 @@ def embed_library(
     model_dir: Path | None = None,
     model_path: Path | None = None,
     batch_size: int = 16,
+    on_progress: Callable[[int, int], None] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> EmbedReport:
     """增量计算库内照片的视觉向量并落入 ``embedding`` 与 ``embed_run``。"""
+    if on_progress is None:
+        on_progress = progress_cb  # 兼容旧调用点；新代码统一用 on_progress。
     active_embedder = (
         embedder
         if embedder is not None
@@ -419,6 +422,9 @@ def embed_library(
         computed = 0
         now = datetime.now(UTC).isoformat(timespec="seconds")
         total_todo = len(to_compute)
+        total = len(rows)
+        if on_progress is not None and reused:
+            on_progress(reused, total)
 
         for start in range(0, total_todo, effective_batch):
             chunk = to_compute[start : start + effective_batch]
@@ -450,8 +456,8 @@ def embed_library(
                     computed += 1
                 db.commit()
 
-            if progress_cb is not None:
-                progress_cb(min(start + len(chunk), total_todo), total_todo)
+            if on_progress is not None:
+                on_progress(reused + min(start + len(chunk), total_todo), total)
 
         report = EmbedReport(
             embedded_at=now,

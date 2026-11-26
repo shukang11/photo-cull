@@ -2,12 +2,7 @@
 
 **本地优先的 AI 辅助挑片工具（AI-Assisted Culling）** —— 给一个装满照片的文件夹，按「同设备 + 连拍时间」自动归组、标记清晰度/曝光瑕疵，让你在全屏暗房里用键盘快速拍板；全程本地运行、永不真删、绝不上云。
 
-<!--
-TODO: 开源发布前填入脱敏后的暗房界面截图或演示录屏（例如 docs/assets/demo.gif）
 ![Cull 暗房审片界面](docs/assets/darkroom-preview.png)
--->
-
-> **演示预览占位**：暗房看片、连拍切簇与安全隔离放回录屏待补充。
 
 ---
 
@@ -17,14 +12,14 @@ TODO: 开源发布前填入脱敏后的暗房界面截图或演示录屏（例�
 
 1. **不做 AI 美学打分（AI-Assisted，非 Automated）**
    只做可验证、可反驳的客观事实：同设备连拍时间切簇，以及清晰度（糊）、高光过曝、暗部欠曝三项技术信号。保留还是淘汰，由你在 100% 原图下亲自拍板。
-2. **永不真删，安全隔离可随时放回**
+2. **永不真删，安全隔离可随时放回（含苹果伴生文件联动）**
    - **默认保留**：审片阶段只写本地 SQLite 标记，不碰原图；支持「保护锁」防止误标。
-   - **同盘安全隔离**：在「待删清单」二次确认后，仅通过同盘 `os.rename` 将淘汰照片移入 `<相册>/_cull_trash/<批次>/` 并写入 `manifest.json`，支持在网页端或命令行按批/按张一键原路放回。
-   - **代码级硬护栏**：仓库内置 AST 静态测试（`tests/test_dependency_rules.py`），硬性禁止 `src/cull/` 下任何模块出现 `unlink` / `remove` / `rmtree` 调用。
-3. **纯本地、极轻量、HEIC 开箱即用**
-   - **零模型下载，纯 CPU 5 个运行时依赖**（`fastapi`、`uvicorn`、`jinja2`、`pillow`、`pillow-heif`），无需 GPU，不下载几 GB 权重。
+   - **同盘安全隔离**：在「待删清单」二次确认后，仅通过同盘 `os.rename` 将淘汰照片连同标准苹果导出伴生文件（同名 `.MOV` / `.AAE` / `IMG_O*.AAE`、`IMG_E*` 修饰版）原子移入 `<相册>/_cull_trash/<批次>/` 并写入 `manifest.json`，支持在网页端或命令行按批/按张一键原路放回，不留孤儿文件。
+   - **代码级硬护栏**：仓库内置 AST 静态测试（`tests/test_dependency_rules.py`），硬性禁止 `src/cull/` 下任何模块出现 `unlink` / `remove` / `rmtree` 调用；**绝不直接修改 macOS `.photoslibrary` 内部原图**。
+3. **纯本地、极轻量、HEIC 与 Live Photo 开箱即用**
+   - **零模型下载即可运行，纯 CPU 5 个运行时依赖**（`fastapi`、`uvicorn`、`jinja2`、`pillow`、`pillow-heif`）；可选安装 `vision` 扩展启用本地 DINOv2 画面相似度成簇。
    - **只绑 `127.0.0.1`**，架构上不存在任何云端上传路径。
-   - **HEIC / HEIF / JPEG 开箱即用**，支持增量重扫与盘外变动感知。
+   - **HEIC / HEIF / JPEG 与 Live Photo 开箱即用**：配对同名 `.MOV` 支持暗房静音自动播放 1 次与重播（不引入 `ffmpeg`，不支持 HEVC 的浏览器自动回落静态帧并提示），支持增量重扫与盘外变动感知。
 
 ---
 
@@ -37,8 +32,11 @@ git clone <repo-url>
 cd photo-cull
 uv sync
 
-# 一行启动：自动完成增量扫描 → 连拍切簇 → 瑕疵评分 → 打开本地暗房审查页
-uv run cull open /path/to/your/photos
+# 一行启动：自动完成增量扫描 → 瑕疵评分 → 连拍/画面切簇 → 打开本地暗房审查页
+uv run cull /path/to/your/photos
+# 或不带路径直接打开工作区启动页 / 修改全局默认配置
+uv run cull
+uv run cull config
 ```
 
 默认会在 `<照片文件夹>/.cull/cull.sqlite` 落库并缓存缩略图（重扫时自动跳过 `.cull` 与 `_cull_trash` 目录），服务只监听 `http://127.0.0.1:8765`。
@@ -96,6 +94,7 @@ uv run cull report --db ./cull.sqlite
 | `C` 或 `Delete` / `Backspace` | 标为「不要」/ 恢复保留 | 字母键可自定义；`Delete`/`Backspace` 固定可用 |
 | `A` | 保护 / 取消保护 | 加锁后禁止标为「不要」与隔离，可自定义 |
 | `S` | 喜欢 / 星标 | 可自定义 |
+| `V` | 重播 Live Photo | 仅带同名 `.MOV` 伴生的照片有效 |
 
 ---
 
@@ -103,9 +102,7 @@ uv run cull report --db ./cull.sqlite
 
 后续规划详见 [`.agents/notes/proposed/2026-11-24-v02-roadmap.md`](.agents/notes/proposed/2026-11-24-v02-roadmap.md)：
 
-- **苹果导出目录伴生文件联动**：识别同名 `.HEIC` + `.MOV`、`.AAE` 调整文件、`IMG_E*` 修饰图，隔离移出与放回时联动处理，不留孤儿文件（坚守 P2 安全底线，**绝不直接修改 macOS `.photoslibrary` 内部原图**）。
-- **Live Photo 最小联动 + 静音自动播放**：导出目录中同名 `.HEIC` + 短 `.MOV` 配对，暗房看片支持原生 `<video>` 静音自动播放（不引入 `ffmpeg` 重依赖，不支持 HEVC 解码的浏览器优雅降级并提示）。
-- **普通视频支持**（独立里程碑）：HTTP `Range` 流式播放、封面抽帧、跳过静态像素瑕疵评分链路。
+- **普通视频支持**（独立里程碑）：独立长视频（`.MOV` / `.MP4` / `.M4V`）流式播放、封面抽帧、跳过静态像素瑕疵评分链路。
 - **一键安装包 / 桌面封装**：视开源后真实用户反馈按 macOS / Windows 需求推进。
 
 ---

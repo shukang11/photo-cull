@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -64,3 +65,69 @@ def test_cli_restore_validates_target_flags_and_missing_batch(
     unknown = cull(["restore", "--db", str(db), "--batch", "999", "--format", "json"])
     assert unknown.exit_code == 3
     assert json_payload(unknown)["error"]["kind"] == "state"
+
+
+def _album_with_companions(library: LibraryManifest, tmp_path: Path) -> tuple[Path, Path, int]:
+    folder = tmp_path / "export"
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1234.JPG").write_bytes(frame)
+    (folder / "IMG_1234.MOV").write_bytes(b"\x00" * 32)
+    (folder / "IMG_1234.AAE").write_bytes(b"<?xml version='1.0'?>\n")
+    (folder / "IMG_E1234.JPG").write_bytes(frame)
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db)
+    with sqlite3.connect(db) as conn:
+        row = conn.execute(
+            "SELECT id FROM photo WHERE path = ?",
+            (str(folder.resolve() / "IMG_1234.JPG"),),
+        ).fetchone()
+    assert row is not None
+    return folder, db, int(row[0])
+
+
+def test_cli_purge_text_discloses_attached_companions(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _album_with_companions(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+
+    dry = cull(["purge", "--db", str(db)])
+    assert dry.exit_code == 0
+    assert "含 3 个伴生文件" in dry.stdout
+    assert (folder / "IMG_1234.JPG").exists()
+
+    applied = cull(["purge", "--db", str(db), "--apply"])
+    assert applied.exit_code == 0
+    assert "含 3 个伴生文件" in applied.stdout
+    assert not (folder / "IMG_1234.JPG").exists()
+    for name in ("IMG_1234.MOV", "IMG_1234.AAE", "IMG_E1234.JPG"):
+        assert not (folder / name).exists()
+
+
+def test_cli_purge_json_carries_companions_and_restore_brings_them_back(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _album_with_companions(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+
+    dry = cull(["purge", "--db", str(db), "--format", "json"])
+    dry_data = json_payload(dry)["data"]
+    companions = dry_data["items"][0]["companions"]
+    assert {item["kind"] for item in companions} == {
+        "live-photo",
+        "edit-record",
+        "edited-render",
+    }
+
+    applied = cull(["purge", "--db", str(db), "--apply", "--format", "json"])
+    applied_data = json_payload(applied)["data"]
+    assert len(applied_data["items"][0]["companions"]) == 3
+
+    restored = cull(["restore", "--db", str(db), "--batch", "1", "--format", "json"])
+    assert restored.exit_code == 0
+    assert json_payload(restored)["data"]["restored"] == 1
+    assert (folder / "IMG_1234.JPG").exists()
+    assert (folder / "IMG_1234.MOV").exists()
+    assert (folder / "IMG_1234.AAE").exists()
+    assert (folder / "IMG_E1234.JPG").exists()

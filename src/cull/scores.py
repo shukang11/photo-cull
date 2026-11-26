@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -125,6 +125,7 @@ def run(
     *,
     force: bool = False,
     cutoffs: signals.Cutoffs | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> RateReport:
     """算一遍库里的照片；命中缓存的不重算，切点变了也不重算。"""
     database = db_path.resolve()
@@ -140,18 +141,25 @@ def run(
             "SELECT id, path, size, mtime_ns, indexed_at FROM photo"
             " WHERE missing_at IS NULL ORDER BY id"
         ).fetchall()
-        for photo_id, path, size, mtime_ns, indexed_at in photos:
+        total = len(photos)
+        for done, (photo_id, path, size, mtime_ns, indexed_at) in enumerate(photos, start=1):
             target = Path(path)
             if not force and _is_current(db, photo_id, target, size, mtime_ns, indexed_at):
                 reused += 1
+                if on_progress is not None:
+                    on_progress(done, total)
                 continue
             try:
                 measured, digest = _measure_file(target)
             except (imaging.UnreadableImageError, OSError):
                 unreadable += 1
+                if on_progress is not None:
+                    on_progress(done, total)
                 continue
             _write_scores(db, photo_id, measured, digest, now)
             computed += 1
+            if on_progress is not None:
+                on_progress(done, total)
         distribution = _distribution(db)
         db.execute(
             "INSERT INTO rate_run (scored_at, algo, cutoffs, photos, computed, reused, unreadable)"

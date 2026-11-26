@@ -85,6 +85,7 @@ class Report:
     sessions: tuple[TraceSession, ...]
     review: dict[str, object]
     feedback: store.GroupFeedbackSummary
+    companions: dict[str, int]
 
     def as_payload(self) -> dict[str, object]:
         mismerge = sum("mismerge" in kinds for kinds in self.feedback.resolved.values())
@@ -98,6 +99,7 @@ class Report:
             },
             "conditions": self.conditions.as_payload(),
             "review": self.review,
+            "companions": dict(self.companions),
             "trace": {"sessions": [session.as_payload() for session in self.sessions]},
         }
 
@@ -117,6 +119,10 @@ class Report:
             f"漏合 {metrics['flagged_missed']} 簇（只计数，没有可靠分母），"
             f"失效反馈 {self.feedback.stale_count} 条不计入"
         )
+        bound = sum(self.companions.values())
+        if bound:
+            detail = " / ".join(f"{kind} {count}" for kind, count in self.companions.items())
+            lines.append(f"report: 已绑定伴生 {bound} 个（{detail}）")
         if not self.feedback.resolved_count:
             lines.append("report: 没有可计入的分组反馈，不代表分组无误")
         if not self.sessions:
@@ -149,12 +155,14 @@ def build(db_path: Path) -> Report:
         rows = store.trial_events(db)
         review = store.group_reviews(db).as_payload()
         feedback = store.group_feedback_summary(db)
+        companions = store.companion_counts(db)
     return Report(
         clusters=clusters,
         conditions=conditions,
         sessions=_sessions(rows),
         review=review,
         feedback=feedback,
+        companions=companions,
     )
 
 

@@ -215,3 +215,229 @@ def test_restore_unknown_targets_raise(tmp_path: Path) -> None:
         quarantine.restore(db, photo_id=999)
     with pytest.raises(quarantine.InvalidTargetError):
         quarantine.restore(db)
+
+
+# ---------------------------------------------------------------- 伴生原子单元
+
+
+def _album(library: LibraryManifest, tmp_path: Path) -> Path:
+    """标准苹果导出目录：主图 + Live Photo + 编辑记录 + 修饰版成品 + 另一张主图。"""
+    folder = tmp_path / "export"
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1234.JPG").write_bytes(frame)
+    (folder / "IMG_1234.MOV").write_bytes(b"\x00" * 32)
+    (folder / "IMG_1234.AAE").write_bytes(b"<?xml version='1.0'?>\n")
+    (folder / "IMG_E1234.JPG").write_bytes(frame)
+    (folder / "IMG_5678.JPG").write_bytes(frame)
+    return folder
+
+
+def _scan_album(library: LibraryManifest, tmp_path: Path) -> tuple[Path, Path, int]:
+    folder = _album(library, tmp_path)
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db)
+    main = folder.resolve() / "IMG_1234.JPG"
+    with sqlite3.connect(db) as conn:
+        row = conn.execute("SELECT id FROM photo WHERE path = ?", (str(main),)).fetchone()
+    assert row is not None
+    return folder, db, int(row[0])
+
+
+def _companion_rows(db: Path) -> list[tuple[str, str]]:
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute(
+            "SELECT kind, original_path FROM quarantine_companion ORDER BY id"
+        ).fetchall()
+    return [(str(row[0]), str(row[1])) for row in rows]
+
+
+def test_preview_discloses_companions_as_one_atomic_unit(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+
+    preview = quarantine.preview_purge(db)
+
+    assert len(preview.candidates) == 1
+    candidate = preview.candidates[0]
+    assert {item.kind for item in candidate.companions} == {
+        "live-photo",
+        "edit-record",
+        "edited-render",
+    }
+    assert all(
+        Path(item.target_path).is_relative_to(folder / "_cull_trash")
+        for item in candidate.companions
+    )
+    payload = candidate.as_payload()
+    assert len(payload["companions"]) == 3  # type: ignore[arg-type]
+    assert not (folder / "_cull_trash").exists()
+
+
+def test_purge_apply_moves_main_and_companions_and_writes_manifest(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    _folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+
+    report = quarantine.purge(db, apply=True)
+
+    assert report.moved == 1
+    candidate = report.items[0]
+    assert len(candidate.companions) == 3
+    assert not Path(candidate.original_path).exists()
+    for companion in candidate.companions:
+        assert not Path(companion.original_path).exists()
+        assert Path(companion.target_path).exists()
+
+    assert len(report.manifests) == 1
+    manifest = json.loads(Path(report.manifests[0]).read_text(encoding="utf-8"))
+    entry = manifest["items"][0]
+    assert {item["kind"] for item in entry["companions"]} == {
+        "live-photo",
+        "edit-record",
+        "edited-render",
+    }
+    assert all(
+        Path(item["quarantine_path"]).exists() for item in entry["companions"]
+    )
+    assert {kind for kind, _ in _companion_rows(db)} == {
+        "live-photo",
+        "edit-record",
+        "edited-render",
+    }
+    assert quarantine.list_batches(db)[0].items[0].companion_count == 3
+
+
+def test_restore_round_trips_main_and_companions(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    _folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    purged = quarantine.purge(db, apply=True)
+    originals = [Path(purged.items[0].original_path)] + [
+        Path(item.original_path) for item in purged.items[0].companions
+    ]
+
+    restored = quarantine.restore(db, batch_id=purged.batch_id)
+
+    assert restored.restored == 1
+    assert restored.exit_code == 0
+    for path in originals:
+        assert path.exists()
+    for companion in purged.items[0].companions:
+        assert not Path(companion.target_path).exists()
+    with sqlite3.connect(db) as conn:
+        restored_rows = conn.execute(
+            "SELECT restored_at FROM quarantine_companion"
+        ).fetchall()
+    assert len(restored_rows) == 3
+    assert all(row[0] is not None for row in restored_rows)
+
+
+def test_missing_companion_skips_whole_photo_and_leaves_main_in_place(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    (folder / "IMG_1234.MOV").unlink()
+
+    report = quarantine.purge(db, apply=True)
+
+    assert report.moved == 0
+    assert report.batch_id is None
+    assert report.exit_code == 1
+    assert [item.reason for item in report.skipped] == ["companion-missing"]
+    assert (folder / "IMG_1234.JPG").exists()
+    assert not (folder / "_cull_trash").exists()
+    assert _companion_rows(db) == []
+
+
+def test_companion_destination_conflict_skips_whole_photo(
+    library: LibraryManifest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    fixed = datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(quarantine, "_utc_now", lambda: fixed)
+    folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    preview = quarantine.preview_purge(db)
+    conflict = Path(preview.candidates[0].companions[0].target_path)
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(b"occupied")
+
+    report = quarantine.purge(db, apply=True)
+
+    assert report.moved == 0
+    assert report.exit_code == 1
+    assert [item.reason for item in report.skipped] == ["destination-exists"]
+    assert (folder / "IMG_1234.JPG").exists()
+    assert not Path(preview.candidates[0].target_path).exists()
+    assert conflict.read_bytes() == b"occupied"
+
+
+def test_restore_missing_companion_keeps_main_in_quarantine(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    _folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    purged = quarantine.purge(db, apply=True)
+    Path(purged.items[0].companions[1].target_path).unlink()
+
+    restored = quarantine.restore(db, batch_id=purged.batch_id)
+
+    assert restored.restored == 0
+    assert restored.exit_code == 1
+    assert [item.reason for item in restored.skipped] == ["companion-missing"]
+    assert Path(purged.items[0].target_path).exists()
+    assert not Path(purged.items[0].original_path).exists()
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT restored_at FROM quarantine_companion").fetchall()
+    assert all(row[0] is None for row in rows)
+
+
+def test_restore_accepts_legacy_manifest_without_companions_key(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    purged = quarantine.purge(db, apply=True)
+    manifest_path = Path(purged.manifests[0])
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest["items"]:
+        entry.pop("companions", None)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    restored = quarantine.restore(db, batch_id=purged.batch_id)
+
+    assert restored.restored == 1
+    assert (folder / "IMG_1234.JPG").exists()
+    assert (folder / "IMG_1234.MOV").exists()
+    assert (folder / "IMG_1234.AAE").exists()
+    assert (folder / "IMG_E1234.JPG").exists()
+
+
+def test_restore_accepts_legacy_batch_without_companion_ledger_rows(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder, db, photo_id = _scan_album(library, tmp_path)
+    decisions.record(db, photo_id, decisions.DROP)
+    purged = quarantine.purge(db, apply=True)
+    manifest_path = Path(purged.manifests[0])
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest["items"]:
+        entry.pop("companions", None)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM quarantine_companion")
+
+    restored = quarantine.restore(db, batch_id=purged.batch_id)
+
+    assert restored.restored == 1
+    assert restored.exit_code == 0
+    assert (folder / "IMG_1234.JPG").exists()

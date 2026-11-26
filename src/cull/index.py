@@ -13,6 +13,10 @@ M1 的边界：
 排除项（视频 / PNG / DNG / aae）只计数披露，不进索引、不影响退出码。
 退出码只表达一件事：**有没有文件坏了**。这条规则住在 ``ScanReport`` 里，
 CLI 不再自己判断（模块契约第二节，坏味道 1）。
+
+苹果导出的伴生文件（同名 .MOV / .AAE、``IMG_E*`` 修饰版）绑定到同目录主图，
+住 ``companion`` 表、不进 ``photo``：进了会污染总数、进度分母与时间窗分组。
+伴生自己的增量判据是 ``(size, mtime_ns)``；主图离盘时级联软标它的伴生。
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,6 +51,12 @@ EXCLUDED_KINDS: Final = ("videos", "png", "raw", "sidecars")
 OK: Final = 0
 PARTIAL: Final = 1
 
+# 主图宿主优先级：HEIC 是苹果原生容器，JPEG 只在没有 HEIC 时当宿主；
+# 同级按路径字典序 —— 同一份导出在两台机器上必须选出同一个宿主。
+_PHOTO_PRIORITY: Final[dict[str, int]] = {".heic": 0, ".heif": 0, ".jpg": 1, ".jpeg": 1}
+_EDITED_PREFIX: Final = "img_e"
+_ORIGINAL_PREFIX: Final = "img_o"
+
 _HASH_CHUNK = 1 << 20
 
 
@@ -58,6 +68,15 @@ class SkipRecord:
 
     def as_payload(self) -> dict[str, object]:
         return {"path": self.path, "reason": self.reason, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class _CompanionBinding:
+    """一个待落库的伴生绑定：谁的、哪一种、挂在哪张主图下。"""
+
+    path: Path
+    kind: store.CompanionKind
+    host: Path
 
 
 @dataclass(frozen=True)
@@ -160,7 +179,12 @@ class _StoredPhoto:
     missing_at: str | None
 
 
-def scan_folder(folder: Path, db_path: Path) -> ScanReport:
+def scan_folder(
+    folder: Path,
+    db_path: Path,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> ScanReport:
     """索引 ``folder``，返回本次到底做了多少工作。"""
     root = folder.resolve()
     if not root.is_dir():
@@ -174,13 +198,22 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
         detail = exc.strerror or "无法进入目录"
         directory_skips.append(SkipRecord(str(where), "unreadable", detail))
 
-    candidates, excluded = _collect(root, note_directory_error)
+    candidates, counts, bindings = _collect(root, note_directory_error)
+    excluded = Excluded(**counts)
     now = _now()
     photos: list[IndexedPhoto] = []
     # 目录级跳过先入账：它们是在枚举阶段发现的，比逐文件的跳过更早。
     skipped: list[SkipRecord] = sorted(directory_skips, key=lambda record: record.path)
     hashed = 0
     unchanged = 0
+    total = len(candidates)
+    done = 0
+
+    def tick() -> None:
+        nonlocal done
+        done += 1
+        if on_progress is not None:
+            on_progress(done, total)
 
     with store.connect(database) as db:
         for record in directory_skips:
@@ -193,6 +226,7 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
                 record = SkipRecord(str(path), "unreadable", exc.strerror)
                 skipped.append(record)
                 _record_skip(db, record, now)
+                tick()
                 continue
 
             if not S_ISREG(stat.st_mode):
@@ -200,6 +234,7 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
                 record = SkipRecord(str(path), "unreadable", "不是普通文件")
                 skipped.append(record)
                 _record_skip(db, record, now)
+                tick()
                 continue
 
             known = _known_photo(db, path)
@@ -214,6 +249,7 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
                     _sync_restored_on_rescan(db, known.photo.id, now)
                 unchanged += 1
                 photos.append(known.photo)
+                tick()
                 continue
 
             try:
@@ -223,11 +259,13 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
                 record = SkipRecord(str(path), exc.reason, None)
                 skipped.append(record)
                 _record_skip(db, record, now)
+                tick()
                 continue
             except OSError as exc:
                 record = SkipRecord(str(path), "unreadable", exc.strerror or str(exc))
                 skipped.append(record)
                 _record_skip(db, record, now)
+                tick()
                 continue
 
             hashed += 1
@@ -237,8 +275,18 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
             if known is not None and known.missing_at is not None:
                 _sync_restored_on_rescan(db, indexed.id, now)
             photos.append(indexed)
+            tick()
 
         missing = _mark_missing(db, root, candidates, directory_skips, now)
+        for record in _sync_companions(
+            db,
+            root,
+            bindings,
+            tuple(Path(item.path) for item in directory_skips),
+            now,
+        ):
+            skipped.append(record)
+            _record_skip(db, record, now)
         _record_scan_run(
             db, root, now, photos, hashed, unchanged, len(skipped), excluded, len(missing)
         )
@@ -261,22 +309,38 @@ def scan_folder(folder: Path, db_path: Path) -> ScanReport:
 
 def _collect(
     root: Path, on_directory_error: Callable[[OSError, Path], None]
-) -> tuple[list[Path], Excluded]:
-    """枚举一遍，把候选照片与"只计数"的排除项分开。"""
-    candidates: list[Path] = []
+) -> tuple[list[Path], dict[str, int], list[_CompanionBinding]]:
+    """枚举一遍：主图候选、伴生绑定、"只计数"的排除项三件事一次分清。"""
     counts: dict[str, int] = dict.fromkeys(EXCLUDED_KINDS, 0)
-    for path in _iter_files(root, on_directory_error):
-        suffix = path.suffix.lower()
-        if suffix in PHOTO_SUFFIXES:
-            candidates.append(path)
-        elif suffix in EXCLUDED_SUFFIXES:
-            counts[EXCLUDED_SUFFIXES[suffix]] += 1
-    return candidates, Excluded(**counts)
+    directory_like: list[Path] = []
+    by_parent: dict[Path, list[Path]] = {}
+    for path, looks_like_directory in _iter_files(root, on_directory_error):
+        if looks_like_directory:
+            directory_like.append(path)
+            continue
+        by_parent.setdefault(path.parent, []).append(path)
+
+    candidates: list[Path] = []
+    bindings: list[_CompanionBinding] = []
+    for parent in sorted(by_parent):
+        files = sorted(by_parent[parent])
+        mains, bound = _bind_directory(files)
+        candidates.extend(mains)
+        bindings.extend(bound)
+        companions = {item.path for item in bound}
+        for path in files:
+            if path in companions:
+                continue
+            suffix = path.suffix.lower()
+            if suffix in EXCLUDED_SUFFIXES:
+                counts[EXCLUDED_SUFFIXES[suffix]] += 1
+    candidates.extend(directory_like)
+    return candidates, counts, bindings
 
 
 def _iter_files(
     root: Path, on_directory_error: Callable[[OSError, Path], None]
-) -> Iterator[Path]:
+) -> Iterator[tuple[Path, bool]]:
     """按目录逐个枚举文件（含排除项），顺便把"走不进去的目录"报给调用方。
 
     为什么不用 ``Path.rglob``：它遇到 ``PermissionError`` 会当作"这个目录不存在"，
@@ -297,9 +361,157 @@ def _iter_files(
         for name in dirnames:
             path = Path(dirpath) / name
             if path.suffix.lower() in PHOTO_SUFFIXES:
-                yield path
+                yield path, True
         for name in sorted(filenames):
-            yield Path(dirpath) / name
+            yield Path(dirpath) / name, False
+
+
+def _bind_directory(files: Sequence[Path]) -> tuple[list[Path], list[_CompanionBinding]]:
+    """一个目录内按苹果导出命名归集：主图与伴生绑定（规格 §4.2）。
+
+    只认同目录、大小写不敏感的标准导出命名；``.photoslibrary`` 内部的
+    ``<UUID>_1_201_a`` 一类变体不在匹配范围内（规格 §4.5 已否决）。
+    """
+    photos = [path for path in files if path.suffix.lower() in PHOTO_SUFFIXES]
+    by_stem: dict[str, list[Path]] = {}
+    for path in photos:
+        by_stem.setdefault(path.stem.lower(), []).append(path)
+
+    edited: dict[Path, Path] = {}
+    for path in photos:
+        rest = _edited_rest(path.stem)
+        if rest is None:
+            continue
+        host = _pick_host(by_stem.get(f"img_{rest.lower()}", []))
+        if host is not None:
+            edited[path] = host
+
+    # 宿主本身也是伴生（如 IMG_EE1234 → IMG_E1234）时不链式绑定：
+    # 退回普通主图，宁可多一张能看的照片，也不让照片凭空消失（P2）。
+    mains_set = {path for path in photos if path not in edited}
+    edited = {path: host for path, host in edited.items() if host in mains_set}
+    mains = [path for path in photos if path not in edited]
+
+    mains_by_stem: dict[str, list[Path]] = {}
+    for path in mains:
+        mains_by_stem.setdefault(path.stem.lower(), []).append(path)
+
+    bindings = [
+        _CompanionBinding(path=path, kind="edited-render", host=host)
+        for path, host in edited.items()
+    ]
+    for path in files:
+        suffix = path.suffix.lower()
+        if suffix == ".mov":
+            host = _pick_host(mains_by_stem.get(path.stem.lower(), []))
+            if host is not None:
+                bindings.append(_CompanionBinding(path, "live-photo", host))
+        elif suffix == ".aae":
+            host = _pick_host(mains_by_stem.get(path.stem.lower(), []))
+            if host is None:
+                rest = _original_rest(path.stem)
+                if rest is not None:
+                    host = _pick_host(mains_by_stem.get(f"img_{rest.lower()}", []))
+            if host is not None:
+                bindings.append(_CompanionBinding(path, "edit-record", host))
+    return mains, bindings
+
+
+def _edited_rest(stem: str) -> str | None:
+    """``IMG_E1234`` → ``1234``；不是修饰版命名则 ``None``。"""
+    head = stem[: len(_EDITED_PREFIX)]
+    if len(stem) <= len(_EDITED_PREFIX) or head.lower() != _EDITED_PREFIX:
+        return None
+    return stem[len(_EDITED_PREFIX) :]
+
+
+def _original_rest(stem: str) -> str | None:
+    """``IMG_O1234`` → ``1234``（.AAE 侧车的另一种写法）。"""
+    head = stem[: len(_ORIGINAL_PREFIX)]
+    if len(stem) <= len(_ORIGINAL_PREFIX) or head.lower() != _ORIGINAL_PREFIX:
+        return None
+    return stem[len(_ORIGINAL_PREFIX) :]
+
+
+def _pick_host(candidates: Sequence[Path]) -> Path | None:
+    """宿主优先级：.heic/.heif > .jpg/.jpeg，同级按路径字典序。"""
+    if not candidates:
+        return None
+    return min(candidates, key=lambda path: (_PHOTO_PRIORITY[path.suffix.lower()], str(path)))
+
+
+def _sync_companions(
+    db: sqlite3.Connection,
+    root: Path,
+    bindings: Sequence[_CompanionBinding],
+    skipped_dirs: tuple[Path, ...],
+    now: str,
+) -> tuple[SkipRecord, ...]:
+    """把绑定写进 ``companion``：各自按 (size, mtime_ns) 增量，盘外软标 missing_at。
+
+    返回"挂不上主图"的跳过记录 —— 主图坏掉时伴生不能静默消失（P2）。
+    """
+    photos: dict[str, tuple[int, str | None]] = {
+        str(row[1]): (int(row[0]), None if row[2] is None else str(row[2]))
+        for row in db.execute("SELECT id, path, missing_at FROM photo")
+    }
+    existing: dict[str, tuple[int, str, int, int, str | None]] = {}
+    for path, photo_id, kind, size, mtime_ns, missing_at in db.execute(
+        "SELECT path, photo_id, kind, size, mtime_ns, missing_at FROM companion"
+    ):
+        existing[str(path)] = (
+            int(photo_id),
+            str(kind),
+            int(size),
+            int(mtime_ns),
+            None if missing_at is None else str(missing_at),
+        )
+
+    seen: set[str] = set()
+    skips: list[SkipRecord] = []
+    for binding in bindings:
+        raw = str(binding.path)
+        host = photos.get(str(binding.host))
+        if host is None:
+            skips.append(SkipRecord(raw, "companion-unbound", "主图未入库"))
+            continue
+        try:
+            stat = binding.path.stat()
+        except OSError as exc:
+            skips.append(SkipRecord(raw, "unreadable", exc.strerror or "读不到伴生文件"))
+            continue
+        seen.add(raw)
+        host_id, host_missing = host
+        current = (host_id, str(binding.kind), stat.st_size, stat.st_mtime_ns, host_missing)
+        if existing.get(raw) == current:
+            continue
+        db.execute(
+            "INSERT INTO companion (photo_id, kind, path, size, mtime_ns, bound_at, missing_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(path) DO UPDATE SET"
+            " photo_id = excluded.photo_id, kind = excluded.kind,"
+            " size = excluded.size, mtime_ns = excluded.mtime_ns,"
+            " missing_at = excluded.missing_at",
+            (host_id, binding.kind, raw, stat.st_size, stat.st_mtime_ns, now, host_missing),
+        )
+
+    for raw, previous in existing.items():
+        if raw in seen or previous[4] is not None:
+            continue
+        target = Path(raw)
+        if not target.is_relative_to(root):
+            continue
+        if any(target.is_relative_to(skipped) for skipped in skipped_dirs):
+            continue
+        db.execute("UPDATE companion SET missing_at = ? WHERE path = ?", (now, raw))
+
+    # 主图本轮才离盘、伴生行还活跃时补一刀（已绑定的不会走到这里）。
+    db.execute(
+        "UPDATE companion SET missing_at = ? WHERE missing_at IS NULL"
+        " AND photo_id IN (SELECT id FROM photo WHERE missing_at IS NOT NULL)",
+        (now,),
+    )
+    return tuple(skips)
 
 
 def _known_photo(db: sqlite3.Connection, path: Path) -> _StoredPhoto | None:

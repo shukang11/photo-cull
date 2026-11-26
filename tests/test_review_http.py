@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
-from cull import group, index, scores, signals
+from cull import embed, group, index, scores, signals
 from cull.review import create_app
 from fixtures.make_library import LibraryManifest
 
@@ -728,3 +729,253 @@ def test_clustering_routes_rebuild_and_embed_status(
         assert after["clustering"]["max_group_size"] == 12
         assert len(after["dropped"]) == 1
         assert after["dropped"][0]["photo_id"] == first_photo_id
+
+
+# ------------------------------------------------------- Live Photo 单段 Range
+
+_LIVE_BYTES = bytes(range(256)) * 400  # 102400 字节，跨多个 64KB 分块
+
+
+def _live_client(
+    library: LibraryManifest, tmp_path: Path
+) -> tuple[TestClient, int, Path]:
+    """一张带同名 .MOV 的主图；只走公开 HTTP/索引入口，不碰内部函数。"""
+    folder = tmp_path / "live-export"
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1234.JPG").write_bytes(frame)
+    live_path = folder / "IMG_1234.MOV"
+    live_path.write_bytes(_LIVE_BYTES)
+    db = tmp_path / "live.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db)
+    client = TestClient(create_app(db, tmp_path / "live-thumbs"))
+    photo_id = int(_session(client)["groups"][0]["photos"][0]["id"])
+    return client, photo_id, live_path
+
+
+def test_session_and_cluster_expose_live_flag_and_companion_names(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    client, photo_id, _ = _live_client(library, tmp_path)
+    session = _session(client)
+    photo = next(
+        item
+        for group in session["groups"]
+        for item in group["photos"]
+        if item["id"] == photo_id
+    )
+    expected = [{"kind": "live-photo", "name": "IMG_1234.MOV"}]
+    assert photo["has_live"] is True
+    assert photo["companions"] == expected
+    assert all(set(entry) == {"kind", "name"} for entry in photo["companions"]), (
+        "伴生摘要只下发 kind 与文件名，绝不暴露绝对路径"
+    )
+
+    cluster_id = int(session["groups"][0]["id"])
+    detail = client.get(f"/api/clusters/{cluster_id}").json()
+    detail_photo = next(item for item in detail["photos"] if item["id"] == photo_id)
+    assert detail_photo["has_live"] is True
+    assert detail_photo["companions"] == expected
+
+
+def test_live_route_serves_full_file_with_accept_ranges(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    client, photo_id, _ = _live_client(library, tmp_path)
+
+    response = client.get(f"/live/{photo_id}")
+
+    assert response.status_code == 200
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"] == "video/quicktime"
+    assert response.headers["content-length"] == str(len(_LIVE_BYTES))
+    assert response.content == _LIVE_BYTES
+
+
+@pytest.mark.parametrize(
+    ("range_header", "start", "end"),
+    [
+        ("bytes=10-19", 10, 19),
+        ("bytes=65530-", 65530, len(_LIVE_BYTES) - 1),
+        ("bytes=-10", len(_LIVE_BYTES) - 10, len(_LIVE_BYTES) - 1),
+        ("bytes=0-999999", 0, len(_LIVE_BYTES) - 1),
+    ],
+)
+def test_live_route_serves_single_range_206(
+    library: LibraryManifest,
+    tmp_path: Path,
+    range_header: str,
+    start: int,
+    end: int,
+) -> None:
+    client, photo_id, _ = _live_client(library, tmp_path)
+
+    response = client.get(f"/live/{photo_id}", headers={"Range": range_header})
+
+    assert response.status_code == 206
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"] == "video/quicktime"
+    assert response.headers["content-range"] == f"bytes {start}-{end}/{len(_LIVE_BYTES)}"
+    assert response.headers["content-length"] == str(end - start + 1)
+    assert response.content == _LIVE_BYTES[start : end + 1]
+
+
+@pytest.mark.parametrize(
+    "range_header",
+    ["bytes=999999-", "bytes=0-1,5-6", "bytes=abc", "bytes=-0"],
+)
+def test_live_route_rejects_invalid_or_multi_range_416(
+    library: LibraryManifest, tmp_path: Path, range_header: str
+) -> None:
+    client, photo_id, _ = _live_client(library, tmp_path)
+
+    response = client.get(f"/live/{photo_id}", headers={"Range": range_header})
+
+    assert response.status_code == 416
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-range"] == f"bytes */{len(_LIVE_BYTES)}"
+
+
+def test_live_route_404_without_live_companion(client: TestClient) -> None:
+    _, photo_id = _first_photo(client)
+
+    assert client.get(f"/live/{photo_id}").status_code == 404
+    assert client.get("/live/99999").status_code == 404
+
+
+def test_live_route_404_when_file_is_missing_on_disk(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    client, photo_id, live_path = _live_client(library, tmp_path)
+    live_path.unlink()
+
+    assert client.get(f"/live/{photo_id}").status_code == 404
+
+
+def test_workspace_pick_folder_supports_windows_and_rejects_linux(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from cull import review as review_mod
+
+    monkeypatch.setattr(review_mod.sys, "platform", "win32")
+    monkeypatch.setattr(
+        review_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout="C:\\Photos\\Trip\r\n", stderr=""
+        ),
+    )
+    assert client.get("/api/workspace").json()["can_pick_folder"] is True
+    picked = client.post("/api/workspace/pick-folder")
+    assert picked.status_code == 200
+    assert picked.json() == {"folder": "C:\\Photos\\Trip", "cancelled": False}
+
+    monkeypatch.setattr(review_mod.sys, "platform", "linux")
+    assert client.get("/api/workspace").json()["can_pick_folder"] is False
+    assert client.post("/api/workspace/pick-folder").status_code == 501
+
+
+# ------------------------------------------------------- 实时进度与回调契约
+
+
+def test_progress_route_reports_the_idle_snapshot(client: TestClient) -> None:
+    response = client.get("/api/progress")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "active": False,
+        "task": None,
+        "stage": None,
+        "stage_label": "",
+        "done": 0,
+        "total": 0,
+        "percent": None,
+        "message": "",
+    }
+
+
+def test_scan_progress_callback_reports_every_candidate_in_order(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    db = tmp_path / "cull.sqlite"
+    calls: list[tuple[int, int]] = []
+
+    index.scan_folder(
+        library.library_root / "scene-01",
+        db,
+        on_progress=lambda done, total: calls.append((done, total)),
+    )
+
+    assert calls
+    total = calls[-1][1]
+    assert calls == [(done, total) for done in range(1, total + 1)]
+
+
+def test_rate_progress_callback_reports_every_photo_in_order(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(library.library_root / "scene-01", db)
+    calls: list[tuple[int, int]] = []
+
+    report = scores.run(db, on_progress=lambda done, total: calls.append((done, total)))
+
+    assert report.photos > 0
+    assert calls == [(done, report.photos) for done in range(1, report.photos + 1)]
+
+
+class _TinyEmbedder:
+    kind = embed.DEFAULT_MODEL_KIND
+    dim = 4
+
+    def encode_batch(self, images: list[Image.Image]) -> list[tuple[float, ...]]:
+        return [(1.0, 2.0, 3.0, 1.0) for _ in images]
+
+
+def test_embed_progress_callback_reports_compute_and_reuse_batches(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(library.library_root / "scene-01", db)
+    first_calls: list[tuple[int, int]] = []
+
+    first = embed.embed_library(
+        db,
+        embedder=_TinyEmbedder(),
+        batch_size=2,
+        on_progress=lambda done, total: first_calls.append((done, total)),
+    )
+
+    assert first.computed == first.photos == 5
+    assert first_calls == [(2, 5), (4, 5), (5, 5)]
+
+    reused_calls: list[tuple[int, int]] = []
+    second = embed.embed_library(
+        db,
+        embedder=_TinyEmbedder(),
+        batch_size=2,
+        on_progress=lambda done, total: reused_calls.append((done, total)),
+    )
+
+    assert second.reused == 5
+    assert reused_calls == [(5, 5)]
+
+
+def test_workspace_remove_recent_only_edits_history(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    recent_file = tmp_path / "recent.json"
+    app = create_app(None, tmp_path / "thumbs", recent_file=recent_file)
+    with TestClient(app) as tc:
+        folder = str(library.library_root / "scene-01")
+        opened = tc.post("/api/workspace/open", json={"folder": folder})
+        assert opened.status_code == 200
+        assert any(item["folder"] == folder for item in tc.get("/api/workspace").json()["recent"])
+
+        removed = tc.post("/api/workspace/recent/remove", json={"folder": folder})
+        assert removed.status_code == 200
+        assert all(item["folder"] != folder for item in removed.json()["recent"])
+        assert (library.library_root / "scene-01").is_dir()

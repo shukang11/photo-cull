@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from cull import store
 
 # M0 的库没有 ``PRAGMA user_version``，只有三张表。造一个逐字照抄的旧库，
@@ -77,7 +79,7 @@ def test_v1_database_is_upgraded_in_place(tmp_path: Path) -> None:
     assert "missing_at" in columns
     assert row == (7, "/photos/old.jpg", "abc", 0), "旧行必须还在，且未提取元数据"
     assert decision == ("drop",)
-    assert version == 13
+    assert version == 14
 
 
 def test_reconnecting_does_not_reapply_migrations(tmp_path: Path) -> None:
@@ -96,7 +98,7 @@ def test_fresh_database_lands_on_the_latest_version(tmp_path: Path) -> None:
             for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
         }
 
-    assert version == 13
+    assert version == 14
     assert {
         "photo_view",
         "photo",
@@ -106,6 +108,8 @@ def test_fresh_database_lands_on_the_latest_version(tmp_path: Path) -> None:
         "group_member",
         "scan_run",
         "group_run",
+        "companion",
+        "quarantine_companion",
     } <= tables
 
 
@@ -153,7 +157,7 @@ def test_literal_v3_upgrades_marks_and_preserves_data(tmp_path: Path) -> None:
         db.execute("INSERT INTO group_member VALUES (1,7)")
         db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         assert [r[1] for r in db.execute('PRAGMA table_info(photo_mark)')] == [
             'id', 'photo_id', 'kind', 'at', 'undone_at',
         ]
@@ -194,7 +198,7 @@ def test_literal_v4_upgrades_score_tables_and_preserves_data(tmp_path: Path) -> 
         db.execute("INSERT INTO group_member VALUES (1,7)")
         db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         tables = {
             row[0]
             for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -252,7 +256,7 @@ def test_literal_v5_upgrades_trial_events_and_preserves_data(tmp_path: Path) -> 
         db.execute("INSERT INTO score VALUES (7,'sharpness',12.5,'lapvar1024/1','then')")
         db.execute("INSERT INTO rate_run VALUES (1,'then','sig','{}',1,1,0,0)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         assert [r[1] for r in db.execute('PRAGMA table_info(trial_event)')] == [
             'id', 'session_id', 'seq', 'at', 'client_ms', 'kind',
             'cluster_id', 'photo_id', 'payload',
@@ -289,7 +293,7 @@ def test_literal_v6_upgrades_batches_and_preserves_data(tmp_path: Path) -> None:
         db.execute("INSERT INTO trial_event (session_id, seq, at, client_ms, kind)"
                    " VALUES ('s-1', 1, 'then', 5, 'focus')")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         assert [r[1] for r in db.execute('PRAGMA table_info(mark_batch)')] == [
             'id', 'at', 'action', 'requested', 'applied', 'skipped_locked', 'skipped_already',
         ]
@@ -350,7 +354,7 @@ def test_literal_v10_upgrades_missing_columns_and_preserves_data(tmp_path: Path)
         db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0)")
         db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         photo_cols = {row[1] for row in db.execute('PRAGMA table_info(photo)')}
         scan_cols = {row[1] for row in db.execute('PRAGMA table_info(scan_run)')}
         assert 'missing_at' in photo_cols
@@ -385,7 +389,7 @@ def test_literal_v11_upgrades_quarantine_tables_and_preserves_data(tmp_path: Pat
         db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0,0)")
         db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         assert [r[1] for r in db.execute('PRAGMA table_info(quarantine_batch)')] == [
             'id', 'created_at', 'dir_name', 'trash_root', 'moved', 'skipped',
         ]
@@ -441,7 +445,7 @@ def test_literal_v12_upgrades_visual_clustering_tables_and_preserves_data(tmp_pa
         db.execute("INSERT INTO group_member VALUES (1, 7)")
         db.execute("INSERT INTO group_run VALUES (1, 'then', 10, 60, 1, 1, 1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (13,)
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
         assert db.execute('SELECT reason FROM photo_group WHERE id = 1').fetchone() == ('no-time',)
         assert db.execute('SELECT photo_id FROM group_member WHERE group_id = 1').fetchone() == (7,)
         db.execute("INSERT INTO photo_group (reason) VALUES ('near-duplicate')")
@@ -455,3 +459,92 @@ def test_literal_v12_upgrades_visual_clustering_tables_and_preserves_data(tmp_pa
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {'embedding', 'embed_run'} <= tables
     store.connect(path).close()
+
+
+# 字面 v13 快照（视觉成簇落库后的形状），同样不引用被测模块的迁移 SQL。
+_V13_DDL = _V12_DDL.replace("PRAGMA user_version = 12;", "") + """
+CREATE TABLE photo_group_v13 (
+    id     INTEGER PRIMARY KEY,
+    reason TEXT    NOT NULL CHECK (
+        reason IN ('time-window', 'no-time', 'near-duplicate', 'visual-similar')
+    )
+);
+INSERT INTO photo_group_v13 (id, reason) SELECT id, reason FROM photo_group;
+DROP TABLE photo_group;
+ALTER TABLE photo_group_v13 RENAME TO photo_group;
+ALTER TABLE group_run ADD COLUMN mode TEXT NOT NULL DEFAULT 'time';
+ALTER TABLE group_run ADD COLUMN phash_threshold INTEGER;
+ALTER TABLE group_run ADD COLUMN visual_threshold REAL;
+ALTER TABLE group_run ADD COLUMN max_group_size INTEGER;
+ALTER TABLE group_run ADD COLUMN visual_algo TEXT;
+CREATE TABLE embedding (
+    photo_id    INTEGER NOT NULL REFERENCES photo(id),
+    kind        TEXT    NOT NULL,
+    dim         INTEGER NOT NULL,
+    vec         BLOB    NOT NULL,
+    computed_at TEXT    NOT NULL,
+    PRIMARY KEY (photo_id, kind)
+);
+CREATE TABLE embed_run (
+    id          INTEGER PRIMARY KEY,
+    embedded_at TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,
+    dim         INTEGER NOT NULL,
+    photos      INTEGER NOT NULL,
+    computed    INTEGER NOT NULL,
+    reused      INTEGER NOT NULL,
+    unreadable  INTEGER NOT NULL
+);
+PRAGMA user_version = 13;
+"""
+
+
+def test_literal_v13_upgrades_companion_tables_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / 'v13.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(_V13_DDL)
+        db.execute(
+            "INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+            "1024,768,NULL,NULL,NULL,NULL,NULL,0,1,NULL)"
+        )
+        db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
+        db.execute("INSERT INTO photo_group VALUES (1,'near-duplicate')")
+        db.execute("INSERT INTO group_member VALUES (1,7)")
+        db.execute(
+            "INSERT INTO group_run"
+            " (id, grouped_at, window_s, max_span_s, clusters, photos, no_time)"
+            " VALUES (1,'then',10,60,1,1,1)"
+        )
+    with store.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (14,)
+        assert [r[1] for r in db.execute('PRAGMA table_info(companion)')] == [
+            'id', 'photo_id', 'kind', 'path', 'size', 'mtime_ns', 'bound_at', 'missing_at',
+        ]
+        assert [r[1] for r in db.execute('PRAGMA table_info(quarantine_companion)')] == [
+            'id', 'item_id', 'batch_id', 'companion_id', 'kind',
+            'original_path', 'quarantine_path', 'moved_at', 'restored_at',
+        ]
+        assert 'ix_companion_photo' in {
+            r[1] for r in db.execute('PRAGMA index_list(companion)')
+        }
+        assert 'ix_quarantine_companion_item' in {
+            r[1] for r in db.execute('PRAGMA index_list(quarantine_companion)')
+        }
+        db.execute(
+            "INSERT INTO companion (photo_id, kind, path, size, mtime_ns, bound_at)"
+            " VALUES (7, 'live-photo', '/photos/IMG_1.MOV', 40, 99, 'then')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO companion (photo_id, kind, path, size, mtime_ns, bound_at)"
+                " VALUES (7, 'cover-art', '/photos/IMG_2.MOV', 40, 99, 'then')"
+            )
+        assert db.execute('SELECT reason FROM photo_group WHERE id = 1').fetchone() == (
+            'near-duplicate',
+        )
+        assert db.execute('SELECT kind FROM companion').fetchone() == ('live-photo',)
+        assert db.execute(
+            'SELECT action FROM decision WHERE photo_id = 7'
+        ).fetchone() == ('drop',)
+    store.connect(path).close()
+

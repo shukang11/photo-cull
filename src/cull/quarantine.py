@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 from cull import store
 
@@ -19,6 +20,7 @@ PARTIAL: Final = 1
 FailureReason = Literal[
     "source-missing",
     "quarantine-missing",
+    "companion-missing",
     "destination-exists",
     "cross-device",
     "no-scan-root",
@@ -39,6 +41,26 @@ class InvalidTargetError(ValueError):
 
 
 @dataclass(frozen=True)
+class PurgeCompanion:
+    """随主图一起移入隔离区的伴生文件（live-photo / edit-record / edited-render）。"""
+
+    companion_id: int
+    kind: store.CompanionKind
+    original_path: str
+    target_path: str
+    rel_path: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "companion_id": self.companion_id,
+            "kind": self.kind,
+            "original_path": self.original_path,
+            "target_path": self.target_path,
+            "rel_path": self.rel_path,
+        }
+
+
+@dataclass(frozen=True)
 class PurgeCandidate:
     photo_id: int
     decision_id: int
@@ -48,6 +70,7 @@ class PurgeCandidate:
     rel_path: str
     content_hash: str
     starred: bool
+    companions: tuple[PurgeCompanion, ...] = ()
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -57,6 +80,7 @@ class PurgeCandidate:
             "target_path": self.target_path,
             "content_hash": self.content_hash,
             "starred": self.starred,
+            "companions": [item.as_payload() for item in self.companions],
         }
 
 
@@ -129,6 +153,7 @@ class QuarantineBatchItem:
     quarantine_path: str
     moved_at: str
     restored_at: str | None
+    companion_count: int = 0
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -138,6 +163,7 @@ class QuarantineBatchItem:
             "quarantine_path": self.quarantine_path,
             "moved_at": self.moved_at,
             "restored_at": self.restored_at,
+            "companion_count": self.companion_count,
         }
 
 
@@ -193,12 +219,21 @@ class _RawCandidate:
 
 
 @dataclass(frozen=True)
+class _ActiveCompanion:
+    quarantine_companion_id: int
+    companion_id: int
+    original_path: Path
+    quarantine_path: Path
+
+
+@dataclass(frozen=True)
 class _ActiveItem:
     item_id: int
     photo_id: int
     decision_id: int
     original_path: Path
     quarantine_path: Path
+    companions: tuple[_ActiveCompanion, ...] = ()
 
 
 def preview_purge(db_path: Path, *, trash_dir: Path | None = None) -> PurgePreview:
@@ -275,28 +310,22 @@ def purge(
         moved_items: list[PurgeCandidate] = []
         skipped: list[PurgeFailure] = list(pre_skipped)
         for item in planned:
-            src = Path(item.original_path)
-            dest = Path(item.target_path)
-            if dest.exists(follow_symlinks=False):
-                skipped.append(
-                    PurgeFailure(item.photo_id, item.original_path, "destination-exists", str(dest))
-                )
+            failure = _move_bundle(
+                item.photo_id,
+                [(Path(item.original_path), Path(item.target_path))]
+                + [
+                    (Path(companion.original_path), Path(companion.target_path))
+                    for companion in item.companions
+                ],
+            )
+            if failure is not None:
+                skipped.append(failure)
                 continue
-            try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                src.rename(dest)
-            except OSError as exc:
-                skipped.append(
-                    PurgeFailure(
-                        item.photo_id, item.original_path, "io-error", exc.strerror or str(exc)
-                    )
-                )
-                continue
-            db.execute(
+            row = db.execute(
                 "INSERT INTO quarantine_item"
                 " (batch_id, photo_id, decision_id, original_path, quarantine_path,"
                 " content_hash, moved_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 (
                     batch_id,
                     item.photo_id,
@@ -306,7 +335,30 @@ def purge(
                     item.content_hash,
                     now_iso,
                 ),
-            )
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("写入 quarantine_item 失败")
+            item_id = int(row[0])
+            for companion in item.companions:
+                db.execute(
+                    "INSERT INTO quarantine_companion"
+                    " (item_id, batch_id, companion_id, kind, original_path,"
+                    " quarantine_path, moved_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item_id,
+                        batch_id,
+                        companion.companion_id,
+                        companion.kind,
+                        companion.original_path,
+                        companion.target_path,
+                        now_iso,
+                    ),
+                )
+                db.execute(
+                    "UPDATE companion SET missing_at = ? WHERE id = ?",
+                    (now_iso, companion.companion_id),
+                )
             db.execute("UPDATE photo SET missing_at = ? WHERE id = ?", (now_iso, item.photo_id))
             moved_items.append(item)
 
@@ -357,16 +409,24 @@ def list_batches(db_path: Path) -> tuple[QuarantineBatchSummary, ...]:
             "SELECT id, batch_id, photo_id, original_path, quarantine_path, moved_at, restored_at"
             " FROM quarantine_item ORDER BY id"
         ).fetchall()
+        companion_counts = {
+            int(row[0]): int(row[1])
+            for row in db.execute(
+                "SELECT item_id, COUNT(*) FROM quarantine_companion GROUP BY item_id"
+            )
+        }
 
     by_batch: dict[int, list[QuarantineBatchItem]] = {}
     for row in item_rows:
+        item_id = int(row[0])
         item = QuarantineBatchItem(
-            id=int(row[0]),
+            id=item_id,
             photo_id=int(row[2]),
             original_path=str(row[3]),
             quarantine_path=str(row[4]),
             moved_at=str(row[5]),
             restored_at=None if row[6] is None else str(row[6]),
+            companion_count=companion_counts.get(item_id, 0),
         )
         by_batch.setdefault(int(row[1]), []).append(item)
 
@@ -403,7 +463,7 @@ def restore(
         restored_ids: list[int] = []
         skipped: list[PurgeFailure] = []
         for item in targets:
-            failure = _restore_one_file(item)
+            failure = _restore_one_bundle(item)
             if failure is not None:
                 skipped.append(failure)
                 continue
@@ -417,6 +477,15 @@ def restore(
                 " WHERE id = ? AND action = 'drop' AND undone_at IS NULL",
                 (now_iso, item.decision_id),
             )
+            for companion in item.companions:
+                db.execute(
+                    "UPDATE quarantine_companion SET restored_at = ? WHERE id = ?",
+                    (now_iso, companion.quarantine_companion_id),
+                )
+                db.execute(
+                    "UPDATE companion SET missing_at = NULL WHERE id = ?",
+                    (companion.companion_id,),
+                )
             restored_ids.append(item.photo_id)
     return RestoreReport(
         restored=len(restored_ids),
@@ -446,6 +515,7 @@ def _plan_purge(
     db: sqlite3.Connection, *, dir_name: str, trash_override: Path | None
 ) -> tuple[tuple[PurgeCandidate, ...], tuple[PurgeFailure, ...], int]:
     raw_candidates, excluded_locked = _query_drop_candidates(db)
+    companions_by_photo = _active_companions_for(db, [item.photo_id for item in raw_candidates])
     scan_roots = _load_scan_roots(db)
     matched_roots = {
         item.photo_id: _match_scan_root(item.path, scan_roots) for item in raw_candidates
@@ -473,14 +543,32 @@ def _plan_purge(
             rel_path = item.path.relative_to(root)
         else:
             trash_root = trash_override
-            if root is not None:
-                rel = item.path.relative_to(root)
-                rel_path = Path(f"r{root_indices[root]}") / rel if multi_root else rel
-            else:
-                rel_path = Path("unrooted") / f"{item.photo_id}_{item.path.name}"
+            rel_path = _relative_layout(
+                item.path, item.photo_id, root, root_indices, multi_root=multi_root
+            )
 
         dest = trash_root / dir_name / rel_path
-        failure = _validate_move(item.photo_id, item.path, dest, missing_reason="source-missing")
+        companions: list[PurgeCompanion] = []
+        for record in companions_by_photo.get(item.photo_id, ()):
+            companion_path = Path(record.path)
+            companion_rel = _relative_layout(
+                companion_path,
+                item.photo_id,
+                root,
+                root_indices,
+                multi_root=multi_root and trash_override is not None,
+            )
+            companions.append(
+                PurgeCompanion(
+                    companion_id=record.id,
+                    kind=record.kind,
+                    original_path=record.path,
+                    target_path=str(trash_root / dir_name / companion_rel),
+                    rel_path=companion_rel.as_posix(),
+                )
+            )
+
+        failure = _preflight_bundle(item.photo_id, item.path, dest, tuple(companions))
         if failure is not None:
             skipped.append(failure)
             continue
@@ -495,9 +583,51 @@ def _plan_purge(
                 rel_path=rel_path.as_posix(),
                 content_hash=item.content_hash,
                 starred=item.starred,
+                companions=tuple(companions),
             )
         )
     return tuple(candidates), tuple(skipped), excluded_locked
+
+
+def _relative_layout(
+    path: Path,
+    photo_id: int,
+    root: Path | None,
+    root_indices: dict[Path, int],
+    *,
+    multi_root: bool,
+) -> Path:
+    """主图与伴生共用一套隔离目录布局，保证同目录绑定在隔离区仍然相邻。"""
+    if root is not None and path.is_relative_to(root):
+        rel = path.relative_to(root)
+        return Path(f"r{root_indices[root]}") / rel if multi_root else rel
+    return Path("unrooted") / f"{photo_id}_{path.name}"
+
+
+def _active_companions_for(
+    db: sqlite3.Connection, photo_ids: list[int]
+) -> dict[int, tuple[store.CompanionRecord, ...]]:
+    """只取活跃伴生（``missing_at IS NULL``）：离盘的不参与原子单元，也不该被移走。"""
+    if not photo_ids:
+        return {}
+    placeholders = ",".join("?" for _ in photo_ids)
+    rows = db.execute(
+        "SELECT id, photo_id, kind, path FROM companion"
+        f" WHERE missing_at IS NULL AND photo_id IN ({placeholders}) ORDER BY id",
+        tuple(photo_ids),
+    ).fetchall()
+    buckets: dict[int, list[store.CompanionRecord]] = {}
+    for row in rows:
+        record = store.CompanionRecord(
+            id=int(row[0]),
+            photo_id=int(row[1]),
+            kind=cast(store.CompanionKind, str(row[2])),
+            path=str(row[3]),
+            size=0,
+            mtime_ns=0,
+        )
+        buckets.setdefault(record.photo_id, []).append(record)
+    return {photo_id: tuple(records) for photo_id, records in buckets.items()}
 
 
 def _query_drop_candidates(db: sqlite3.Connection) -> tuple[list[_RawCandidate], int]:
@@ -570,7 +700,7 @@ def _validate_move(
     src: Path,
     dest: Path,
     *,
-    missing_reason: Literal["source-missing", "quarantine-missing"],
+    missing_reason: Literal["source-missing", "quarantine-missing", "companion-missing"],
 ) -> PurgeFailure | None:
     if not src.exists(follow_symlinks=False) or not src.is_file():
         return PurgeFailure(photo_id, str(src), missing_reason, "源文件不在盘上或非普通文件")
@@ -586,6 +716,51 @@ def _validate_move(
             photo_id, str(src), "cross-device", f"跨文件系统移动不受支持（目标 {dest.parent}）"
         )
     return None
+
+
+def _preflight_bundle(
+    photo_id: int,
+    main_src: Path,
+    main_dest: Path,
+    companions: tuple[PurgeCompanion, ...],
+) -> PurgeFailure | None:
+    """主图 + 全部活跃伴生的全量预检；任一失败，整张照片跳过，不留半移。"""
+    failure = _validate_move(photo_id, main_src, main_dest, missing_reason="source-missing")
+    if failure is not None:
+        return failure
+    for companion in companions:
+        failure = _validate_move(
+            photo_id,
+            Path(companion.original_path),
+            Path(companion.target_path),
+            missing_reason="companion-missing",
+        )
+        if failure is not None:
+            return failure
+    return None
+
+
+def _move_bundle(photo_id: int, moves: list[tuple[Path, Path]]) -> PurgeFailure | None:
+    """按序同盘 ``os.rename``；中途失败则逆序回滚本张已移出的文件。"""
+    done: list[tuple[Path, Path]] = []
+    try:
+        for src, dest in moves:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dest)  # noqa: PTH104 —— 规格要求同盘 os.rename，失败可逆序回滚
+            done.append((src, dest))
+    except OSError as exc:
+        _rollback_moves(done)
+        return PurgeFailure(photo_id, str(src), "io-error", exc.strerror or str(exc))
+    return None
+
+
+def _rollback_moves(done: list[tuple[Path, Path]]) -> None:
+    for original, moved in reversed(done):
+        try:
+            os.rename(moved, original)  # noqa: PTH104 —— 回滚同样是原子 rename
+        except OSError:
+            # 回滚本身失败时不抛：原始失败已足够解释这张照片为什么留在原地。
+            continue
 
 
 def _existing_ancestor_dev(path: Path) -> int:
@@ -620,6 +795,15 @@ def _write_manifests(
                     "original_path": entry.original_path,
                     "quarantine_relpath": entry.rel_path,
                     "content_hash": entry.content_hash,
+                    "companions": [
+                        {
+                            "kind": companion.kind,
+                            "original_path": companion.original_path,
+                            "quarantine_path": companion.target_path,
+                            "rel_path": companion.rel_path,
+                        }
+                        for companion in entry.companions
+                    ],
                 }
                 for entry in group_items
             ],
@@ -643,6 +827,12 @@ def _load_restore_targets(
             " FROM quarantine_item WHERE batch_id = ? AND restored_at IS NULL ORDER BY id",
             (batch_id,),
         ).fetchall()
+        companion_rows = db.execute(
+            "SELECT qc.id, qc.item_id, qc.companion_id, qc.original_path, qc.quarantine_path"
+            " FROM quarantine_companion qc JOIN quarantine_item qi ON qi.id = qc.item_id"
+            " WHERE qi.batch_id = ? AND qc.restored_at IS NULL ORDER BY qc.id",
+            (batch_id,),
+        ).fetchall()
         reason = "batch-restore"
     else:
         rows = db.execute(
@@ -652,7 +842,24 @@ def _load_restore_targets(
         ).fetchall()
         if not rows:
             raise UnknownItemError(f"照片 id={photo_id} 当前不在隔离区")
+        companion_rows = db.execute(
+            "SELECT qc.id, qc.item_id, qc.companion_id, qc.original_path, qc.quarantine_path"
+            " FROM quarantine_companion qc JOIN quarantine_item qi ON qi.id = qc.item_id"
+            " WHERE qi.photo_id = ? AND qc.restored_at IS NULL ORDER BY qc.id",
+            (photo_id,),
+        ).fetchall()
         reason = "photo-restore"
+
+    companions_by_item: dict[int, list[_ActiveCompanion]] = {}
+    for row in companion_rows:
+        companions_by_item.setdefault(int(row[1]), []).append(
+            _ActiveCompanion(
+                quarantine_companion_id=int(row[0]),
+                companion_id=int(row[2]),
+                original_path=Path(str(row[3])),
+                quarantine_path=Path(str(row[4])),
+            )
+        )
     return [
         _ActiveItem(
             item_id=int(row[0]),
@@ -660,12 +867,14 @@ def _load_restore_targets(
             decision_id=int(row[2]),
             original_path=Path(str(row[3])),
             quarantine_path=Path(str(row[4])),
+            companions=tuple(companions_by_item.get(int(row[0]), ())),
         )
         for row in rows
     ], reason
 
 
-def _restore_one_file(item: _ActiveItem) -> PurgeFailure | None:
+def _restore_one_bundle(item: _ActiveItem) -> PurgeFailure | None:
+    """主图 + 伴生原子放回：先全量预检，再同盘按序 ``os.rename``，失败逆序回滚。"""
     failure = _validate_move(
         item.photo_id,
         item.quarantine_path,
@@ -674,11 +883,16 @@ def _restore_one_file(item: _ActiveItem) -> PurgeFailure | None:
     )
     if failure is not None:
         return failure
-    try:
-        item.original_path.parent.mkdir(parents=True, exist_ok=True)
-        item.quarantine_path.rename(item.original_path)
-    except OSError as exc:
-        return PurgeFailure(
-            item.photo_id, str(item.quarantine_path), "io-error", exc.strerror or str(exc)
+    for companion in item.companions:
+        failure = _validate_move(
+            item.photo_id,
+            companion.quarantine_path,
+            companion.original_path,
+            missing_reason="companion-missing",
         )
-    return None
+        if failure is not None:
+            return failure
+    moves = [(item.quarantine_path, item.original_path)] + [
+        (companion.quarantine_path, companion.original_path) for companion in item.companions
+    ]
+    return _move_bundle(item.photo_id, moves)

@@ -80,7 +80,7 @@ def test_signals_does_not_know_about_paths_or_the_database() -> None:
     assert not forbidden, f"signals 不再是纯函数模块：{sorted(forbidden)}"
 
 
-def test_review_exposes_exactly_twenty_six_routes() -> None:
+def test_review_exposes_exactly_thirty_three_routes() -> None:
     """路由计数不再靠文档自觉（module-boundaries §四之二）：直接数 @app. 装饰器。"""
     tree = ast.parse((SRC / "review.py").read_text(encoding="utf-8"))
     routes = [
@@ -94,11 +94,13 @@ def test_review_exposes_exactly_twenty_six_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 31, (
-        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 3 条工作区路由"
+    assert len(routes) == 34, (
+        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 4 条工作区路由（含移除最近打开）"
         " + 2 条视觉成簇与嵌入路由（group/rebuild、embed）"
         " + 2 条全局配置路由（GET/POST /api/config）"
         " + 1 条本地模型一键启用路由（POST /api/model/setup）"
+        " + 1 条 Live Photo 单段 Range 路由（GET /live/{photo_id}）"
+        " + 1 条内存实时进度路由（GET /api/progress）"
     )
 
 

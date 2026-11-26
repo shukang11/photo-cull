@@ -154,13 +154,20 @@
                 </li>
                 <li class="launch-step" data-step="1">
                   <span class="launch-step-dot" aria-hidden="true"></span>
-                  <span class="launch-step-name">智能分组</span>
+                  <span class="launch-step-name">瑕疵与画面分析</span>
                 </li>
                 <li class="launch-step" data-step="2">
                   <span class="launch-step-dot" aria-hidden="true"></span>
-                  <span class="launch-step-name">瑕疵检测</span>
+                  <span class="launch-step-name">智能分组</span>
                 </li>
               </ol>
+              <div class="progress-meter launch-matrix-meter" id="launch-progress-meter">
+                <div class="launch-matrix" id="launch-matrix" aria-hidden="true"></div>
+                <div class="progress-readout">
+                  <p class="progress-detail tabular" id="launch-progress-detail">正在准备扫描…</p>
+                  <span class="progress-pct tabular mono" id="launch-progress-pct">0%</span>
+                </div>
+              </div>
               <p class="launch-progress-hint">所有索引均在本地完成，绝不改动或删除原图</p>
             </div>
           </div>
@@ -255,6 +262,9 @@
           <figure class="wb-slot" id="wb-slot">
             <div class="wb-frame" id="wb-frame">
               <img id="wb-img-b" alt="" draggable="false" fetchpriority="high">
+              <video id="wb-live-video" class="wb-live-video" muted playsinline hidden></video>
+              <button type="button" id="wb-live-badge" class="wb-live-badge" title="重播 Live Photo (V)" hidden>LIVE</button>
+              <div id="wb-live-fallback" class="wb-live-fallback" role="status" hidden>当前浏览器不支持 HEVC 动态预览，已切回静态图</div>
               <div class="wb-drop-vignette" aria-hidden="true"></div>
             </div>
             <figcaption class="wb-caption">
@@ -465,6 +475,10 @@
               </label>
             </div>
             <p id="clustering-status" class="note" role="status" hidden></p>
+            <div class="progress-meter" id="clustering-progress-meter" hidden>
+              <div class="inline-matrix" id="clustering-matrix" aria-hidden="true"></div>
+              <p class="progress-detail tabular" id="clustering-progress-detail"></p>
+            </div>
           </div>
           <div class="lib-card lib-card-wide">
             <div class="shortcut-head">

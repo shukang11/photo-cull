@@ -30,6 +30,8 @@ scan_run（一次扫描的计数，页面抬头要读它）。
 版本 12 = 第二阶段：quarantine_batch / quarantine_item（安全隔离移出与按批放回台账）。
 版本 13 = 视觉成簇：photo_group.reason 扩展（near-duplicate / visual-similar）、
 group_run 参数列、embedding / embed_run。
+版本 14 = 苹果伴生文件：companion（live-photo / edit-record / edited-render）与
+quarantine_companion（隔离批次里的伴生台账）。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -39,9 +41,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
+from typing import Literal, cast
 
 from cull import signals
 from cull.cluster import TakenAt
@@ -343,6 +347,37 @@ CREATE TABLE IF NOT EXISTS embed_run (
 );
 """
 
+# v14：苹果导出目录的伴生文件。**不进 photo 表** —— 进了会污染 total_photos、
+# 审片进度分母、时间窗分组（.MOV 没有 EXIF）与 Pillow 像素评分。
+_COMPANION_DDL = """
+CREATE TABLE IF NOT EXISTS companion (
+    id         INTEGER PRIMARY KEY,
+    photo_id   INTEGER NOT NULL REFERENCES photo(id),
+    kind       TEXT    NOT NULL CHECK (kind IN ('live-photo', 'edit-record', 'edited-render')),
+    path       TEXT    NOT NULL UNIQUE,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    bound_at   TEXT    NOT NULL,
+    missing_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_companion_photo ON companion(photo_id);
+
+CREATE TABLE IF NOT EXISTS quarantine_companion (
+    id              INTEGER PRIMARY KEY,
+    item_id         INTEGER NOT NULL REFERENCES quarantine_item(id),
+    batch_id        INTEGER NOT NULL REFERENCES quarantine_batch(id),
+    companion_id    INTEGER NOT NULL REFERENCES companion(id),
+    kind            TEXT    NOT NULL CHECK (kind IN ('live-photo', 'edit-record', 'edited-render')),
+    original_path   TEXT    NOT NULL,
+    quarantine_path TEXT    NOT NULL,
+    moved_at        TEXT    NOT NULL,
+    restored_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_quarantine_companion_item ON quarantine_companion(item_id);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -356,6 +391,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (11, _MISSING_PHOTO_DDL),
     (12, _QUARANTINE_DDL),
     (13, _VISUAL_CLUSTER_DDL),
+    (14, _COMPANION_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 
@@ -383,6 +419,91 @@ def _migrate(connection: sqlite3.Connection) -> None:
             connection.executescript(script)
             # PRAGMA 不支持占位符；target 来自本文件的常量，不是外部输入。
             connection.execute(f"PRAGMA user_version = {target}")
+
+
+# --------------------------------------------------------------- 伴生文件（v14）
+
+
+CompanionKind = Literal["live-photo", "edit-record", "edited-render"]
+COMPANION_KINDS: tuple[CompanionKind, ...] = ("live-photo", "edit-record", "edited-render")
+
+
+@dataclass(frozen=True)
+class CompanionRecord:
+    """一条绑定的伴生文件。``missing_at`` 非空 = 盘上暂时不在（行保留，P2）。"""
+
+    id: int
+    photo_id: int
+    kind: CompanionKind
+    path: str
+    size: int
+    mtime_ns: int
+    missing_at: str | None = None
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "photo_id": self.photo_id,
+            "kind": self.kind,
+            "path": self.path,
+            "size": self.size,
+            "mtime_ns": self.mtime_ns,
+            "missing_at": self.missing_at,
+        }
+
+
+def companions_for_photo(
+    db: sqlite3.Connection, photo_id: int
+) -> tuple[CompanionRecord, ...]:
+    """一张主图当前仍在盘上的伴生文件（按 kind 顺序、再按路径）。"""
+    rows = db.execute(
+        "SELECT id, photo_id, kind, path, size, mtime_ns, missing_at FROM companion"
+        " WHERE photo_id = ? AND missing_at IS NULL",
+        (photo_id,),
+    ).fetchall()
+    return _sorted_companions(_companion_of_row(row) for row in rows)
+
+
+def active_companions(db: sqlite3.Connection) -> dict[int, tuple[CompanionRecord, ...]]:
+    """整页一次读全：photo_id → 活跃伴生。session 不为每张照片再查库。"""
+    buckets: dict[int, list[CompanionRecord]] = {}
+    for row in db.execute(
+        "SELECT id, photo_id, kind, path, size, mtime_ns, missing_at FROM companion"
+        " WHERE missing_at IS NULL"
+    ):
+        record = _companion_of_row(row)
+        buckets.setdefault(record.photo_id, []).append(record)
+    return {photo_id: _sorted_companions(records) for photo_id, records in buckets.items()}
+
+
+def companion_counts(db: sqlite3.Connection) -> dict[str, int]:
+    """活跃伴生按 kind 汇总；三种都出现，缺失的记 0，报告字段才是稳定的。"""
+    counts: dict[str, int] = dict.fromkeys(COMPANION_KINDS, 0)
+    rows = db.execute(
+        "SELECT c.kind, COUNT(*) FROM companion c JOIN photo p ON p.id = c.photo_id"
+        " WHERE c.missing_at IS NULL AND p.missing_at IS NULL GROUP BY c.kind"
+    ).fetchall()
+    for kind, total in rows:
+        counts[cast(CompanionKind, str(kind))] = int(total)
+    return counts
+
+
+def _companion_of_row(row: tuple[object, ...]) -> CompanionRecord:
+    return CompanionRecord(
+        id=_require_int(row[0]),
+        photo_id=_require_int(row[1]),
+        kind=cast(CompanionKind, str(row[2])),
+        path=str(row[3]),
+        size=_require_int(row[4]),
+        mtime_ns=_require_int(row[5]),
+        missing_at=_opt_str(row[6]),
+    )
+
+
+def _sorted_companions(records: Iterable[CompanionRecord]) -> tuple[CompanionRecord, ...]:
+    return tuple(
+        sorted(records, key=lambda record: (COMPANION_KINDS.index(record.kind), record.path))
+    )
 
 
 # --------------------------------------------------------------------- 页面读接口
@@ -645,6 +766,8 @@ class PhotoEntry:
     decision_id: int | None
     marks: tuple[str, ...]
     signals: tuple[SignalFlag, ...]
+    has_live: bool = False
+    companions: tuple[tuple[str, str], ...] = ()
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -662,6 +785,10 @@ class PhotoEntry:
             "decision_id": self.decision_id,
             "marks": list(self.marks),
             "signals": [flag.as_payload() for flag in self.signals],
+            "has_live": self.has_live,
+            "companions": [
+                {"kind": kind, "name": name} for kind, name in self.companions
+            ],
         }
 
 
@@ -836,7 +963,11 @@ def session_state(db_path: Path) -> SessionState:
         signal_state_ = signal_state(db)
         flags = {} if signal_state_ is None else signal_state_.by_photo
         feedback = group_feedback_summary(db)
-        groups = tuple(_attach_feedback(group, feedback) for group in _session_groups(db, flags))
+        active_marks, companions = _active_photo_annotations(db)
+        groups = tuple(
+            _attach_feedback(group, feedback)
+            for group in _session_groups(db, flags, active_marks, companions)
+        )
         dropped = _dropped_photos(db)
         review = group_reviews(db)
         resume = _resume_point(db)
@@ -868,12 +999,14 @@ def _attach_feedback(group: SessionGroup, feedback: GroupFeedbackSummary) -> Ses
 def group_detail(db_path: Path, group_id: int) -> GroupDetail | None:
     with connect(db_path.resolve()) as db:
         members = _member_rows(db, group_id=group_id)
-        active_marks = _active_photo_marks(db)
+        active_marks, companions = _active_photo_annotations(db)
         state = signal_state(db)
     if not members:
         return None
     flags = {} if state is None else state.by_photo
-    group = _describe_group(group_id, members[0][1], members, active_marks, flags)
+    group = _describe_group(
+        group_id, members[0][1], members, active_marks, flags, companions
+    )
     return GroupDetail(summary=group.summary, photos=group.photos)
 
 
@@ -1125,15 +1258,54 @@ def photo_is_dropped(db: sqlite3.Connection, photo_id: int) -> bool:
     ).fetchone() is not None
 
 
-def _active_photo_marks(db: sqlite3.Connection) -> dict[int, tuple[str, ...]]:
-    """整页一次读全，session 不为每张照片再查库。"""
-    buckets: dict[int, set[str]] = {}
-    for photo_id, kind in db.execute(
-        "SELECT photo_id, kind FROM photo_mark WHERE undone_at IS NULL"
+def live_photo_path(db: sqlite3.Connection, photo_id: int) -> Path | None:
+    """这张照片当前仍在盘上的 Live Photo 伴生路径；没有就返回 ``None``。"""
+    row = db.execute(
+        "SELECT path FROM companion"
+        " WHERE photo_id = ? AND kind = 'live-photo' AND missing_at IS NULL"
+        " ORDER BY id LIMIT 1",
+        (photo_id,),
+    ).fetchone()
+    return None if row is None else Path(str(row[0]))
+
+
+def _active_photo_annotations(
+    db: sqlite3.Connection,
+) -> tuple[
+    dict[int, tuple[str, ...]],
+    dict[int, tuple[tuple[str, str], ...]],
+]:
+    """一次读全标记与活跃伴生：session 不为每张照片再查库，也不多占一条 SELECT。"""
+    marks: dict[int, set[str]] = {}
+    companions: dict[int, list[tuple[str, str]]] = {}
+    for source, photo_id, kind, path in db.execute(
+        "SELECT 'mark', photo_id, kind, NULL FROM photo_mark WHERE undone_at IS NULL"
+        " UNION ALL "
+        "SELECT 'companion', photo_id, kind, path FROM companion"
+        " WHERE missing_at IS NULL"
     ):
-        buckets.setdefault(photo_id, set()).add(kind)
-    return {photo_id: tuple(k for k in ("star", "lock") if k in kinds)
-            for photo_id, kinds in buckets.items()}
+        pid = int(photo_id)
+        if source == "mark":
+            marks.setdefault(pid, set()).add(str(kind))
+            continue
+        companions.setdefault(pid, []).append((str(kind), Path(str(path)).name))
+    active_marks: dict[int, tuple[str, ...]] = {}
+    for photo_id, kinds in marks.items():
+        ordered: list[str] = [kind for kind in ("star", "lock") if kind in kinds]
+        active_marks[photo_id] = tuple(ordered)
+    briefs = {
+        photo_id: tuple(
+            sorted(
+                items,
+                key=lambda item: (
+                    COMPANION_KINDS.index(cast(CompanionKind, item[0])),
+                    item[1],
+                ),
+            )
+        )
+        for photo_id, items in companions.items()
+    }
+    return active_marks, briefs
 
 
 def _scan_summary(
@@ -1212,14 +1384,16 @@ def _member_rows(
 
 
 def _session_groups(
-    db: sqlite3.Connection, flags: dict[int, tuple[SignalFlag, ...]]
+    db: sqlite3.Connection,
+    flags: dict[int, tuple[SignalFlag, ...]],
+    active_marks: dict[int, tuple[str, ...]],
+    companions: dict[int, tuple[tuple[str, str], ...]],
 ) -> tuple[SessionGroup, ...]:
     buckets: dict[int, list[tuple[object, ...]]] = {}
     for row in _member_rows(db):
         buckets.setdefault(_require_int(row[0]), []).append(row)
-    active_marks = _active_photo_marks(db)
     groups = [
-        _describe_group(group_id, rows[0][1], rows, active_marks, flags)
+        _describe_group(group_id, rows[0][1], rows, active_marks, flags, companions)
         for group_id, rows in buckets.items()
     ]
     return tuple(sorted(groups, key=lambda group: _session_order(group.summary)))
@@ -1234,8 +1408,12 @@ def _describe_group(
     group_id: int, reason: object, rows: list[tuple[object, ...]],
     active_marks: dict[int, tuple[str, ...]],
     flags: dict[int, tuple[SignalFlag, ...]],
+    companions: dict[int, tuple[tuple[str, str], ...]],
 ) -> SessionGroup:
-    entries = [(_photo_entry(row, active_marks, flags), _taken_of(row)) for row in rows]
+    entries = [
+        (_photo_entry(row, active_marks, flags, companions), _taken_of(row))
+        for row in rows
+    ]
     timed = sorted(
         ((taken, photo) for photo, taken in entries if taken is not None),
         key=lambda item: (item[0].sort_key(), item[1].id),
@@ -1267,8 +1445,10 @@ def _describe_group(
 def _photo_entry(
     row: tuple[object, ...], active_marks: dict[int, tuple[str, ...]],
     flags: dict[int, tuple[SignalFlag, ...]],
+    companions: dict[int, tuple[tuple[str, str], ...]],
 ) -> PhotoEntry:
     photo_id = _require_int(row[2])
+    briefs = companions.get(photo_id, ())
     return PhotoEntry(
         id=_require_int(row[2]),
         path=str(row[3]),
@@ -1284,6 +1464,8 @@ def _photo_entry(
         decision_id=_opt_int(row[13]),
         marks=active_marks.get(photo_id, ()),
         signals=flags.get(photo_id, ()),
+        has_live=any(kind == "live-photo" for kind, _ in briefs),
+        companions=briefs,
     )
 
 

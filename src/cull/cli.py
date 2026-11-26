@@ -61,6 +61,45 @@ class ExitCode(IntEnum):
     ERROR = 3
 
 
+class _ProgressBar:
+    """仅 TTY 文本模式使用的单行进度条；json / 非 TTY 根本不会构造它。"""
+
+    WIDTH = 24
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._wrote = False
+        self._closed = False
+
+    def __call__(self, done: int, total: int) -> None:
+        if self._closed:
+            return
+        ratio = 0.0 if total <= 0 else min(done / total, 1.0)
+        filled = round(self.WIDTH * ratio)
+        bar = "█" * filled + "-" * (self.WIDTH - filled)
+        percent = 0 if total <= 0 else min(100, round(done * 100 / total))
+        sys.stderr.write(f"\r{self._label}  [{bar}] {done}/{total} ({percent}%)")
+        sys.stderr.flush()
+        self._wrote = True
+        if total > 0 and done >= total:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if self._wrote:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        self._closed = True
+
+
+def _progress_bar(label: str, fmt: OutputFormat) -> _ProgressBar | None:
+    """进度条只在“人看着终端”时出现：json 与非 TTY 一律静默（§8.2 用例 10）。"""
+    if fmt == "json" or not sys.stderr.isatty():
+        return None
+    return _ProgressBar(label)
+
+
 _OPEN_FLAGS: Final = frozenset(
     {"--db", "--port", "--time-window", "--mode", "--no-browser", "--calibrate"}
 )
@@ -194,7 +233,12 @@ def _run_scan(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     folder = Path(args.folder)
     db_path = Path(args.db)
     _progress(f"scan: 索引 {folder}（db {db_path}）")
-    report = index.scan_folder(folder, db_path)
+    bar = _progress_bar("scan", fmt)
+    try:
+        report = index.scan_folder(folder, db_path, on_progress=bar)
+    finally:
+        if bar is not None:
+            bar.close()
 
     stats = report.stats
     excluded = report.excluded
@@ -279,12 +323,21 @@ def _run_embed(args: argparse.Namespace, fmt: OutputFormat, started: float) -> i
     model_path = None if args.model_path is None else Path(args.model_path)
     batch_size: int = args.batch_size
     _progress(f"embed: 计算视觉向量 {db_path}（模型 {kind}，batch {batch_size}）")
+    bar = _progress_bar("embed", fmt)
     try:
-        report_obj = embed.embed_library(
-            db_path, kind=kind, model_path=model_path, batch_size=batch_size
-        )
-    except (embed.ModelNotReadyError, embed.UnknownModelError) as exc:
-        raise _UsageError(str(exc)) from exc
+        try:
+            report_obj = embed.embed_library(
+                db_path,
+                kind=kind,
+                model_path=model_path,
+                batch_size=batch_size,
+                on_progress=bar,
+            )
+        except (embed.ModelNotReadyError, embed.UnknownModelError) as exc:
+            raise _UsageError(str(exc)) from exc
+    finally:
+        if bar is not None:
+            bar.close()
 
     summary = (
         f"embed: {report_obj.photos} 张（模型 {report_obj.kind}，"
@@ -404,7 +457,12 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     window_s: int = cfg.time_window if args.time_window is None else args.time_window
 
     _progress(f"[1/5] 正在扫描照片：{root}")
-    scan_report = index.scan_folder(root, db_path)
+    bar = _progress_bar("scan", fmt)
+    try:
+        scan_report = index.scan_folder(root, db_path, on_progress=bar)
+    finally:
+        if bar is not None:
+            bar.close()
     _progress(
         f"      已扫描 {len(scan_report.photos)} 张"
         f"（新增 {scan_report.stats.hashed} / 复用 {scan_report.stats.unchanged}"
@@ -412,7 +470,12 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     )
 
     _progress("[2/5] 正在检测清晰度与曝光")
-    rate_report = scores.run(db_path)
+    bar = _progress_bar("rate", fmt)
+    try:
+        rate_report = scores.run(db_path, on_progress=bar)
+    finally:
+        if bar is not None:
+            bar.close()
     _progress(
         f"      检测完成 {rate_report.photos} 张"
         f"（新算 {rate_report.computed} / 复用 {rate_report.reused}）"
@@ -423,7 +486,14 @@ def _run_open(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
         status = embed.model_status()
         if status.available:
             _progress("[3/5] 正在本地分析画面特征")
-            embed_report = embed.embed_library(db_path, kind=status.kind)
+            bar = _progress_bar("embed", fmt)
+            try:
+                embed_report = embed.embed_library(
+                    db_path, kind=status.kind, on_progress=bar
+                )
+            finally:
+                if bar is not None:
+                    bar.close()
             _progress(
                 f"      分析完成 {embed_report.photos} 张"
                 f"（新分析 {embed_report.computed} / 复用 {embed_report.reused}）"
@@ -491,7 +561,12 @@ def _run_rate(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
         shadow_clip=args.under_clip,
     )
     _progress(f"rate: 评分 {db_path}（force={args.force}）")
-    report = scores.run(db_path, force=args.force, cutoffs=cutoffs)
+    bar = _progress_bar("rate", fmt)
+    try:
+        report = scores.run(db_path, force=args.force, cutoffs=cutoffs, on_progress=bar)
+    finally:
+        if bar is not None:
+            bar.close()
 
     summary = (
         f"rate: {report.photos} 张（新算 {report.computed} / 复用 {report.reused}）"
@@ -517,14 +592,17 @@ def _run_purge(args: argparse.Namespace, fmt: OutputFormat, started: float) -> i
     apply = bool(args.apply)
     _progress(f"purge: {'执行移入隔离' if apply else '预览'}（db {db_path}）")
     result = quarantine.purge(db_path, trash_dir=trash_dir, apply=apply)
+    companion_total = sum(len(item.companions) for item in result.items)
+    companion_note = f"，含 {companion_total} 个伴生文件" if companion_total else ""
     if apply:
         summary = (
-            f"purge: 移入隔离 {result.moved} 张，跳过 {len(result.skipped)} 张"
+            f"purge: 移入隔离 {result.moved} 张{companion_note}，跳过 {len(result.skipped)} 张"
             f"（排除锁定 {result.excluded_locked} 张）"
         )
     else:
         summary = (
-            f"purge(预览): 将移入隔离 {len(result.items)} 张，跳过 {len(result.skipped)} 张"
+            f"purge(预览): 将移入隔离 {len(result.items)} 张{companion_note}，"
+            f"跳过 {len(result.skipped)} 张"
             f"（排除锁定 {result.excluded_locked} 张；加 --apply 执行）"
         )
     _emit(fmt, "purge", result.as_payload(), summary, started)

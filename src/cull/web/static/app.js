@@ -217,7 +217,12 @@ setInterval(flushTrace, 3000);
 window.addEventListener("pagehide", flushTraceOnExit);
 
 async function api(path, options) {
-  const response = await fetch(path, options);
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch {
+    throw new Error("无法连接本地 Cull 服务，请确认终端中的 cull 仍在运行");
+  }
   if (!response.ok) {
     const body = await response.json();
     const error = new Error(body.detail || `请求失败：${response.status}`);
@@ -360,7 +365,10 @@ function setActiveView(view) {
     }
   }
   state.activeView = view;
-  if (view !== "review") state.zoom = false;
+  if (view !== "review") {
+    state.zoom = false;
+    stopLiveVideo();
+  }
   if (view !== "library") state.listeningShortcut = null;
   syncViewMode();
   if (view === "review") {
@@ -427,7 +435,81 @@ function syncViewMode() {
 
 // ------------------------------------------------------------------ 启动引导页与切库
 
-let launchProgressTimer = null;
+let stopLaunchProgress = null;
+
+function ensureMatrixCells(container, count) {
+  if (!container) return [];
+  if (container.children.length !== count) {
+    container.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < count; i += 1) {
+      const cell = document.createElement("span");
+      cell.className = "m-cell";
+      cell.style.setProperty("--i", String(i % 24));
+      frag.appendChild(cell);
+    }
+    container.appendChild(frag);
+  }
+  return Array.from(container.children);
+}
+
+function paintMatrixProgress(matrixEl, detailEl, pctEl, data, fallbackText = "处理中…", cellCount = 96) {
+  const cells = ensureMatrixCells(matrixEl, cellCount);
+  const total = data && Number(data.total) > 0 ? Number(data.total) : 0;
+  const done = data && Number(data.done) >= 0 ? Number(data.done) : 0;
+  const stage = (data && data.stage) || "";
+
+  if (stage === "group") {
+    for (const c of cells) c.className = "m-cell is-cluster";
+    if (detailEl) detailEl.textContent = (data && (data.message || data.stage_label)) || "正在智能分组…";
+    if (pctEl) pctEl.textContent = "100%";
+    return;
+  }
+
+  if (total > 0) {
+    const ratio = Math.max(0, Math.min(1, done / total));
+    const pct = data.percent != null
+      ? Math.max(0, Math.min(100, Number(data.percent)))
+      : Math.round(ratio * 100);
+    const lit = Math.round(ratio * cells.length);
+    const isScan = stage === "scan";
+    for (let i = 0; i < cells.length; i += 1) {
+      const c = cells[i];
+      if (isScan) {
+        c.className = i < lit ? "m-cell is-scanned" : i === lit && lit < cells.length ? "m-cell is-head" : "m-cell";
+      } else {
+        c.className = i < lit ? "m-cell is-good" : i === lit && lit < cells.length ? "m-cell is-head" : "m-cell is-scanned";
+      }
+    }
+    const label = data.stage_label || data.message || fallbackText;
+    if (detailEl) detailEl.textContent = `${label} ${done} / ${total}`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+  } else {
+    for (const c of cells) c.className = "m-cell is-indeterminate";
+    if (detailEl) detailEl.textContent = (data && (data.message || data.stage_label)) || fallbackText;
+    if (pctEl) pctEl.textContent = "…";
+  }
+}
+
+function startProgressPoller(onUpdate) {
+  let stopped = false;
+  let timer = null;
+  const tick = async () => {
+    if (stopped) return;
+    try {
+      const data = await api("/api/progress");
+      if (!stopped && data) onUpdate(data);
+    } catch {
+      // 轮询失败静默重试
+    }
+    if (!stopped) timer = setTimeout(tick, 220);
+  };
+  tick();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  };
+}
 
 function setLaunchError(message) {
   const node = el("launch-error");
@@ -448,21 +530,27 @@ function setLaunchStep(activeStep) {
 function setLaunchBusy(busy, folder = "") {
   state.launchBusy = busy;
   el("launch-form-panel").hidden = busy;
-  el("launch-progress-panel").hidden = !busy;
-  if (launchProgressTimer) {
-    clearInterval(launchProgressTimer);
-    launchProgressTimer = null;
+  const panel = el("launch-progress-panel");
+  panel.hidden = !busy;
+  el("launch-view")?.classList.remove("is-exiting");
+  if (stopLaunchProgress) {
+    stopLaunchProgress();
+    stopLaunchProgress = null;
   }
+  const matrixEl = el("launch-matrix");
+  const detailEl = el("launch-progress-detail");
+  const pctEl = el("launch-progress-pct");
   if (busy) {
     el("launch-progress-folder").textContent = folder;
-    let step = 0;
-    setLaunchStep(step);
-    launchProgressTimer = setInterval(() => {
-      if (step < 2) {
-        step += 1;
-        setLaunchStep(step);
-      }
-    }, 650);
+    setLaunchStep(0);
+    paintMatrixProgress(matrixEl, detailEl, pctEl, null, "正在扫描照片…", 96);
+    stopLaunchProgress = startProgressPoller((data) => {
+      if (!data.active) return;
+      if (data.stage === "scan") setLaunchStep(0);
+      else if (data.stage === "rate" || data.stage === "embed") setLaunchStep(1);
+      else if (data.stage === "group") setLaunchStep(2);
+      paintMatrixProgress(matrixEl, detailEl, pctEl, data, "正在整理相册…", 96);
+    });
   }
 }
 
@@ -487,6 +575,7 @@ function renderLaunchView() {
   recentList.textContent = "";
   for (const entry of recent) {
     const li = document.createElement("li");
+    li.className = "launch-recent-row";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "launch-recent-item";
@@ -518,8 +607,29 @@ function renderLaunchView() {
       meta.append(dropSpan);
     }
 
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "launch-recent-remove";
+    removeBtn.textContent = "×";
+    removeBtn.title = "仅从最近打开移除（不删原图）";
+    removeBtn.setAttribute("aria-label", `从最近打开移除 ${entry.name || entry.folder}`);
+    removeBtn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      try {
+        const res = await api("/api/workspace/recent/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder: entry.folder }),
+        });
+        if (state.workspace) state.workspace.recent = res.recent || [];
+        renderLaunchView();
+      } catch (err) {
+        setLaunchError(err.message || "移除历史记录失败");
+      }
+    });
+
     button.append(main, meta);
-    li.append(button);
+    li.append(button, removeBtn);
     recentList.append(li);
   }
   syncShortcutUI();
@@ -566,6 +676,38 @@ async function pickFolder() {
   }
 }
 
+function sweepMatrixToComplete(matrixEl, detailEl, pctEl, durationMs = 550) {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    function step(now) {
+      const t = Math.min(1, (now - start) / durationMs);
+      // easeOutCubic：起步干脆、收尾丝滑
+      const eased = 1 - Math.pow(1 - t, 3);
+      const done = Math.round(eased * 96);
+      if (t < 0.35) setLaunchStep(0);
+      else if (t < 0.85) setLaunchStep(1);
+      else setLaunchStep(2);
+      paintMatrixProgress(
+        matrixEl,
+        detailEl,
+        pctEl,
+        {
+          stage: "rate",
+          stage_label: "已复用本地索引 · 快速载入",
+          done,
+          total: 96,
+          percent: Math.round(eased * 100),
+        },
+        "已复用本地索引",
+        96
+      );
+      if (t < 1) requestAnimationFrame(step);
+      else resolve();
+    }
+    requestAnimationFrame(step);
+  });
+}
+
 async function openWorkspace(folder) {
   const cleaned = (folder || "").trim();
   if (!cleaned) {
@@ -574,6 +716,7 @@ async function openWorkspace(folder) {
     return;
   }
   if (state.launchBusy) return;
+  const startedAt = performance.now();
   setLaunchError("");
   setLaunchBusy(true, cleaned);
   try {
@@ -582,7 +725,29 @@ async function openWorkspace(folder) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ folder: cleaned }),
     });
+    if (stopLaunchProgress) {
+      stopLaunchProgress();
+      stopLaunchProgress = null;
+    }
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const elapsed = performance.now() - startedAt;
+    if (!reduced && elapsed < 900) {
+      await sweepMatrixToComplete(
+        el("launch-matrix"),
+        el("launch-progress-detail"),
+        el("launch-progress-pct"),
+        550
+      );
+    }
     setLaunchStep(3);
+    paintMatrixProgress(
+      el("launch-matrix"),
+      el("launch-progress-detail"),
+      el("launch-progress-pct"),
+      { stage: "group", message: "整理完成，正在进入暗房…" },
+      "整理完成",
+      96
+    );
     state.workspaceLoaded = true;
     document.body.dataset.loaded = "1";
     state.session = null;
@@ -601,11 +766,20 @@ async function openWorkspace(folder) {
     pendingViews.clear();
     showStatus("");
     showBatchBar();
-    state.activeView = "review";
     await refresh();
+    if (!reduced) {
+      el("launch-view")?.classList.add("is-exiting");
+      await new Promise((r) => setTimeout(r, 260));
+    }
+    setActiveView("review");
     record("session_start");
     setLaunchBusy(false);
-    el("workbench").focus({ preventScroll: true });
+    const wb = el("workbench");
+    if (wb && !reduced) {
+      wb.classList.add("is-entering");
+      setTimeout(() => wb.classList.remove("is-entering"), 560);
+    }
+    wb.focus({ preventScroll: true });
   } catch (error) {
     setLaunchBusy(false);
     setLaunchError(error.message || "无法打开该文件夹，请检查路径是否存在");
@@ -702,12 +876,22 @@ async function setupVisionModel() {
   const btn = el("btn-setup-model");
   const fallbackEl = el("model-setup-fallback");
   const statusEl = el("clustering-status");
+  const meterEl = el("clustering-progress-meter");
+  const matrixEl = el("clustering-matrix");
+  const detailEl = el("clustering-progress-detail");
   if (!btn) return;
   btn.disabled = true;
   btn.textContent = "正在准备模型…";
   if (fallbackEl) fallbackEl.hidden = true;
   statusEl.hidden = false;
   statusEl.textContent = "正在安装并下载本地模型（仅需一次，完成后完全离线可用），请稍候…";
+  if (meterEl) {
+    meterEl.hidden = false;
+    paintMatrixProgress(matrixEl, detailEl, null, null, "正在准备本地画面识别环境…", 32);
+  }
+  const stopPoll = startProgressPoller((data) => {
+    if (data.active) paintMatrixProgress(matrixEl, detailEl, null, data, "正在准备本地模型…", 32);
+  });
   try {
     await api("/api/model/setup", { method: "POST" });
     await refresh();
@@ -716,6 +900,8 @@ async function setupVisionModel() {
     statusEl.textContent = `启用未完成：${err.message}。也可在终端运行右侧命令完成配置。`;
     if (fallbackEl) fallbackEl.hidden = false;
   } finally {
+    stopPoll();
+    if (meterEl) meterEl.hidden = true;
     btn.disabled = false;
     btn.textContent = "一键启用画面识别";
   }
@@ -785,10 +971,20 @@ async function saveDefaultConfig() {
 async function triggerEmbed() {
   const btn = el("btn-run-embed");
   const statusEl = el("clustering-status");
+  const meterEl = el("clustering-progress-meter");
+  const matrixEl = el("clustering-matrix");
+  const detailEl = el("clustering-progress-detail");
   const model = el("cfg-visual-model").value || "dinov2-small/1";
   btn.disabled = true;
   statusEl.hidden = false;
   statusEl.textContent = "正在本地分析画面特征，请稍候…";
+  if (meterEl) {
+    meterEl.hidden = false;
+    paintMatrixProgress(matrixEl, detailEl, null, null, "正在分析画面特征…", 32);
+  }
+  const stopPoll = startProgressPoller((data) => {
+    if (data.active) paintMatrixProgress(matrixEl, detailEl, null, data, "正在分析画面特征…", 32);
+  });
   try {
     const res = await api("/api/embed", {
       method: "POST",
@@ -802,6 +998,8 @@ async function triggerEmbed() {
   } catch (err) {
     statusEl.textContent = `画面分析失败：${err.message}`;
   } finally {
+    stopPoll();
+    if (meterEl) meterEl.hidden = true;
     renderClusteringSettings();
   }
 }
@@ -1002,7 +1200,8 @@ function renderQuarantineBatches() {
         li.className = "quarantine-item";
         const path = document.createElement("span");
         path.className = "path";
-        path.textContent = item.original_path;
+        path.textContent = item.original_path
+          + (item.companion_count > 0 ? `（+${item.companion_count} 伴生）` : "");
         path.title = `${item.original_path} → ${item.quarantine_path}`;
         const btn = document.createElement("button");
         btn.type = "button";
@@ -1024,7 +1223,12 @@ async function openPurgeModal() {
   showStatus("");
   try {
     const { preview } = await api("/api/quarantine/preview");
+    const companionTotal = (preview.candidates || []).reduce(
+      (sum, item) => sum + ((item.companions && item.companions.length) || 0),
+      0
+    );
     const extra = [];
+    if (companionTotal > 0) extra.push(`连带 ${companionTotal} 个伴生文件`);
     if (preview.excluded_locked > 0) extra.push(`已保护跳过 ${preview.excluded_locked} 张`);
     if (preview.skipped.length > 0) extra.push(`异常跳过 ${preview.skipped.length} 张`);
     el("purge-modal-summary").textContent =
@@ -1051,9 +1255,14 @@ async function confirmPurge() {
       body: JSON.stringify({ confirm: true }),
     });
     el("purge-modal").hidden = true;
+    const movedCompanions = (purge.items || []).reduce(
+      (sum, item) => sum + ((item.companions && item.companions.length) || 0),
+      0
+    );
+    const companionNote = movedCompanions > 0 ? `（含 ${movedCompanions} 个伴生文件）` : "";
     showStatus(
       purge.moved > 0
-        ? `已将 ${purge.moved} 张照片移入隔离目录，可随时从下方批次记录原路放回`
+        ? `已将 ${purge.moved} 张照片${companionNote}移入隔离目录，可随时从下方批次记录原路放回`
         : "没有照片被移入隔离目录"
     );
     await refresh();
@@ -1584,7 +1793,119 @@ function paintStage(photo, nav = null) {
   } else {
     frame.scrollTo(0, 0);
   }
+  syncLivePhoto(photo, photoChanged);
   recordDisplayedPhoto();
+}
+
+function stopLiveVideo() {
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const badge = el("wb-live-badge");
+  const fallback = el("wb-live-fallback");
+  if (!video) return;
+  try {
+    video.pause();
+  } catch {
+    // 忽略未就绪视频的 pause 异常
+  }
+  video.hidden = true;
+  if (image) image.hidden = false;
+  if (badge) badge.hidden = true;
+  if (fallback) fallback.hidden = true;
+}
+
+function syncLivePhoto(photo, photoChanged) {
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const badge = el("wb-live-badge");
+  const fallback = el("wb-live-fallback");
+  if (!video || !image || !badge || !fallback) return;
+
+  if (!photo || !photo.has_live) {
+    stopLiveVideo();
+    if (video.dataset.photo) {
+      video.removeAttribute("src");
+      video.dataset.photo = "";
+      video.dataset.failed = "";
+      video.load();
+    }
+    return;
+  }
+
+  badge.hidden = state.zoom;
+  if (state.zoom) {
+    try {
+      video.pause();
+    } catch {
+      // 忽略暂停异常
+    }
+    video.hidden = true;
+    image.hidden = false;
+    fallback.hidden = true;
+    return;
+  }
+
+  const key = String(photo.id);
+  const failedSame = video.dataset.photo === key && video.dataset.failed === "1";
+  if (failedSame) {
+    video.hidden = true;
+    image.hidden = false;
+    fallback.hidden = false;
+    return;
+  }
+
+  fallback.hidden = true;
+  if (photoChanged || video.dataset.photo !== key) {
+    video.dataset.photo = key;
+    video.dataset.failed = "";
+    video.src = `/live/${photo.id}`;
+    video.currentTime = 0;
+    video.hidden = false;
+    image.hidden = true;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        // 自动播放受策略限制时保持静态图，不视为解码失败
+        if (video.dataset.photo === key && video.dataset.failed !== "1") {
+          video.hidden = true;
+          image.hidden = false;
+        }
+      });
+    }
+  }
+}
+
+function replayLivePhoto() {
+  const photo = focusedPhoto();
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const fallback = el("wb-live-fallback");
+  if (!photo || !photo.has_live || !video || !image || !fallback) return;
+  if (state.zoom) setZoom(false);
+  const key = String(photo.id);
+  if (video.dataset.photo === key && video.dataset.failed === "1") {
+    fallback.hidden = false;
+    return;
+  }
+  fallback.hidden = true;
+  if (video.dataset.photo !== key) {
+    video.dataset.photo = key;
+    video.src = `/live/${photo.id}`;
+  }
+  video.hidden = false;
+  image.hidden = true;
+  try {
+    video.currentTime = 0;
+  } catch {
+    // 元数据尚未加载完成时跳过 seek
+  }
+  const playPromise = video.play();
+  if (playPromise && typeof playPromise.catch === "function") {
+    playPromise.catch(() => {
+      video.hidden = true;
+      image.hidden = false;
+    });
+  }
 }
 
 function renderGroupDots(group, photo) {
@@ -2644,6 +2965,8 @@ document.addEventListener("keydown", async (event) => {
   } else if (key === "i") {
     state.info = !state.info;
     renderWorkbench();
+  } else if (key === "v") {
+    replayLivePhoto();
   }
 });
 
@@ -2667,6 +2990,17 @@ el("wb-queue-toggle").addEventListener("click", () => {
   renderWorkbench();
 });
 el("wb-img-b").addEventListener("load", recordDisplayedPhoto);
+el("wb-live-badge")?.addEventListener("click", () => replayLivePhoto());
+el("wb-live-video")?.addEventListener("error", () => {
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const fallback = el("wb-live-fallback");
+  if (!video || !image || !fallback || !video.dataset.photo) return;
+  video.dataset.failed = "1";
+  video.hidden = true;
+  image.hidden = false;
+  fallback.hidden = false;
+});
 document.addEventListener("visibilitychange", recordDisplayedPhoto);
 
 el("wb-continue").addEventListener("click", () => continueFromNextUnreviewed());

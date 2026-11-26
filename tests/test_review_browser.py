@@ -952,5 +952,51 @@ def test_library_clustering_settings_rebuilds_groups_in_ui(grid: Any) -> None:
         grid.locator("#btn-rebuild-group").click()
 
     expect(grid.locator("#clustering-status")).to_be_visible()
-    expect(grid.locator("#clustering-status")).to_contain_text("重新分组完成")
-    expect(grid.locator("#window-note")).to_contain_text("仅时间窗")
+    expect(grid.locator("#clustering-status")).to_contain_text("分组完成")
+    expect(grid.locator("#window-note")).to_contain_text("仅按拍摄时间")
+
+
+def test_workbench_live_photo_badge_fallback_and_zoom(tmp_path: Path) -> None:
+    """暗房打开 Live Photo：显示 LIVE 徽标，解码失败回落静态图并提示，Enter 看 100% 原图。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from PIL import Image
+
+    photos = tmp_path / "live-album"
+    photos.mkdir()
+    Image.new("RGB", (64, 64), (40, 120, 200)).save(photos / "IMG_1001.jpg", "JPEG")
+    (photos / "IMG_1001.MOV").write_bytes(b"not-a-real-hevc-stream")
+    db = tmp_path / "live.sqlite"
+    index.scan_folder(photos, db)
+    group.rebuild(db)
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 820, "height": 420})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/")
+        page.locator("#wb-live-badge").wait_for()
+        expect(page.locator("#wb-live-badge")).to_be_visible()
+        # 假字节流触发浏览器解码 error，应回落静态图并显示提示
+        expect(page.locator("#wb-live-fallback")).to_be_visible()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+        # Enter 切 100% 缩放：隐藏 LIVE 徽标与降级提示，切原图 /full/
+        page.keyboard.press("Enter")
+        expect(page.locator("#wb-live-badge")).to_be_hidden()
+        expect(page.locator("#wb-img-b")).to_have_attribute("src", "/full/1")
+        context.close()
+        browser.close()
