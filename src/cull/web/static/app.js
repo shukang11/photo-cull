@@ -598,7 +598,23 @@ function setActiveView(view, options = {}) {
     stopLiveVideo();
   }
   if (view !== "library") state.listeningShortcut = null;
+
+  // 先完成目标视图 DOM 更新，再切换显隐，避免旧列表/旧筛选闪帧
+  if (view === "grid") {
+    renderTimeline();
+    renderSidebar();
+    updateFocusRing();
+  } else if (view === "trash") {
+    renderTrashView();
+  } else if (view === "library") {
+    syncShortcutUI();
+  }
+
   syncViewMode();
+  if (prevView !== view && view !== "review") {
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  }
+
   if (view === "overview") {
     loadOverview();
   } else if (view === "review") {
@@ -607,18 +623,12 @@ function setActiveView(view, options = {}) {
     recordFocus();
     el("workbench").focus({ preventScroll: true });
   } else if (view === "grid") {
-    renderTimeline();
-    renderSidebar();
-    updateFocusRing();
     hydrateThumbs(el("grid-view"));
     syncStickyOffsets();
     updateActiveDay();
   } else if (view === "trash") {
-    renderTrashView();
     hydrateThumbs(el("trash-view"));
     loadQuarantineBatches();
-  } else if (view === "library") {
-    syncShortcutUI();
   }
 }
 
@@ -1016,6 +1026,8 @@ async function openWorkspace(folder) {
     state.workspaceLoaded = true;
     document.body.dataset.loaded = "1";
     state.session = null;
+    state.overview = null;
+    state.overviewJson = null;
     state.resumed = false;
     state.focus = null;
     state.stripInitialized = false;
@@ -1445,7 +1457,10 @@ async function loadOverview() {
   if (!state.workspaceLoaded) return;
   try {
     const data = await api("/api/overview");
+    const serialized = JSON.stringify(data);
+    if (state.overviewJson === serialized) return;
     state.overview = data;
+    state.overviewJson = serialized;
     renderOverview(data);
   } catch (error) {
     showStatus(`无法读取总览统计：${error.message}`);
@@ -3757,6 +3772,11 @@ el("btn-copy-setup-cmd").addEventListener("click", async () => {
 async function bootstrap() {
   syncShortcutUI();
   if (state.workspaceLoaded) {
+    const fromHash = readHashView();
+    if (fromHash) {
+      state.activeView = fromHash;
+      syncViewMode();
+    }
     record("session_start");
     await refresh();
     return;

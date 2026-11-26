@@ -1,8 +1,32 @@
 # Cull
 
-**本地优先的 AI 辅助挑片工具（AI-Assisted Culling）** —— 给一个装满照片的文件夹，按「同设备 + 连拍时间」自动归组、标记清晰度/曝光瑕疵，让你在全屏暗房里用键盘快速拍板；全程本地运行、永不真删、绝不上云。
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)
+![Local-First](https://img.shields.io/badge/Local--First-127.0.0.1-18181b?style=flat-square)
+![Zero Cloud](https://img.shields.io/badge/Cloud%20Upload-None-18181b?style=flat-square)
+
+**本地优先的 AI 辅助挑片工具（AI-Assisted Culling）** —— 给一个装满照片的文件夹，按「同设备 + 连拍时间 / 画面相似」自动归组、标记清晰度/曝光瑕疵，让你在全屏暗房里用键盘快速拍板；全程本地运行、永不真删、绝不上云。
 
 ![Cull 暗房审片界面](docs/assets/darkroom-preview.png)
+
+---
+
+## 核心场景演示
+
+### 1. 全屏暗房 · 键盘极速拍板
+`←` / `→` 秒切连拍，`C` 标不要（**保持原图原色不淡化**，仅在背景与底部缩略图边缘红框提示），`A` 加保护锁，`S` 星标，`Enter` 100% 原图查焦。
+
+![暗房键盘极速挑片](docs/assets/demo-darkroom.gif)
+
+### 2. 总览中控台 · 一键直达相册筛选
+一眼看清组复核进度、预计可释放空间、归组压缩、互斥去向与按天分布；点击「值得先看」任务卡（近似重复 / 疑似糊片等）或任意日期柱子，直接带筛选条件进入「相册」视图（URL Hash 同步，刷新与后退不丢失）。
+
+![总览中控台与相册筛选闭环](docs/assets/demo-overview.gif)
+
+### 3. 永不真删 · 同盘安全隔离与一键放回
+在「待删清单」二次确认后，仅通过同盘 `os.rename` 将淘汰照片连同苹果伴生文件原子移入 `_cull_trash`，随时可按批次一键原路放回。
+
+![安全隔离与一键原路放回](docs/assets/demo-quarantine.gif)
 
 ---
 
@@ -89,8 +113,8 @@ uv run cull report --db ./cull.sqlite
 |---|---|---|
 | `←` / `→` | 上一张 / 下一张 | 自动跨组衔接 |
 | `↑` / `↓` | 上一组 / 下一组 | 整组快速跳转 |
-| `Enter` | 切换 100% 原图缩放 | 在「总览」视图中按 `Enter` 进入看片 |
-| `Esc` | 返回 / 退出 | 依次退出 100% 缩放、关闭弹窗、返回总览或看片 |
+| `Enter` | 切换 100% 原图缩放 | 在「相册」视图中按 `Enter` 进入看片 |
+| `Esc` | 返回 / 退出 | 依次退出 100% 缩放、关闭弹窗、返回相册或看片 |
 | `C` 或 `Delete` / `Backspace` | 标为「不要」/ 恢复保留 | 字母键可自定义；`Delete`/`Backspace` 固定可用 |
 | `A` | 保护 / 取消保护 | 加锁后禁止标为「不要」与隔离，可自定义 |
 | `S` | 喜欢 / 星标 | 可自定义 |
