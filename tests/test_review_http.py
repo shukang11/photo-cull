@@ -434,7 +434,9 @@ def test_the_page_documents_escape_as_returning_to_the_grid(client: TestClient) 
     body = client.get("/").text
 
     assert "关大图" not in body
-    assert "总览 (Esc)" in body
+    assert "相册 (Esc)" in body
+    assert 'id="view-overview"' in body
+    assert 'id="overview-view"' in body
 
 
 def test_the_script_reads_signals_and_never_computes_them(client: TestClient) -> None:
@@ -979,3 +981,116 @@ def test_workspace_remove_recent_only_edits_history(
         assert removed.status_code == 200
         assert all(item["folder"] != folder for item in removed.json()["recent"])
         assert (library.library_root / "scene-01").is_dir()
+
+
+def test_overview_endpoint_summarizes_photos_savings_groups_and_quarantine(
+    writable_library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder = writable_library.library_root / "scene-01"
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db, window_s=10)
+    scores.run(db)
+
+    app = create_app(db, tmp_path / "thumbs")
+    with TestClient(app) as tc:
+        # 诚实口径与去标定量具守卫
+        page = tc.get("/").text
+        assert "已省空间" not in page
+        assert "瑕疵排雷命中" not in page
+        assert "预计可释放空间" in page
+
+        initial = tc.get("/api/overview")
+        assert initial.status_code == 200
+        data = initial.json()
+        core = data["core"]
+        photos = core["photos"]
+        assert photos["total"] == 5
+        assert photos["active"] == 5
+        assert photos["quarantined"] == 0
+        assert photos["has_activity"] is False
+        # 严格互斥四分区不变量
+        assert (
+            photos["quarantined"]
+            + photos["dropped"]
+            + photos["kept_viewed"]
+            + photos["unviewed"]
+            == photos["total"]
+        )
+        assert core["bytes"]["total"] > 0
+        assert core["bytes"]["releasable"] == 0
+        assert core["groups"]["total"] >= 1
+        assert len(core["by_day"]) >= 1
+        for d in core["by_day"]:
+            assert (
+                d["quarantined"] + d["dropped"] + d["kept_viewed"] + d["unviewed"]
+                == d["total"]
+            )
+        # facets 仅返回 count > 0 的项
+        assert all(f["count"] > 0 for f in data["facets"])
+
+        # 标 2 张不要、1 张星标、1 张保护，浏览 2 张（含星标与不要，验证重叠不破坏互斥）
+        session = tc.get("/api/session").json()
+        photo_ids = [p["id"] for g in session["groups"] for p in g["photos"]]
+        r1 = tc.post("/api/decisions", json={"photo_id": photo_ids[0], "action": "drop"})
+        r2 = tc.post("/api/decisions", json={"photo_id": photo_ids[1], "action": "drop"})
+        r3 = tc.post("/api/marks", json={"photo_id": photo_ids[2], "kind": "star"})
+        r4 = tc.post("/api/marks", json={"photo_id": photo_ids[3], "kind": "lock"})
+        # 星标与不要同时存在于同一张照片上时，主分区仍必须严格等于 total
+        r5 = tc.post("/api/marks", json={"photo_id": photo_ids[0], "kind": "star"})
+        assert all(r.status_code == 200 for r in (r1, r2, r3, r4, r5))
+        assert tc.put(f"/api/photos/{photo_ids[0]}/viewed").status_code == 200
+        assert tc.put(f"/api/photos/{photo_ids[2]}/viewed").status_code == 200
+
+        mid = tc.get("/api/overview").json()["core"]
+        mp = mid["photos"]
+        assert mp["dropped"] == 2
+        assert mp["starred"] == 2
+        assert mp["locked"] == 1
+        assert mp["kept_viewed"] == 1
+        assert mp["unviewed"] == 2
+        assert (
+            mp["quarantined"] + mp["dropped"] + mp["kept_viewed"] + mp["unviewed"]
+            == mp["total"]
+            == 5
+        )
+        assert mp["has_activity"] is True
+        assert mid["bytes"]["releasable"] == mid["bytes"]["dropped"] > 0
+
+        # 执行同盘隔离：2 张从待删变为已隔离，总原始体量保持 5 张不变
+        purged = tc.post("/api/quarantine/purge", json={"confirm": True})
+        assert purged.status_code == 200
+        after = tc.get("/api/overview").json()["core"]
+        ap = after["photos"]
+        assert ap["total"] == 5
+        assert ap["active"] == 3
+        assert ap["quarantined"] == 2
+        assert ap["dropped"] == 0
+        assert (
+            ap["quarantined"] + ap["dropped"] + ap["kept_viewed"] + ap["unviewed"]
+            == ap["total"]
+        )
+        assert after["bytes"]["quarantined"] > 0
+        assert after["bytes"]["releasable"] == after["bytes"]["quarantined"]
+        assert after["bytes"]["total"] == mid["bytes"]["total"]
+
+
+def test_overview_endpoint_handles_empty_library(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(empty_dir, db)
+    group.rebuild(db, window_s=10)
+
+    app = create_app(db, tmp_path / "thumbs")
+    with TestClient(app) as tc:
+        resp = tc.get("/api/overview")
+        assert resp.status_code == 200
+        data = resp.json()
+        core = data["core"]
+        assert core["photos"]["total"] == 0
+        assert core["photos"]["has_activity"] is False
+        assert core["bytes"]["total"] == 0
+        assert core["bytes"]["releasable"] == 0
+        assert core["by_day"] == []
+        assert data["facets"] == []

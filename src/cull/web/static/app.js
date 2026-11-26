@@ -20,7 +20,23 @@ const SIGNAL_LABELS = {
 const SHORTCUT_STORAGE_KEY = "cull.shortcuts.v1";
 const THEME_STORAGE_KEY = "cull:theme";
 const LAUNCH_TRANSITION_STORAGE_KEY = "cull:launch-transition";
+const VISITED_LIBS_STORAGE_KEY = "cull:visited-libs.v1";
 const DEFAULT_LAUNCH_TRANSITION = "iris-relay"; // "iris-relay"（接力光圈破框） | "matrix"（纯点阵显影）
+const VIEW_TO_HASH = {
+  overview: "#/overview",
+  review: "#/review",
+  grid: "#/album",
+  trash: "#/trash",
+  library: "#/library",
+};
+const HASH_TO_VIEW = {
+  "#/overview": "overview",
+  "#/review": "review",
+  "#/album": "grid",
+  "#/grid": "grid",
+  "#/trash": "trash",
+  "#/library": "library",
+};
 const DEFAULT_SHORTCUTS = { drop: "c", lock: "a", star: "s" };
 const RESERVED_SHORTCUT_KEYS = new Set([
   "arrowleft", "arrowright", "arrowup", "arrowdown",
@@ -119,16 +135,20 @@ function applyTheme(theme, persist = false) {
 
 const state = {
   session: null,
+  overview: null,
   workspaceLoaded: document.body.dataset.loaded === "1",
   workspace: null,
   launchBusy: false,
-  activeView: document.body.dataset.loaded === "1" ? "review" : "launch", // "launch" | "review" | "grid" | "trash" | "library"
+  activeView: document.body.dataset.loaded === "1" ? "review" : "launch", // "launch" | "overview" | "review" | "grid" | "trash" | "library"
   wbFilter: "all", // "all" | "unreviewed"
   wbSessionSeenGroupIds: new Set(),
   onlyUnviewed: false,
   onlyUndone: false,
   onlyStarred: false,
   onlyFlagged: false,
+  albumDay: null,
+  albumFlag: null,
+  albumReason: null,
   diagnostic: false,
   focus: null, // {groupId, index}
   stripInitialized: false,
@@ -270,7 +290,10 @@ function visibleGroups() {
     (!state.onlyUnviewed || reviewOf(g.id) !== "done") &&
     (!state.onlyUndone || g.decided < g.size) &&
     (!state.onlyStarred || g.photos.some((p) => p.marks.includes("star"))) &&
-    (!state.onlyFlagged || g.photos.some((p) => p.signals.length > 0)));
+    (!state.onlyFlagged || g.photos.some((p) => p.signals.length > 0)) &&
+    (!state.albumDay || groupDay(g) === state.albumDay) &&
+    (!state.albumReason || (g.reason === state.albumReason && g.size > 1)) &&
+    (!state.albumFlag || g.photos.some((p) => (p.signals || []).some((s) => s.signal === state.albumFlag))));
 }
 
 function reviewGroups() {
@@ -338,6 +361,172 @@ function droppedEntries() {
 
 // ------------------------------------------------------------------ 加载与视图切换
 
+function readHashRoute() {
+  const hash = window.location.hash || "";
+  const [pathPart, queryPart = ""] = hash.split("?");
+  const view = HASH_TO_VIEW[pathPart.toLowerCase()] || null;
+  const params = new URLSearchParams(queryPart);
+  return { view, params };
+}
+
+function readHashView() {
+  return readHashRoute().view;
+}
+
+function buildHashForView(view) {
+  const base = VIEW_TO_HASH[view];
+  if (!base) return "";
+  if (view !== "grid") return base;
+  const params = new URLSearchParams();
+  if (state.albumDay) params.set("day", state.albumDay);
+  if (state.albumFlag) params.set("flag", state.albumFlag);
+  if (state.albumReason) params.set("reason", state.albumReason);
+  if (state.onlyUnviewed) params.set("unviewed", "1");
+  if (state.onlyUndone) params.set("undone", "1");
+  if (state.onlyStarred) params.set("mark", "star");
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+function applyAlbumParamsFromHash(params) {
+  state.albumDay = params.get("day") || null;
+  state.albumFlag = params.get("flag") || null;
+  state.albumReason = params.get("reason") || null;
+  state.onlyUnviewed = params.get("unviewed") === "1";
+  state.onlyUndone = params.get("undone") === "1";
+  state.onlyStarred = params.get("mark") === "star";
+  if (el("only-unviewed")) el("only-unviewed").checked = state.onlyUnviewed;
+  if (el("only-undone")) el("only-undone").checked = state.onlyUndone;
+  if (el("only-starred")) el("only-starred").checked = state.onlyStarred;
+  renderAlbumFilterChips();
+}
+
+function openAlbumWithFilter(filter = {}) {
+  state.albumDay = filter.day || null;
+  state.albumFlag = filter.flag || null;
+  state.albumReason = filter.reason || null;
+  state.onlyUnviewed = Boolean(filter.unviewed);
+  state.onlyUndone = Boolean(filter.undone);
+  state.onlyStarred = filter.mark === "star";
+  if (el("only-unviewed")) el("only-unviewed").checked = state.onlyUnviewed;
+  if (el("only-undone")) el("only-undone").checked = state.onlyUndone;
+  if (el("only-starred")) el("only-starred").checked = state.onlyStarred;
+  renderAlbumFilterChips();
+  setActiveView("grid");
+}
+
+function renderAlbumFilterChips() {
+  const box = el("album-active-filters");
+  if (!box) return;
+  box.textContent = "";
+  const chips = [];
+  const flagNames = { sharpness: "疑似糊片", highlight_clip: "高光过曝", shadow_clip: "暗部欠曝" };
+  const reasonNames = { "near-duplicate": "近似重复", "visual-similar": "画面相似" };
+  if (state.albumDay) {
+    chips.push({
+      label: state.albumDay === "no-time" ? "未记录日期" : `日期 ${state.albumDay}`,
+      clear: () => { state.albumDay = null; },
+    });
+  }
+  if (state.albumReason) {
+    chips.push({
+      label: reasonNames[state.albumReason] || state.albumReason,
+      clear: () => { state.albumReason = null; },
+    });
+  }
+  if (state.albumFlag) {
+    chips.push({
+      label: flagNames[state.albumFlag] || state.albumFlag,
+      clear: () => { state.albumFlag = null; },
+    });
+  }
+  box.hidden = chips.length === 0;
+  for (const ch of chips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "album-filter-chip";
+    btn.textContent = `${ch.label} ×`;
+    btn.addEventListener("click", () => {
+      ch.clear();
+      renderAlbumFilterChips();
+      syncHashForView("grid", true);
+      applyGridFilterChange();
+    });
+    box.appendChild(btn);
+  }
+}
+
+function syncHashForView(view, replace = false) {
+  const target = buildHashForView(view);
+  if (!target) return;
+  if (window.location.hash === target) return;
+  try {
+    if (replace) {
+      window.history.replaceState(null, "", target);
+    } else {
+      window.history.pushState(null, "", target);
+    }
+  } catch {
+    window.location.hash = target;
+  }
+}
+
+function libraryVisitKey(session) {
+  const folder = session && session.scan && session.scan.folder;
+  return folder ? String(folder) : "__default__";
+}
+
+function hasVisitedLibrary(key) {
+  try {
+    const raw = window.localStorage.getItem(VISITED_LIBS_STORAGE_KEY);
+    if (!raw) return false;
+    const list = JSON.parse(raw);
+    return Array.isArray(list) && list.includes(key);
+  } catch {
+    return false;
+  }
+}
+
+function markLibraryVisited(key) {
+  try {
+    const raw = window.localStorage.getItem(VISITED_LIBS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    const list = Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+    if (!list.includes(key)) {
+      list.push(key);
+      if (list.length > 64) list.shift();
+      window.localStorage.setItem(VISITED_LIBS_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // 禁用存储时静默回退
+  }
+}
+
+function sessionHasPriorActivity(session) {
+  if (!session) return false;
+  if (session.progress && session.progress.decided > 0) return true;
+  if (session.scan && session.scan.quarantined > 0) return true;
+  const rev = session.review;
+  if (rev) {
+    if (Array.isArray(rev.viewed) && rev.viewed.length > 0) return true;
+    if (rev.counts && rev.counts.done > 0) return true;
+  }
+  return false;
+}
+
+function resolveLandingView(session) {
+  const fromHash = readHashView();
+  if (fromHash) return fromHash;
+  const total = session && session.progress ? Number(session.progress.total || 0) : 0;
+  const key = libraryVisitKey(session);
+  const visited = hasVisitedLibrary(key);
+  const hasActivity = sessionHasPriorActivity(session);
+  if (total > 0 && !visited && !hasActivity) {
+    return "review";
+  }
+  return "overview";
+}
+
 async function refresh() {
   await viewWrites;
   const session = await api("/api/session");
@@ -368,11 +557,20 @@ async function refresh() {
   updateFocusRing(true);
   renderWorkbench();
   renderTrashView();
+  if (firstLoad && state.activeView !== "launch") {
+    const hashRoute = readHashRoute();
+    if (hashRoute.view === "grid") applyAlbumParamsFromHash(hashRoute.params);
+    const landing = resolveLandingView(session);
+    markLibraryVisited(libraryVisitKey(session));
+    setActiveView(landing, { replaceHash: true });
+    return;
+  }
   syncViewMode();
+  if (state.activeView === "overview") loadOverview();
   if (firstLoad && state.activeView === "review" && focusedPhoto()) recordFocus();
 }
 
-function setActiveView(view) {
+function setActiveView(view, options = {}) {
   const prevView = state.activeView;
   if (view === "review") {
     if (prevView !== "review") {
@@ -392,13 +590,18 @@ function setActiveView(view) {
     }
   }
   state.activeView = view;
+  if (!options.skipHash) {
+    syncHashForView(view, Boolean(options.replaceHash));
+  }
   if (view !== "review") {
     state.zoom = false;
     stopLiveVideo();
   }
   if (view !== "library") state.listeningShortcut = null;
   syncViewMode();
-  if (view === "review") {
+  if (view === "overview") {
+    loadOverview();
+  } else if (view === "review") {
     renderWorkbench();
     recordDisplayedPhoto();
     recordFocus();
@@ -441,11 +644,13 @@ function syncViewMode() {
   document.body.classList.toggle("wb-open", view === "review");
   el("app-rail").hidden = isLaunch;
   el("launch-view").hidden = !isLaunch;
+  el("overview-view").hidden = view !== "overview";
   el("workbench").hidden = view !== "review";
   el("grid-view").hidden = view !== "grid";
   el("trash-view").hidden = view !== "trash";
   el("library-view").hidden = view !== "library";
 
+  el("view-overview").setAttribute("aria-pressed", String(view === "overview"));
   el("view-review").setAttribute("aria-pressed", String(view === "review"));
   el("view-grid").setAttribute("aria-pressed", String(view === "grid"));
   el("nav-trash").setAttribute("aria-pressed", String(view === "trash"));
@@ -846,7 +1051,9 @@ async function openWorkspace(folder) {
       ]);
 
       // 第 3 & 4 棒：孔内透光 → 双重冲击波撕开黑幕 + 1.36x 镜头推进合焦 + 480ms 后工具栏入位
-      setActiveView("review");
+      const landing = resolveLandingView(state.session);
+      markLibraryVisited(libraryVisitKey(state.session));
+      setActiveView(landing, { replaceHash: true });
       record("session_start");
       setLaunchBusy(false);
       if (wb) {
@@ -868,21 +1075,23 @@ async function openWorkspace(folder) {
         wb?.classList.remove("is-iris-entering");
         rail?.classList.remove("is-iris-entering");
       }, 1100);
-      wb?.focus({ preventScroll: true });
+      if (landing === "review") wb?.focus({ preventScroll: true });
     } else {
       // 保留方案 1（matrix）：引导页淡出 + 看片页显影入场
       if (!reduced) {
         el("launch-view")?.classList.add("is-exiting");
         await new Promise((r) => setTimeout(r, 260));
       }
-      setActiveView("review");
+      const landing = resolveLandingView(state.session);
+      markLibraryVisited(libraryVisitKey(state.session));
+      setActiveView(landing, { replaceHash: true });
       record("session_start");
       setLaunchBusy(false);
-      if (wb && !reduced) {
+      if (wb && !reduced && landing === "review") {
         wb.classList.add("is-entering");
         setTimeout(() => wb.classList.remove("is-entering"), 560);
       }
-      wb?.focus({ preventScroll: true });
+      if (landing === "review") wb?.focus({ preventScroll: true });
     }
   } catch (error) {
     resetIrisPortal();
@@ -1113,29 +1322,37 @@ function renderHeader() {
   renderProgress();
   const scan = state.session.scan;
   const note = el("scan-note");
-  if (!scan) {
-    note.textContent = "尚未扫描当前目录";
-  } else {
-    const excluded = scan.excluded;
-    const skippedText = scan.skipped ? `，跳过 ${scan.skipped} 个无法读取的文件` : "";
-    const quarantinedText = scan.quarantined ? `，已移入隔离区 ${scan.quarantined} 张` : "";
-    const missingText = scan.missing ? `，另有 ${scan.missing} 张原文件已移走（标记已保留）` : "";
-    const otherCount = excluded.videos + excluded.png + excluded.raw + excluded.sidecars;
-    note.textContent =
-      `已索引 ${scan.photos} 张照片${skippedText}${quarantinedText}${missingText}` +
-      (otherCount ? `（已忽略其他文件 ${otherCount} 个：视频 ${excluded.videos} / PNG ${excluded.png} / RAW ${excluded.raw}）` : "");
+  if (note) {
+    if (!scan) {
+      note.textContent = "尚未扫描当前目录";
+    } else {
+      const excluded = scan.excluded;
+      const skippedText = scan.skipped ? `，跳过 ${scan.skipped} 个无法读取的文件` : "";
+      const quarantinedText = scan.quarantined ? `，已移入隔离区 ${scan.quarantined} 张` : "";
+      const missingText = scan.missing ? `，另有 ${scan.missing} 张原文件已移走（标记已保留）` : "";
+      const otherCount = excluded.videos + excluded.png + excluded.raw + excluded.sidecars;
+      note.textContent =
+        `已索引 ${scan.photos} 张照片${skippedText}${quarantinedText}${missingText}` +
+        (otherCount ? `（已忽略其他文件 ${otherCount} 个：视频 ${excluded.videos} / PNG ${excluded.png} / RAW ${excluded.raw}）` : "");
+    }
   }
   const cfg = state.session.clustering;
   const modeNames = { auto: "智能融合", visual: "按画面相似", time: "仅按拍摄时间" };
-  el("window-note").textContent =
-    state.session.window_s === null
-      ? "尚未分组"
-      : (cfg
-        ? `${modeNames[cfg.mode] || cfg.mode} · 连拍 ${cfg.window_s} 秒内 · 每组最多 ${cfg.max_group_size} 张` +
-          (state.calibrate ? `（pHash≤${cfg.phash_threshold} · 视觉≥${cfg.visual_threshold}）` : "")
-        : "已自动分好组");
-  el("locked-count").textContent = `已保护 ${groups().reduce(
-    (sum, g) => sum + g.photos.filter((p) => p.marks.includes("lock")).length, 0)} 张`;
+  const windowNote = el("window-note");
+  if (windowNote) {
+    windowNote.textContent =
+      state.session.window_s === null
+        ? "尚未分组"
+        : (cfg
+          ? `${modeNames[cfg.mode] || cfg.mode} · 连拍 ${cfg.window_s} 秒内 · 每组最多 ${cfg.max_group_size} 张` +
+            (state.calibrate ? `（pHash≤${cfg.phash_threshold} · 视觉≥${cfg.visual_threshold}）` : "")
+          : "已自动分好组");
+  }
+  const lockedEl = el("locked-count");
+  if (lockedEl) {
+    lockedEl.textContent = `已保护 ${groups().reduce(
+      (sum, g) => sum + g.photos.filter((p) => p.marks.includes("lock")).length, 0)} 张`;
+  }
   renderClusteringSettings();
   syncShortcutUI();
   renderTrashBadge();
@@ -1196,15 +1413,244 @@ function renderProgress() {
   const review = state.session && state.session.review;
   const counts = (review && review.counts) || { done: 0, later: 0, stale: 0, total: 0 };
   const total = state.session ? state.session.progress.total : 0;
-  const dropped = droppedEntries().length;
-  el("progress").textContent =
-    `已看完 ${counts.done}/${counts.total} 组 · 留 ${total - dropped} 张 / 不要 ${dropped} 张`;
+  const prog = el("progress");
+  if (prog) prog.textContent = `共 ${total} 张 · ${counts.total} 组`;
   const meter = el("review-meter");
-  meter.max = counts.total || 1;
-  meter.value = counts.done;
+  if (meter) {
+    meter.max = counts.total || 1;
+    meter.value = counts.done;
+  }
   renderDoneBar(counts);
   renderTrashBadge();
   if (state.activeView === "trash") renderTrashView();
+}
+
+// ------------------------------------------------------------------ 总览（数据成果看板）
+
+const OV_RING_CIRCUMFERENCE = 2 * Math.PI * 50;
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "0 MB";
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  if (n >= gb) return `${(n / gb).toFixed(2)} GB`;
+  if (n >= mb) return `${(n / mb).toFixed(1)} MB`;
+  if (n >= kb) return `${Math.round(n / kb)} KB`;
+  return `${n} B`;
+}
+
+async function loadOverview() {
+  if (!state.workspaceLoaded) return;
+  try {
+    const data = await api("/api/overview");
+    state.overview = data;
+    renderOverview(data);
+  } catch (error) {
+    showStatus(`无法读取总览统计：${error.message}`);
+  }
+}
+
+function renderOverview(data) {
+  if (!data || !data.core) return;
+  const core = data.core;
+  const p = core.photos || {};
+  const b = core.bytes || {};
+  const g = core.groups || {};
+  const comp = core.companions || {};
+  const facets = Array.isArray(data.facets) ? data.facets : [];
+
+  const folderEl = el("ov-folder");
+  if (folderEl) folderEl.textContent = core.folder || "";
+
+  const goReviewBtn = el("ov-go-review");
+  if (goReviewBtn) {
+    goReviewBtn.textContent = g.remaining > 0 && g.done > 0
+      ? `继续看片（剩 ${g.remaining} 组）`
+      : g.done > 0 ? "回到看片" : "开始看片";
+    goReviewBtn.hidden = (p.active || 0) === 0;
+  }
+  const hasTrashEntry = (p.dropped || 0) > 0 || (p.quarantined || 0) > 0;
+  const goTrashBtn = el("ov-go-trash");
+  if (goTrashBtn) {
+    goTrashBtn.hidden = !hasTrashEntry;
+    goTrashBtn.textContent = p.dropped > 0 ? `待删清单 (${p.dropped})` : "已隔离记录";
+  }
+  const openTrashBtn = el("ov-open-trash");
+  if (openTrashBtn) openTrashBtn.hidden = !hasTrashEntry;
+
+  const isEmpty = (p.total || 0) === 0;
+  el("ov-empty").hidden = !isEmpty;
+  el("ov-body").hidden = isEmpty;
+  if (isEmpty) return;
+
+  // 1. 成就 Hero 左：单一口径组复核进度环
+  const groupPct = g.total > 0 ? Math.round((g.done / g.total) * 100) : 0;
+  const offset = OV_RING_CIRCUMFERENCE * (1 - groupPct / 100);
+  const arc = el("ov-ring-arc");
+  if (arc) {
+    arc.style.strokeDasharray = String(OV_RING_CIRCUMFERENCE.toFixed(2));
+    arc.style.strokeDashoffset = String(offset.toFixed(2));
+  }
+  el("ov-ring-pct").textContent = `${groupPct}%`;
+  el("ov-ring-headline").textContent = `${g.done} / ${g.total} 组`;
+  el("ov-ring-sub").textContent = g.remaining > 0
+    ? `还剩 ${g.remaining} 组待复核 · 共 ${p.total} 张照片`
+    : `全部 ${g.total} 组已复核 · 共 ${p.total} 张照片`;
+
+  // 2. 成就 Hero 右：预计可释放空间（诚实口径）
+  const releasable = b.releasable || 0;
+  const relPct = b.total > 0 ? Math.round((releasable / b.total) * 100) : 0;
+  el("ov-releasable-bytes").textContent = formatBytes(releasable);
+  el("ov-releasable-sub").textContent = releasable > 0
+    ? `待删 ${p.dropped} 张（${formatBytes(b.dropped)}）· 已移入隔离区 ${p.quarantined} 张（${formatBytes(b.quarantined)}）· 占 ${relPct}%`
+    : "标为「不要」的照片会汇总到这里，移出前不触碰原片";
+  el("ov-total-size").textContent = `${p.total} 张 · ${formatBytes(b.total)}`;
+
+  const keepBytes = Math.max(0, (b.total || 0) - releasable);
+  const denom = b.total || 1;
+  el("ov-slim-keep").style.width = `${(keepBytes / denom) * 100}%`;
+  el("ov-slim-drop").style.width = `${((b.dropped || 0) / denom) * 100}%`;
+  el("ov-slim-quarantined").style.width = `${((b.quarantined || 0) / denom) * 100}%`;
+
+  // 3. 归组压缩漏斗
+  const modeNames = { auto: "时间 + 画面", visual: "画面相似", time: "连拍时间" };
+  el("ov-group-mode").textContent = g.mode ? (modeNames[g.mode] || g.mode) : "未分组";
+  el("ov-compress-photos").textContent = String(p.active || 0);
+  el("ov-compress-groups").textContent = String(g.total || 0);
+  const reasons = g.by_reason || {};
+  const parts = [];
+  if (reasons["time-window"] > 0) parts.push(`连拍 ${reasons["time-window"]} 组`);
+  if (reasons["near-duplicate"] > 0) parts.push(`近似重复 ${reasons["near-duplicate"]} 组`);
+  if (g.visual_algo && reasons["visual-similar"] > 0) parts.push(`画面相似 ${reasons["visual-similar"]} 组`);
+  el("ov-group-breakdown").textContent = g.multi > 0
+    ? `含 ${g.multi} 个多张组（覆盖 ${g.multi_photos} 张：${parts.join(" · ")}）+ ${g.single} 张独立镜头`
+    : `当前为 ${g.single} 张独立镜头`;
+
+  const compRow = el("ov-companions-row");
+  if ((comp.total || 0) > 0) {
+    compRow.hidden = false;
+    const cParts = [];
+    if (comp["live-photo"]) cParts.push(`Live Photo ${comp["live-photo"]}`);
+    if (comp["edit-record"]) cParts.push(`编辑记录 ${comp["edit-record"]}`);
+    if (comp["edited-render"]) cParts.push(`修饰图 ${comp["edited-render"]}`);
+    compRow.textContent = `已联动保护 ${comp.total} 个苹果伴生文件（${cParts.join(" · ")}），隔离与放回同步处理`;
+  } else {
+    compRow.hidden = true;
+  }
+
+  // 4. 严格互斥四分区去向条（之和严格等于 total）
+  const segments = [
+    { label: "已隔离", count: p.quarantined || 0, cls: "is-quarantined", onClick: () => setActiveView("trash") },
+    { label: "待删", count: p.dropped || 0, cls: "is-drop", onClick: () => setActiveView("trash") },
+    { label: "已看保留", count: p.kept_viewed || 0, cls: "is-keep", onClick: () => openAlbumWithFilter({}) },
+    { label: "待看", count: p.unviewed || 0, cls: "is-unviewed", onClick: () => openAlbumWithFilter({ unviewed: true }) },
+  ];
+  const bar = el("ov-breakdown-bar");
+  const legend = el("ov-breakdown-legend");
+  bar.textContent = "";
+  legend.textContent = "";
+  el("ov-breakdown-summary").textContent = `共 ${p.total} 张`;
+  for (const s of segments) {
+    const share = p.total > 0 ? (s.count / p.total) * 100 : 0;
+    if (s.count > 0) {
+      const segEl = document.createElement("button");
+      segEl.type = "button";
+      segEl.className = `ov-stack-seg ${s.cls}`;
+      segEl.style.width = `${Math.max(1.5, share)}%`;
+      segEl.title = `${s.label}：${s.count} 张（${Math.round(share)}%）`;
+      segEl.addEventListener("click", s.onClick);
+      bar.appendChild(segEl);
+    }
+    const item = document.createElement("span");
+    item.className = `ov-legend-item${s.count === 0 ? " is-zero" : ""}`;
+    item.innerHTML = `<i class="ov-swatch ${s.cls}"></i><span>${s.label}</span><strong class="tabular">${s.count}</strong>`;
+    legend.appendChild(item);
+  }
+
+  // 精选独立叠加角标（星标 / 保护）
+  const picksRow = el("ov-picks-row");
+  const starBtn = el("ov-pick-star");
+  const lockSpan = el("ov-pick-lock");
+  const hasStar = (p.starred || 0) > 0;
+  const hasLock = (p.locked || 0) > 0;
+  picksRow.hidden = !hasStar && !hasLock;
+  starBtn.hidden = !hasStar;
+  lockSpan.hidden = !hasLock;
+  if (hasStar) el("ov-pick-star-val").textContent = `${p.starred} 张`;
+  if (hasLock) el("ov-pick-lock-val").textContent = `${p.locked} 张`;
+
+  // 5. 值得先看（动态 facets，有数据才出现）
+  const facetsCard = el("ov-facets-card");
+  const facetsGrid = el("ov-facets-grid");
+  facetsGrid.textContent = "";
+  facetsCard.hidden = facets.length === 0;
+  for (const f of facets) {
+    const isActionable = Boolean(f.filter);
+    const node = document.createElement(isActionable ? "button" : "div");
+    if (isActionable) node.type = "button";
+    node.className = `ov-facet-card is-${f.kind}${isActionable ? "" : " is-static"}`;
+    node.innerHTML =
+      `<span class="ov-facet-label">${f.label}</span>` +
+      `<strong class="ov-facet-count tabular">${f.count} <small>${f.unit || "张"}</small></strong>` +
+      `<span class="ov-facet-action">${isActionable ? "去相册查看 →" : "可在图库重扫更新"}</span>`;
+    if (isActionable) {
+      node.addEventListener("click", () => openAlbumWithFilter(f.filter));
+    }
+    facetsGrid.appendChild(node);
+  }
+
+  // 6. 按天分布柱状图（每根柱可点击直达相册当天）+ 仅多设备时显示设备摘要
+  const chart = el("ov-day-chart");
+  chart.textContent = "";
+  const days = core.by_day || [];
+  if (days.length === 0) {
+    chart.innerHTML = `<p class="ov-sub-stat">暂无日期分布数据</p>`;
+  } else {
+    const maxDay = Math.max(1, ...days.map((d) => d.total || 0));
+    for (const d of days) {
+      const removed = (d.dropped || 0) + (d.quarantined || 0);
+      const totalH = Math.max(4, Math.round(((d.total || 0) / maxDay) * 100));
+      const dropShare = d.total > 0 ? Math.round((removed / d.total) * 100) : 0;
+      const col = document.createElement("button");
+      col.type = "button";
+      col.className = "ov-day-col";
+      const shortLabel = d.day === "no-time" ? "无日期" : d.day.slice(5);
+      col.title = `${d.day === "no-time" ? "未记录日期" : d.day}：共 ${d.total} 张` +
+        (removed > 0 ? `（待删 ${d.dropped} · 已隔离 ${d.quarantined}）` : "") +
+        " · 点击查看当天";
+      col.innerHTML =
+        `<span class="ov-day-count tabular">${d.total}</span>` +
+        `<div class="ov-day-bar-wrap">` +
+          `<div class="ov-day-bar" style="height:${totalH}%">` +
+            `<div class="ov-day-drop" style="height:${dropShare}%"></div>` +
+          `</div>` +
+        `</div>` +
+        `<span class="ov-day-label mono">${shortLabel}</span>`;
+      col.addEventListener("click", () => openAlbumWithFilter({ day: d.day }));
+      chart.appendChild(col);
+    }
+  }
+
+  const metaFooter = el("ov-meta-footer");
+  metaFooter.textContent = "";
+  const devices = core.devices || [];
+  if (devices.length > 1) {
+    metaFooter.hidden = false;
+    const grp = document.createElement("div");
+    grp.className = "ov-meta-group";
+    grp.innerHTML = `<span class="ov-meta-title">拍摄设备（${devices.length} 台）</span>`;
+    for (const dev of devices) {
+      const chip = document.createElement("span");
+      chip.className = "ov-meta-chip";
+      chip.textContent = `${dev.name} · ${dev.count}`;
+      grp.appendChild(chip);
+    }
+    metaFooter.appendChild(grp);
+  } else {
+    metaFooter.hidden = true;
+  }
 }
 
 function renderTrashBadge() {
@@ -1241,7 +1687,7 @@ function renderTrashView() {
   el("wrapup-count").textContent = String(entries.length);
   el("wrapup-continue").textContent = remaining > 0
     ? `继续看未看的照片（还有 ${remaining} 组）`
-    : "去照片总览";
+    : "去相册";
   const resume = state.session && state.session.resume;
   el("wrapup-resume").hidden = !resume;
   el("wrapup-copy").disabled = entries.length === 0;
@@ -2996,7 +3442,7 @@ document.addEventListener("keydown", async (event) => {
     }
     return;
   }
-  if (state.activeView === "trash" || state.activeView === "library") {
+  if (state.activeView === "overview" || state.activeView === "trash" || state.activeView === "library") {
     if (event.key === "Escape") {
       if (state.activeView === "trash" && !el("purge-modal").hidden) {
         el("purge-modal").hidden = true;
@@ -3166,18 +3612,21 @@ function applyGridFilterChange() {
 el("only-unviewed").addEventListener("change", (event) => {
   state.onlyUnviewed = event.target.checked;
   record("filter", { payload: { name: "only-unviewed", on: event.target.checked } });
+  syncHashForView("grid", true);
   applyGridFilterChange();
 });
 
 el("only-undone").addEventListener("change", (event) => {
   state.onlyUndone = event.target.checked;
   record("filter", { payload: { name: "only-undone", on: event.target.checked } });
+  syncHashForView("grid", true);
   applyGridFilterChange();
 });
 
 el("only-starred").addEventListener("change", async (event) => {
   state.onlyStarred = event.target.checked;
   record("filter", { payload: { name: "only-starred", on: event.target.checked } });
+  syncHashForView("grid", true);
   await refresh();
 });
 
@@ -3206,10 +3655,34 @@ el("batch-dismiss").addEventListener("click", () => {
   showBatchBar();
 });
 
+el("view-overview").addEventListener("click", () => setActiveView("overview"));
 el("view-review").addEventListener("click", () => setActiveView("review"));
 el("view-grid").addEventListener("click", () => setActiveView("grid"));
 el("nav-trash").addEventListener("click", () => setActiveView("trash"));
 el("nav-library").addEventListener("click", () => setActiveView("library"));
+
+el("ov-go-review").addEventListener("click", () => setActiveView("review"));
+el("ov-go-album").addEventListener("click", () => openAlbumWithFilter({}));
+el("ov-go-trash").addEventListener("click", () => setActiveView("trash"));
+el("ov-open-trash").addEventListener("click", () => setActiveView("trash"));
+el("ov-empty-switch").addEventListener("click", () => openLaunchView());
+el("ov-pick-star").addEventListener("click", () => openAlbumWithFilter({ mark: "star" }));
+
+window.addEventListener("hashchange", () => {
+  if (!state.workspaceLoaded) return;
+  const { view, params } = readHashRoute();
+  if (!view) return;
+  if (view === "grid") {
+    applyAlbumParamsFromHash(params);
+    if (state.activeView === "grid") {
+      applyGridFilterChange();
+      return;
+    }
+  }
+  if (view !== state.activeView) {
+    setActiveView(view, { skipHash: true });
+  }
+});
 el("rail-brand-btn").addEventListener("click", () => openLaunchView());
 el("library-switch-folder").addEventListener("click", () => openLaunchView());
 el("launch-back").addEventListener("click", () => {

@@ -656,6 +656,11 @@ def create_app(
             clustering["models"] = [m.as_payload() for m in embed.list_models()]
         return payload
 
+    @app.get("/api/overview", response_model=None)
+    def overview() -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        return store.overview_stats(database)
+
     @app.post("/api/group/rebuild", response_model=None)
     def rebuild_groups(request: GroupRebuildRequest) -> dict[str, object]:
         database, _ = workspace.require_loaded()

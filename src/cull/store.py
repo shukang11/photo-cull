@@ -1521,3 +1521,335 @@ def _require_int(value: object) -> int:
         msg = f"期望整数，读到 {value!r}"
         raise TypeError(msg)
     return value
+
+
+def overview_stats(db_path: Path) -> dict[str, object]:
+    """只读聚合当前图库的总览统计（core + facets），供总览中控台展示。"""
+    with connect(db_path.resolve()) as db:
+        scan_row = db.execute(
+            "SELECT folder FROM scan_run ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        folder = None if scan_row is None else str(scan_row[0])
+
+        photo_rows = db.execute(
+            """
+            SELECT p.id, p.size, p.taken_local, p.device_key, p.missing_at,
+                   CASE WHEN q.id IS NOT NULL THEN 1 ELSE 0 END AS is_quarantined
+            FROM photo p
+            LEFT JOIN quarantine_item q
+              ON q.photo_id = p.id AND q.restored_at IS NULL
+            """
+        ).fetchall()
+
+        latest_decisions: dict[int, str] = {}
+        for photo_id, action in db.execute(
+            """
+            SELECT d.photo_id, d.action
+            FROM decision d
+            WHERE d.undone_at IS NULL
+              AND d.id = (
+                  SELECT MAX(id) FROM decision
+                  WHERE photo_id = d.photo_id AND undone_at IS NULL
+              )
+            """
+        ):
+            latest_decisions[int(photo_id)] = str(action)
+
+        marks_by_photo: dict[int, set[str]] = {}
+        for photo_id, kind in db.execute(
+            "SELECT photo_id, kind FROM photo_mark WHERE undone_at IS NULL"
+        ):
+            marks_by_photo.setdefault(int(photo_id), set()).add(str(kind))
+
+        viewed_ids: set[int] = {
+            int(row[0]) for row in db.execute("SELECT photo_id FROM photo_view")
+        }
+
+        comp_bytes_by_photo: dict[int, int] = {}
+        comp_counts: dict[str, int] = dict.fromkeys(COMPANION_KINDS, 0)
+        for photo_id, kind, size in db.execute(
+            "SELECT photo_id, kind, size FROM companion WHERE missing_at IS NULL"
+        ):
+            pid = int(photo_id)
+            comp_bytes_by_photo[pid] = comp_bytes_by_photo.get(pid, 0) + int(size)
+            k = str(kind)
+            if k in comp_counts:
+                comp_counts[k] += 1
+
+        q_comp_bytes = int(
+            db.execute(
+                """
+                SELECT COALESCE(SUM(c.size), 0)
+                FROM quarantine_companion qc
+                JOIN companion c ON c.id = qc.companion_id
+                WHERE qc.restored_at IS NULL
+                """
+            ).fetchone()[0]
+        )
+
+        # 严格互斥四分区：quarantined > dropped > kept_viewed > unviewed
+        quarantined_count = 0
+        dropped_count = 0
+        kept_viewed_count = 0
+        unviewed_count = 0
+        missing_count = 0
+
+        # 独立叠加标记（不混入互斥四分区）
+        locked_count = 0
+        starred_count = 0
+
+        active_bytes = 0
+        dropped_bytes = 0
+        quarantined_bytes = q_comp_bytes
+
+        day_buckets: dict[str, dict[str, int]] = {}
+        device_counts: dict[str, int] = {}
+        active_ids: set[int] = set()
+
+        for row in photo_rows:
+            pid = int(row[0])
+            size = int(row[1])
+            taken_local = _opt_str(row[2])
+            device_key = _opt_str(row[3])
+            missing_at = _opt_str(row[4])
+            is_q = bool(row[5])
+
+            if missing_at is not None and not is_q:
+                missing_count += 1
+                continue
+
+            day = taken_local[:10] if taken_local and len(taken_local) >= 10 else "no-time"
+            bucket = day_buckets.setdefault(
+                day,
+                {
+                    "total": 0,
+                    "quarantined": 0,
+                    "dropped": 0,
+                    "kept_viewed": 0,
+                    "unviewed": 0,
+                },
+            )
+            bucket["total"] += 1
+
+            if device_key:
+                device_counts[device_key] = device_counts.get(device_key, 0) + 1
+
+            if is_q:
+                quarantined_count += 1
+                quarantined_bytes += size
+                bucket["quarantined"] += 1
+                continue
+
+            active_ids.add(pid)
+            c_bytes = comp_bytes_by_photo.get(pid, 0)
+            active_bytes += size + c_bytes
+
+            marks = marks_by_photo.get(pid, set())
+            is_locked = "lock" in marks
+            is_starred = "star" in marks
+            is_dropped = latest_decisions.get(pid) == "drop" and not is_locked
+            is_viewed = pid in viewed_ids
+
+            if is_locked:
+                locked_count += 1
+            if is_starred:
+                starred_count += 1
+
+            if is_dropped:
+                dropped_count += 1
+                dropped_bytes += size + c_bytes
+                bucket["dropped"] += 1
+            elif is_viewed:
+                kept_viewed_count += 1
+                bucket["kept_viewed"] += 1
+            else:
+                unviewed_count += 1
+                bucket["unviewed"] += 1
+
+        active_count = dropped_count + kept_viewed_count + unviewed_count
+        total_photos = quarantined_count + active_count
+        total_bytes = active_bytes + quarantined_bytes
+        releasable_bytes = dropped_bytes + quarantined_bytes
+
+        # 分组概况与按来源拆解（单一口径进度：组复核）
+        group_rows = db.execute(
+            """
+            SELECT g.id, g.reason, COUNT(*) AS cnt
+            FROM group_member m
+            JOIN photo_group g ON g.id = m.group_id
+            JOIN photo p ON p.id = m.photo_id
+            WHERE p.missing_at IS NULL
+            GROUP BY g.id, g.reason
+            """
+        ).fetchall()
+        multi_groups = 0
+        multi_photos = 0
+        single_groups = 0
+        by_reason: dict[str, int] = {
+            "time-window": 0,
+            "near-duplicate": 0,
+            "visual-similar": 0,
+            "no-time": 0,
+        }
+        for _, reason_raw, cnt_raw in group_rows:
+            cnt = int(cnt_raw)
+            reason = str(reason_raw)
+            if cnt > 1:
+                multi_groups += 1
+                multi_photos += cnt
+                if reason in by_reason:
+                    by_reason[reason] += 1
+            else:
+                single_groups += 1
+                if reason == "no-time":
+                    by_reason["no-time"] += 1
+
+        total_groups = len(group_rows)
+        review_summary = group_reviews(db)
+        done_groups = review_summary.counts.done
+        remaining_groups = max(0, total_groups - done_groups)
+
+        grun = db.execute(
+            "SELECT mode, window_s, visual_algo FROM group_run ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        group_mode = None if grun is None else str(grun[0])
+        group_window = None if grun is None else int(grun[1])
+        visual_algo = None if grun is None else _opt_str(grun[2])
+
+        # 可插拔 facets（有真实计数才返回，零噪音、无命中率）
+        facets: list[dict[str, object]] = []
+        if by_reason["near-duplicate"] > 0:
+            facets.append(
+                {
+                    "id": "near-duplicate",
+                    "kind": "dup",
+                    "label": "近似重复",
+                    "unit": "组",
+                    "count": by_reason["near-duplicate"],
+                    "filter": {"reason": "near-duplicate"},
+                }
+            )
+        if visual_algo is not None and by_reason["visual-similar"] > 0:
+            facets.append(
+                {
+                    "id": "visual-similar",
+                    "kind": "dup",
+                    "label": "画面相似",
+                    "unit": "组",
+                    "count": by_reason["visual-similar"],
+                    "filter": {"reason": "visual-similar"},
+                }
+            )
+
+        sig_state = signal_state(db)
+        if sig_state is not None:
+            sig_labels = {
+                "sharpness": "疑似糊片",
+                "highlight_clip": "高光过曝",
+                "shadow_clip": "暗部欠曝",
+            }
+            for sig_name in signals.SIGNALS:
+                flagged_active = sum(
+                    1
+                    for pid, flags in sig_state.by_photo.items()
+                    if pid in active_ids and any(f.signal == sig_name for f in flags)
+                )
+                if flagged_active > 0:
+                    facets.append(
+                        {
+                            "id": sig_name,
+                            "kind": "flag",
+                            "label": sig_labels[sig_name],
+                            "unit": "张",
+                            "count": flagged_active,
+                            "filter": {"flag": sig_name},
+                        }
+                    )
+
+        if missing_count > 0:
+            facets.append(
+                {
+                    "id": "missing",
+                    "kind": "issue",
+                    "label": "原文件已移走",
+                    "unit": "张",
+                    "count": missing_count,
+                    "filter": None,
+                }
+            )
+
+        # 按日期排序（no-time 置尾）
+        dated_days = sorted(d for d in day_buckets if d != "no-time")
+        if "no-time" in day_buckets:
+            dated_days.append("no-time")
+        by_day = [
+            {
+                "day": d,
+                "total": day_buckets[d]["total"],
+                "quarantined": day_buckets[d]["quarantined"],
+                "dropped": day_buckets[d]["dropped"],
+                "kept_viewed": day_buckets[d]["kept_viewed"],
+                "unviewed": day_buckets[d]["unviewed"],
+            }
+            for d in dated_days
+        ]
+
+        devices = [
+            {"name": name, "count": count}
+            for name, count in sorted(
+                device_counts.items(), key=lambda kv: (-kv[1], kv[0])
+            )[:6]
+        ]
+
+        has_activity = bool(
+            kept_viewed_count > 0
+            or quarantined_count > 0
+            or dropped_count > 0
+            or locked_count > 0
+            or starred_count > 0
+            or done_groups > 0
+        )
+
+    return {
+        "core": {
+            "folder": folder,
+            "photos": {
+                "total": total_photos,
+                "active": active_count,
+                "quarantined": quarantined_count,
+                "dropped": dropped_count,
+                "kept_viewed": kept_viewed_count,
+                "unviewed": unviewed_count,
+                "missing": missing_count,
+                "starred": starred_count,
+                "locked": locked_count,
+                "has_activity": has_activity,
+            },
+            "bytes": {
+                "total": total_bytes,
+                "active": active_bytes,
+                "dropped": dropped_bytes,
+                "quarantined": quarantined_bytes,
+                "releasable": releasable_bytes,
+            },
+            "groups": {
+                "total": total_groups,
+                "done": done_groups,
+                "remaining": remaining_groups,
+                "multi": multi_groups,
+                "multi_photos": multi_photos,
+                "single": single_groups,
+                "by_reason": by_reason,
+                "mode": group_mode,
+                "window_s": group_window,
+                "visual_algo": visual_algo,
+            },
+            "companions": {
+                **comp_counts,
+                "total": sum(comp_counts.values()),
+            },
+            "by_day": by_day,
+            "devices": devices,
+        },
+        "facets": facets,
+    }

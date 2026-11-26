@@ -33,13 +33,17 @@
         </svg>
       </button>
       <div class="rail-primary" role="group" aria-label="主视图">
+        <button type="button" id="view-overview" class="rail-btn" aria-pressed="false" title="总览">
+          <svg aria-hidden="true"><use href="#icon-overview"/></svg>
+          <span>总览</span>
+        </button>
         <button type="button" id="view-review" class="rail-btn" aria-pressed="true" title="看片">
           <svg aria-hidden="true"><use href="#icon-eye"/></svg>
           <span>看片</span>
         </button>
-        <button type="button" id="view-grid" class="rail-btn" aria-pressed="false" title="总览 (Esc)">
+        <button type="button" id="view-grid" class="rail-btn" aria-pressed="false" title="相册 (Esc)">
           <svg aria-hidden="true"><use href="#icon-grid"/></svg>
-          <span>总览</span>
+          <span>相册</span>
         </button>
         <button type="button" id="nav-trash" class="rail-btn" aria-pressed="false" title="待删清单">
           <svg aria-hidden="true"><use href="#icon-trash"/></svg>
@@ -200,6 +204,145 @@
         </div>
       </section>
 
+      <!-- 0.5 总览：相册中控台与任务发射台 -->
+      <section id="overview-view" class="overview-view" hidden aria-label="相册总览">
+        <header class="view-head">
+          <div class="view-title-group">
+            <h1>总览</h1>
+            <p id="ov-folder" class="progress-text mono"></p>
+          </div>
+          <div class="trash-actions">
+            <button type="button" id="ov-go-review" class="primary">开始看片</button>
+            <button type="button" id="ov-go-album" class="ghost-btn">浏览相册</button>
+            <button type="button" id="ov-go-trash" class="ghost-btn" hidden>待删清单</button>
+          </div>
+        </header>
+
+        <div id="ov-empty" class="ov-empty" hidden>
+          <p class="wb-empty-title">当前目录还没有可审阅的照片</p>
+          <p class="wb-empty-sub">可以切换其他包含 HEIC / JPEG 照片的文件夹，或在图库页重新扫描。</p>
+          <div class="wb-empty-actions">
+            <button type="button" id="ov-empty-switch" class="primary">切换照片文件夹</button>
+          </div>
+        </div>
+
+        <div id="ov-body" class="ov-body">
+          <!-- 1. 成就 Hero（左：组复核进度环 · 右：预计可释放空间） -->
+          <div class="ov-hero">
+            <article class="ov-card ov-hero-ring">
+              <div class="ov-ring-wrap" aria-hidden="true">
+                <svg class="ov-ring-svg" viewBox="0 0 120 120">
+                  <circle class="ov-ring-track" cx="60" cy="60" r="50"/>
+                  <circle id="ov-ring-arc" class="ov-ring-arc" cx="60" cy="60" r="50"
+                          stroke-dasharray="314.16" stroke-dashoffset="314.16"
+                          transform="rotate(-90 60 60)"/>
+                </svg>
+                <div class="ov-ring-center">
+                  <span id="ov-ring-pct" class="ov-ring-pct tabular">0%</span>
+                  <span class="ov-ring-label">组复核</span>
+                </div>
+              </div>
+              <div class="ov-ring-meta">
+                <p class="ov-eyebrow">审片进度</p>
+                <p id="ov-ring-headline" class="ov-big-stat tabular">0 / 0 组</p>
+                <p id="ov-ring-sub" class="ov-sub-stat"></p>
+                <progress id="review-meter" class="review-meter ov-meter" aria-label="浏览进度" value="0" max="1"></progress>
+              </div>
+            </article>
+
+            <article class="ov-card ov-hero-savings">
+              <div class="ov-savings-head">
+                <div>
+                  <p class="ov-eyebrow">预计可释放空间</p>
+                  <p id="ov-releasable-bytes" class="ov-big-stat ov-stat-accent tabular">0 MB</p>
+                  <p id="ov-releasable-sub" class="ov-sub-stat"></p>
+                </div>
+                <div class="ov-savings-total">
+                  <span class="ov-mini-label">原始体量</span>
+                  <span id="ov-total-size" class="ov-mini-val tabular">0 MB</span>
+                </div>
+              </div>
+              <div class="ov-slim-bar" aria-label="空间占比">
+                <div id="ov-slim-keep" class="ov-slim-seg is-keep"></div>
+                <div id="ov-slim-drop" class="ov-slim-seg is-drop"></div>
+                <div id="ov-slim-quarantined" class="ov-slim-seg is-quarantined"></div>
+              </div>
+              <div class="ov-savings-foot">
+                <span class="ov-honest-note">同盘移入 <code>_cull_trash</code>，清空该目录后才真正释放磁盘</span>
+                <button type="button" id="ov-open-trash" class="ghost-btn ov-link-btn" hidden>前往待删清单 →</button>
+              </div>
+            </article>
+          </div>
+
+          <!-- 2. 归组压缩与互斥去向 -->
+          <div class="ov-grid-2">
+            <article class="ov-card">
+              <div class="ov-card-head">
+                <h2>归组压缩</h2>
+                <span id="ov-group-mode" class="ov-badge"></span>
+              </div>
+              <div class="ov-compress-visual">
+                <div class="ov-compress-num">
+                  <span id="ov-compress-photos" class="ov-compress-big tabular">0</span>
+                  <span class="ov-compress-unit">张原片</span>
+                </div>
+                <span class="ov-compress-arrow" aria-hidden="true">→</span>
+                <div class="ov-compress-num">
+                  <span id="ov-compress-groups" class="ov-compress-big is-highlight tabular">0</span>
+                  <span class="ov-compress-unit">组</span>
+                </div>
+              </div>
+              <p id="ov-group-breakdown" class="ov-sub-stat"></p>
+              <div id="ov-companions-row" class="ov-companions-row" hidden></div>
+            </article>
+
+            <article class="ov-card">
+              <div class="ov-card-head">
+                <h2>挑片去向</h2>
+                <span id="ov-breakdown-summary" class="ov-card-note tabular"></span>
+              </div>
+              <div id="ov-breakdown-bar" class="ov-stack-bar" role="img" aria-label="挑片去向分布"></div>
+              <div id="ov-breakdown-legend" class="ov-legend"></div>
+              <div id="ov-picks-row" class="ov-picks-row" hidden>
+                <button type="button" id="ov-pick-star" class="ov-pick-chip" hidden>
+                  <i class="dot dot-lock"></i>
+                  <span>星标</span>
+                  <strong id="ov-pick-star-val" class="tabular">0</strong>
+                </button>
+                <span id="ov-pick-lock" class="ov-pick-chip is-static" hidden>
+                  <i class="dot dot-lock"></i>
+                  <span>保护锁</span>
+                  <strong id="ov-pick-lock-val" class="tabular">0</strong>
+                </span>
+              </div>
+            </article>
+          </div>
+
+          <!-- 3. 值得先看（可插拔 facets 任务入口，有数据才出现） -->
+          <article id="ov-facets-card" class="ov-card" hidden>
+            <div class="ov-card-head">
+              <h2>值得先看</h2>
+              <span class="ov-card-note">点击直接进入相册对应筛选</span>
+            </div>
+            <div id="ov-facets-grid" class="ov-facets-grid"></div>
+          </article>
+
+          <!-- 4. 按天分布柱状图（可点击直达相册当天）+ 多设备摘要 -->
+          <article class="ov-card ov-timeline-card">
+            <div class="ov-card-head">
+              <h2>按天分布</h2>
+              <div class="ov-chart-legend">
+                <span><i class="ov-swatch is-keep"></i> 保留 / 待看</span>
+                <span><i class="ov-swatch is-drop"></i> 待删 / 已隔离</span>
+                <span class="ov-card-note">点击柱子直达当天</span>
+              </div>
+            </div>
+            <div id="ov-day-chart" class="ov-day-chart" role="img" aria-label="按拍摄日期统计柱状图"></div>
+            <div id="ov-meta-footer" class="ov-meta-footer" hidden></div>
+          </article>
+        </div>
+      </section>
+
       <!-- 1. 看片（默认）：全屏光学暗房画布 -->
       <section id="workbench" class="workbench" aria-label="看片" tabindex="-1"{{ '' if workspace_loaded else ' hidden' }}>
         <header class="wb-head">
@@ -255,7 +398,7 @@
             <p id="wb-empty-sub" class="wb-empty-sub"></p>
             <div class="wb-empty-actions">
               <button type="button" id="wb-show-all" class="primary">查看全部照片</button>
-              <button type="button" id="wb-empty-grid" class="ghost-btn">去照片总览</button>
+              <button type="button" id="wb-empty-grid" class="ghost-btn">去相册</button>
             </div>
           </div>
 
@@ -329,15 +472,15 @@
         </aside>
       </section>
 
-      <!-- 2. 总览：无框灯箱（Light Table） -->
-      <section id="grid-view" class="grid-view" hidden aria-label="照片总览">
+      <!-- 2. 相册：缩略图灯箱（Light Table） -->
+      <section id="grid-view" class="grid-view" hidden aria-label="相册">
         <header class="view-head">
           <div class="view-title-group">
-            <h1>照片总览</h1>
+            <h1>相册</h1>
             <span id="progress" class="progress-text">正在读库…</span>
-            <progress id="review-meter" class="review-meter" aria-label="浏览进度" value="0" max="1"></progress>
           </div>
           <div class="view-filters" role="group" aria-label="筛选">
+            <div id="album-active-filters" class="album-active-filters" hidden></div>
             <label class="filter-chip"><input type="checkbox" id="only-unviewed"> <span>只看未看</span></label>
             <label class="filter-chip"><input type="checkbox" id="only-undone"> <span>只看未处理</span></label>
             <label class="filter-chip"><input type="checkbox" id="only-starred"> <span>只看星标</span></label>
@@ -410,21 +553,12 @@
           </div>
         </header>
         <div class="library-cards">
-          <div class="lib-card">
-            <h2>索引记录</h2>
-            <p id="scan-note" class="lib-value"></p>
-          </div>
-          <div class="lib-card">
-            <h2>分组状态</h2>
-            <p id="window-note" class="lib-value"></p>
-          </div>
-          <div class="lib-card">
-            <h2>保护锁</h2>
-            <p id="locked-count" class="lib-value">已保护 0 张</p>
-          </div>
           <div class="lib-card lib-card-wide" id="clustering-card">
             <div class="shortcut-head">
-              <h2>智能分组</h2>
+              <div>
+                <h2>智能分组</h2>
+                <p id="window-note" class="note"></p>
+              </div>
               <div class="cluster-head-actions">
                 <button type="button" id="btn-run-embed" class="ghost-btn">分析画面特征</button>
                 <button type="button" id="btn-save-default-config" class="ghost-btn">设为全局默认</button>
@@ -532,7 +666,7 @@
                 <li><span>上一张 / 下一张</span><span class="shortcut-modal-keys"><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd></span></li>
                 <li><span>上一组 / 下一组</span><span class="shortcut-modal-keys"><kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd></span></li>
                 <li><span>切换 100% 原图像素</span><span class="shortcut-modal-keys"><kbd class="keycap">Enter</kbd></span></li>
-                <li><span>退出缩放 / 返回总览</span><span class="shortcut-modal-keys"><kbd class="keycap">Esc</kbd></span></li>
+                <li><span>退出缩放 / 返回相册</span><span class="shortcut-modal-keys"><kbd class="keycap">Esc</kbd></span></li>
               </ul>
             </div>
             <div class="shortcut-modal-group">
@@ -584,6 +718,7 @@
   </div>
 
   <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-overview" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="1"/><rect x="12" y="8" width="3" height="10" rx="1"/><rect x="17" y="5" width="3" height="13" rx="1"/></symbol>
     <symbol id="icon-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="icon-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></symbol>
     <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
