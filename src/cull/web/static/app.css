@@ -2191,6 +2191,322 @@ body.wb-open .app-shell { height: 100dvh; }
   transform: translateY(14px) scale(0.97);
   pointer-events: none;
 }
+/* 接力式方案 2（iris-relay）：清场收束，将全屏视觉焦点交给中央 6 瓣机械光圈 */
+.launch-view .launch-container,
+.launch-view .launch-topbar {
+  transition: opacity 260ms cubic-bezier(0.4, 0, 1, 1),
+              transform 280ms cubic-bezier(0.4, 0, 1, 1),
+              filter 260ms ease;
+}
+.launch-view.is-converging {
+  pointer-events: none;
+}
+.launch-view.is-converging .launch-container {
+  opacity: 0;
+  transform: scale(0.86);
+  filter: blur(6px);
+}
+.launch-view.is-converging .launch-topbar {
+  opacity: 0;
+}
+
+.iris-portal {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: rgba(5, 5, 6, 0);
+  transition: background-color 280ms ease;
+}
+:root[data-theme="light"] .iris-portal {
+  background: rgba(244, 244, 245, 0);
+}
+.iris-portal.is-charging {
+  background: rgba(5, 5, 6, 0.96);
+}
+:root[data-theme="light"] .iris-portal.is-charging {
+  background: rgba(244, 244, 245, 0.96);
+}
+.iris-portal.is-opening {
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+.iris-portal-flash {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.72), rgba(167, 243, 208, 0.24) 24%, transparent 62%);
+}
+:root[data-theme="light"] .iris-portal-flash {
+  background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.92), rgba(123, 196, 150, 0.22) 26%, transparent 62%);
+}
+.iris-portal.is-opening .iris-portal-flash {
+  animation: irisFlashPulse 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes irisFlashPulse {
+  0% { opacity: 0; transform: scale(0.2); }
+  16% { opacity: 1; transform: scale(0.95); }
+  100% { opacity: 0; transform: scale(2.1); }
+}
+
+/* 破框物理冲击波双环：纯径向渐变 + transform/opacity 合成，避免大半径 box-shadow 放大掉帧 */
+.iris-portal-shockwave,
+.iris-portal-shockwave-echo {
+  position: absolute;
+  width: 240px;
+  height: 240px;
+  border-radius: 999px;
+  opacity: 0;
+  transform: scale(0.35) translateZ(0);
+  will-change: transform, opacity;
+}
+.iris-portal-shockwave {
+  background: radial-gradient(
+    circle,
+    transparent 60%,
+    rgba(123, 196, 150, 0.24) 66%,
+    rgba(255, 255, 255, 0.92) 69%,
+    rgba(123, 196, 150, 0.55) 72%,
+    transparent 78%
+  );
+}
+.iris-portal-shockwave-echo {
+  background: radial-gradient(
+    circle,
+    transparent 66%,
+    rgba(123, 196, 150, 0.65) 70%,
+    transparent 75%
+  );
+}
+@keyframes irisShockwaveBlast {
+  0% { opacity: 0; transform: scale(0.34) translateZ(0); }
+  14% { opacity: 1; transform: scale(0.95) translateZ(0); }
+  100% { opacity: 0; transform: scale(6.4) translateZ(0); }
+}
+@keyframes irisShockwaveEcho {
+  0% { opacity: 0; transform: scale(0.4) translateZ(0); }
+  20% { opacity: 0.78; transform: scale(1.12) translateZ(0); }
+  100% { opacity: 0; transform: scale(5.8) translateZ(0); }
+}
+.iris-portal.is-opening .iris-portal-shockwave {
+  animation: irisShockwaveBlast 680ms cubic-bezier(0.16, 1, 0.3, 1) 60ms forwards;
+}
+.iris-portal.is-opening .iris-portal-shockwave-echo {
+  animation: irisShockwaveEcho 760ms cubic-bezier(0.18, 1, 0.32, 1) 120ms forwards;
+}
+
+.iris-portal-stage {
+  position: relative;
+  width: 248px;
+  height: 248px;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.52) rotate(-28deg);
+  will-change: transform, opacity;
+}
+@keyframes irisStageCharge {
+  0% {
+    opacity: 0;
+    transform: scale(0.52) rotate(-28deg);
+  }
+  52% {
+    opacity: 1;
+    transform: scale(1.03) rotate(0deg);
+  }
+  72% {
+    opacity: 1;
+    transform: scale(0.84) rotate(8deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(0.84) rotate(8deg);
+  }
+}
+.iris-portal.is-charging .iris-portal-stage {
+  animation: irisStageCharge 740ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes irisPortalBurst {
+  0% {
+    opacity: 1;
+    transform: scale(0.84) rotate(8deg);
+  }
+  15% {
+    opacity: 1;
+    transform: scale(1.06) rotate(-8deg);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(6.2) rotate(-78deg);
+  }
+}
+.iris-portal.is-opening .iris-portal-stage {
+  animation: irisPortalBurst 880ms cubic-bezier(0.18, 1, 0.32, 1) forwards;
+}
+
+.iris-portal-svg {
+  width: 248px;
+  height: 248px;
+  overflow: visible;
+}
+.iris-portal-ticks {
+  fill: none;
+  stroke: rgba(244, 244, 245, 0.24);
+  stroke-width: 2;
+  stroke-dasharray: 2 7.5;
+  transform-origin: 90px 90px;
+  transform: rotate(0deg);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), stroke 220ms ease;
+}
+:root[data-theme="light"] .iris-portal-ticks {
+  stroke: rgba(24, 24, 27, 0.24);
+}
+.iris-portal.is-charging .iris-portal-ticks {
+  transform: rotate(-42deg);
+  stroke: rgba(123, 196, 150, 0.55);
+}
+.iris-portal.is-opening .iris-portal-ticks {
+  transform: rotate(28deg) scale(1.2);
+  transition: transform 760ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.iris-portal-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.09);
+  stroke-width: 2.5;
+}
+:root[data-theme="light"] .iris-portal-track {
+  stroke: rgba(24, 24, 27, 0.1);
+}
+.iris-portal-arc {
+  fill: none;
+  stroke: var(--accent-done, #7bc496);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-dasharray: 465;
+  stroke-dashoffset: 465;
+  filter: drop-shadow(0 0 14px rgba(123, 196, 150, 0.72));
+  transition: stroke-dashoffset 440ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.iris-portal.is-charging .iris-portal-arc,
+.iris-portal.is-opening .iris-portal-arc {
+  stroke-dashoffset: 0;
+}
+.iris-portal-blades {
+  fill: none;
+  stroke: rgba(244, 244, 245, 0.8);
+  stroke-width: 1.8;
+  transform-origin: 90px 90px;
+  transform: rotate(0deg) scale(1);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), stroke 220ms ease;
+}
+:root[data-theme="light"] .iris-portal-blades {
+  stroke: rgba(24, 24, 27, 0.8);
+}
+.iris-portal-ring {
+  stroke: rgba(255, 255, 255, 0.28);
+}
+:root[data-theme="light"] .iris-portal-ring {
+  stroke: rgba(24, 24, 27, 0.24);
+}
+.iris-portal.is-charging .iris-portal-blades {
+  transform: rotate(64deg) scale(0.76);
+  stroke: #ffffff;
+}
+:root[data-theme="light"] .iris-portal.is-charging .iris-portal-blades {
+  stroke: #18181b;
+}
+.iris-portal.is-opening .iris-portal-blades {
+  transform: rotate(-48deg) scale(1.48);
+  transition: transform 820ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.iris-portal-core {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.iris-portal-cross {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  opacity: 0;
+  transform: scale(0.2) rotate(45deg);
+}
+.iris-portal-cross::before,
+.iris-portal-cross::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  background: linear-gradient(90deg, transparent, #ffffff, transparent);
+}
+.iris-portal-cross::before {
+  width: 34px;
+  height: 1.5px;
+}
+.iris-portal-cross::after {
+  width: 1.5px;
+  height: 34px;
+  background: linear-gradient(180deg, transparent, #ffffff, transparent);
+}
+@keyframes irisCrossLock {
+  0% { opacity: 0; transform: scale(0.25) rotate(45deg); }
+  40% { opacity: 1; transform: scale(1.25) rotate(0deg); }
+  100% { opacity: 0.72; transform: scale(0.9) rotate(0deg); }
+}
+.iris-portal.is-charging .iris-portal-cross {
+  animation: irisCrossLock 240ms cubic-bezier(0.22, 1, 0.36, 1) 460ms forwards;
+}
+.iris-portal.is-opening .iris-portal-cross {
+  opacity: 0;
+  transform: scale(2.8);
+  transition: opacity 160ms ease, transform 220ms ease;
+}
+@keyframes irisLockPulse {
+  0% { transform: scale(1); box-shadow: 0 0 14px 3px rgba(123, 196, 150, 0.7); }
+  45% { transform: scale(1.65); box-shadow: 0 0 34px 10px rgba(255, 255, 255, 0.92), 0 0 46px 14px rgba(123, 196, 150, 0.85); }
+  100% { transform: scale(1.15); box-shadow: 0 0 22px 5px rgba(123, 196, 150, 0.82); }
+}
+.iris-portal-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--accent-done, #7bc496);
+  box-shadow: 0 0 0 0 rgba(123, 196, 150, 0.7);
+  opacity: 0;
+  transform: scale(0.4);
+  transition: opacity 200ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.iris-portal.is-charging .iris-portal-dot {
+  opacity: 1;
+  transform: scale(1);
+  animation: irisLockPulse 260ms ease-out 460ms forwards;
+}
+.iris-portal.is-opening .iris-portal-dot {
+  opacity: 0;
+  transform: scale(3.6);
+}
+
+.iris-portal-particle {
+  position: absolute;
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: #e5b567;
+  box-shadow: 0 0 10px rgba(229, 181, 103, 0.9);
+  opacity: 0;
+}
+.iris-portal.is-charging .iris-portal-particle {
+  animation: irisSuckIn 520ms cubic-bezier(0.4, 0, 1, 1) var(--d, 0ms) forwards;
+}
+@keyframes irisSuckIn {
+  0% { transform: rotate(var(--a)) translateX(152px) scale(1.1); opacity: 0; }
+  30% { opacity: 0.95; }
+  100% { transform: rotate(var(--a)) translateX(16px) scale(0.3); opacity: 0; }
+}
 .launch-matrix {
   display: grid;
   grid-template-columns: repeat(16, minmax(0, 1fr));
@@ -2272,15 +2588,93 @@ body.wb-open .app-shell { height: 100dvh; }
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* 接力式方案 2（iris-relay）：孔内透光 → 冲击波圆形破框 + 纯 GPU 1.32x 镜头推进 + 工具栏错峰入位 */
+@keyframes irisPortalReveal {
+  0% { clip-path: circle(0px at calc(50% - 26px) 50%); }
+  16% { clip-path: circle(64px at calc(50% - 26px) 50%); }
+  100% { clip-path: circle(120% at calc(50% - 26px) 50%); }
+}
+@keyframes irisPhotoRush {
+  0% {
+    opacity: 0.62;
+    transform: scale(1.32) translateZ(0);
+  }
+  20% {
+    opacity: 0.96;
+    transform: scale(1.18) translateZ(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateZ(0);
+  }
+}
+@keyframes irisRailIn {
+  from { opacity: 0; transform: translateX(-16px) translateZ(0); }
+  to { opacity: 1; transform: translateX(0) translateZ(0); }
+}
+@keyframes irisHeadIn {
+  from { opacity: 0; transform: translateY(-12px) translateZ(0); }
+  to { opacity: 1; transform: translateY(0) translateZ(0); }
+}
+@keyframes irisBottomIn {
+  from { opacity: 0; transform: translateY(16px) translateZ(0); }
+  to { opacity: 1; transform: translateY(0) translateZ(0); }
+}
+.workbench.is-iris-entering {
+  animation: irisPortalReveal 720ms cubic-bezier(0.18, 1, 0.32, 1) forwards;
+}
+.workbench.is-iris-entering #wb-img-b {
+  animation: irisPhotoRush 780ms cubic-bezier(0.14, 1, 0.28, 1) forwards;
+  will-change: transform, opacity;
+}
+.app-rail.is-iris-entering {
+  opacity: 0;
+  animation: irisRailIn 360ms cubic-bezier(0.22, 1, 0.36, 1) 400ms forwards;
+  will-change: transform, opacity;
+}
+.workbench.is-iris-entering .wb-head {
+  opacity: 0;
+  animation: irisHeadIn 360ms cubic-bezier(0.22, 1, 0.36, 1) 400ms forwards;
+  will-change: transform, opacity;
+}
+.workbench.is-iris-entering .wb-caption,
+.workbench.is-iris-entering .wb-foot,
+.workbench.is-iris-entering .wb-strip-wrap {
+  opacity: 0;
+  animation: irisBottomIn 360ms cubic-bezier(0.22, 1, 0.36, 1) 420ms forwards;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .m-cell.is-indeterminate,
   .workbench.is-entering #wb-img-b,
   .workbench.is-entering .wb-strip,
-  .workbench.is-entering .wb-foot {
+  .workbench.is-entering .wb-foot,
+  .workbench.is-iris-entering,
+  .workbench.is-iris-entering #wb-img-b,
+  .workbench.is-iris-entering .wb-head,
+  .workbench.is-iris-entering .wb-caption,
+  .workbench.is-iris-entering .wb-foot,
+  .workbench.is-iris-entering .wb-strip-wrap,
+  .app-rail.is-iris-entering,
+  .iris-portal.is-charging .iris-portal-stage,
+  .iris-portal.is-charging .iris-portal-cross,
+  .iris-portal.is-charging .iris-portal-dot,
+  .iris-portal.is-charging .iris-portal-particle,
+  .iris-portal.is-opening .iris-portal-stage,
+  .iris-portal.is-opening .iris-portal-shockwave,
+  .iris-portal.is-opening .iris-portal-shockwave-echo,
+  .iris-portal.is-opening .iris-portal-flash {
     animation: none !important;
+    clip-path: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
-  .launch-view.is-exiting {
+  .launch-view.is-exiting,
+  .launch-view.is-converging .launch-container {
     transform: none;
+    filter: none;
   }
 }
 .progress-detail {

@@ -19,6 +19,8 @@ const SIGNAL_LABELS = {
 };
 const SHORTCUT_STORAGE_KEY = "cull.shortcuts.v1";
 const THEME_STORAGE_KEY = "cull:theme";
+const LAUNCH_TRANSITION_STORAGE_KEY = "cull:launch-transition";
+const DEFAULT_LAUNCH_TRANSITION = "iris-relay"; // "iris-relay"（接力光圈破框） | "matrix"（纯点阵显影）
 const DEFAULT_SHORTCUTS = { drop: "c", lock: "a", star: "s" };
 const RESERVED_SHORTCUT_KEYS = new Set([
   "arrowleft", "arrowright", "arrowup", "arrowdown",
@@ -57,6 +59,31 @@ function loadTheme() {
     return "dark";
   }
 }
+
+function loadLaunchTransition() {
+  try {
+    const stored = window.localStorage.getItem(LAUNCH_TRANSITION_STORAGE_KEY);
+    return stored === "matrix" || stored === "iris-relay" ? stored : DEFAULT_LAUNCH_TRANSITION;
+  } catch {
+    return DEFAULT_LAUNCH_TRANSITION;
+  }
+}
+
+function applyLaunchTransition(mode, persist = false) {
+  const next = mode === "matrix" ? "matrix" : "iris-relay";
+  document.body.dataset.launchTransition = next;
+  if (persist) {
+    try {
+      window.localStorage.setItem(LAUNCH_TRANSITION_STORAGE_KEY, next);
+    } catch {
+      // 隐私模式等禁用存储时静默回退到内存态
+    }
+  }
+  return next;
+}
+
+window.__cullSetLaunchTransition = (mode) => applyLaunchTransition(mode, true);
+applyLaunchTransition(loadLaunchTransition(), false);
 
 function applyTheme(theme, persist = false) {
   const next = theme === "light" ? "light" : "dark";
@@ -527,12 +554,41 @@ function setLaunchStep(activeStep) {
   }
 }
 
+function resetIrisPortal() {
+  const portal = el("iris-portal");
+  if (!portal) return;
+  portal.classList.remove("is-charging", "is-opening");
+  portal.hidden = true;
+}
+
+function waitImageReady(img, timeoutMs = 160) {
+  if (!img || !img.src || (img.complete && img.naturalWidth > 0)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    if (typeof img.decode === "function") {
+      img.decode().then(finish, finish);
+    } else {
+      img.addEventListener("load", finish, { once: true });
+      img.addEventListener("error", finish, { once: true });
+    }
+  });
+}
+
 function setLaunchBusy(busy, folder = "") {
   state.launchBusy = busy;
   el("launch-form-panel").hidden = busy;
   const panel = el("launch-progress-panel");
   panel.hidden = !busy;
-  el("launch-view")?.classList.remove("is-exiting");
+  el("launch-view")?.classList.remove("is-exiting", "is-converging");
   if (stopLaunchProgress) {
     stopLaunchProgress();
     stopLaunchProgress = null;
@@ -650,6 +706,8 @@ async function fetchWorkspace() {
 
 async function openLaunchView() {
   setLaunchError("");
+  showStatus("");
+  resetIrisPortal();
   setLaunchBusy(false);
   setActiveView("launch");
   await fetchWorkspace();
@@ -730,13 +788,15 @@ async function openWorkspace(folder) {
       stopLaunchProgress = null;
     }
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const transitionMode = loadLaunchTransition();
+    const useIrisRelay = !reduced && transitionMode === "iris-relay";
     const elapsed = performance.now() - startedAt;
     if (!reduced && elapsed < 900) {
       await sweepMatrixToComplete(
         el("launch-matrix"),
         el("launch-progress-detail"),
         el("launch-progress-pct"),
-        550
+        useIrisRelay ? 420 : 550
       );
     }
     setLaunchStep(3);
@@ -767,20 +827,65 @@ async function openWorkspace(folder) {
     showStatus("");
     showBatchBar();
     await refresh();
-    if (!reduced) {
-      el("launch-view")?.classList.add("is-exiting");
-      await new Promise((r) => setTimeout(r, 260));
-    }
-    setActiveView("review");
-    record("session_start");
-    setLaunchBusy(false);
+
     const wb = el("workbench");
-    if (wb && !reduced) {
-      wb.classList.add("is-entering");
-      setTimeout(() => wb.classList.remove("is-entering"), 560);
+    const rail = el("app-rail");
+    if (useIrisRelay) {
+      // 第 2 棒：清场收束 + 双环反向校准 + 极限“咔哒”锁紧 + 屏息真空（同时预解码主图）
+      const portal = el("iris-portal");
+      el("launch-view")?.classList.add("is-converging");
+      if (portal) {
+        portal.classList.remove("is-charging", "is-opening");
+        portal.hidden = false;
+        void portal.offsetWidth;
+        portal.classList.add("is-charging");
+      }
+      await Promise.all([
+        new Promise((r) => setTimeout(r, 740)),
+        waitImageReady(el("wb-img-b"), 680),
+      ]);
+
+      // 第 3 & 4 棒：孔内透光 → 双重冲击波撕开黑幕 + 1.36x 镜头推进合焦 + 480ms 后工具栏入位
+      setActiveView("review");
+      record("session_start");
+      setLaunchBusy(false);
+      if (wb) {
+        wb.classList.remove("is-entering", "is-iris-entering");
+        void wb.offsetWidth;
+        wb.classList.add("is-iris-entering");
+      }
+      if (rail) {
+        rail.classList.remove("is-iris-entering");
+        void rail.offsetWidth;
+        rail.classList.add("is-iris-entering");
+      }
+      if (portal) {
+        portal.classList.remove("is-charging");
+        portal.classList.add("is-opening");
+      }
+      setTimeout(() => resetIrisPortal(), 960);
+      setTimeout(() => {
+        wb?.classList.remove("is-iris-entering");
+        rail?.classList.remove("is-iris-entering");
+      }, 1100);
+      wb?.focus({ preventScroll: true });
+    } else {
+      // 保留方案 1（matrix）：引导页淡出 + 看片页显影入场
+      if (!reduced) {
+        el("launch-view")?.classList.add("is-exiting");
+        await new Promise((r) => setTimeout(r, 260));
+      }
+      setActiveView("review");
+      record("session_start");
+      setLaunchBusy(false);
+      if (wb && !reduced) {
+        wb.classList.add("is-entering");
+        setTimeout(() => wb.classList.remove("is-entering"), 560);
+      }
+      wb?.focus({ preventScroll: true });
     }
-    wb.focus({ preventScroll: true });
   } catch (error) {
+    resetIrisPortal();
     setLaunchBusy(false);
     setLaunchError(error.message || "无法打开该文件夹，请检查路径是否存在");
     el("launch-folder-input").focus();

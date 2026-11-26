@@ -840,6 +840,7 @@ def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
         expect(page.locator("#launch-view")).to_be_visible()
         expect(page.locator("#app-rail")).to_be_hidden()
         expect(page.locator("#workbench")).to_be_hidden()
+        assert page.evaluate("document.body.dataset.launchTransition") == "iris-relay"
 
         # 启动页右上角切换暗黑 / 日光模式
         page.locator("#launch-theme-toggle").click()
@@ -861,6 +862,7 @@ def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
         expect(page.locator("#launch-view")).to_be_hidden()
         expect(page.locator("#app-rail")).to_be_visible()
         expect(page.locator("#wb-img-b")).to_be_visible()
+        expect(page.locator("#iris-portal")).to_be_hidden()
 
         # 暗房按 ? 唤出快捷键轻浮层，Esc 关闭
         page.keyboard.press("?")
@@ -875,6 +877,18 @@ def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
         expect(page.locator("#launch-recent")).to_be_visible()
         expect(page.locator("#launch-recent-list .launch-recent-item")).to_have_count(1)
 
+        # 切换到保留的方案 1（matrix）后点击最近打开，验证两套过场均可正常进入暗房
+        assert page.evaluate("window.__cullSetLaunchTransition('matrix')") == "matrix"
+        assert page.evaluate("document.body.dataset.launchTransition") == "matrix"
+        with page.expect_response(lambda r: r.url.endswith("/api/workspace/open") and r.ok):
+            page.locator("#launch-recent-list .launch-recent-item").first.click()
+        expect(page.locator("#launch-view")).to_be_hidden()
+        expect(page.locator("#workbench")).to_be_visible()
+        expect(page.locator("#iris-portal")).to_be_hidden()
+
+        # 恢复默认接力方案，再验证返回按钮
+        page.locator("#rail-brand-btn").click()
+        assert page.evaluate("window.__cullSetLaunchTransition('iris-relay')") == "iris-relay"
         page.locator("#launch-back").click()
         expect(page.locator("#launch-view")).to_be_hidden()
         expect(page.locator("#workbench")).to_be_visible()
