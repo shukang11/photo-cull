@@ -91,8 +91,10 @@ def test_excluded_kinds_are_counted_and_do_not_touch_the_index(
         cull(["scan", str(folder), "--db", str(tmp_path / "db.sqlite"), "--format", "json"])
     )
 
-    assert payload["data"]["excluded"] == {"videos": 2, "png": 1, "raw": 1, "sidecars": 1}
-    assert len(payload["data"]["photos"]) == 1
+    assert payload["data"]["excluded"] == {"videos": 0, "png": 1, "raw": 1, "sidecars": 1}
+    assert len(payload["data"]["photos"]) == 3
+    kinds = {Path(p["path"]).name: p["media_kind"] for p in payload["data"]["photos"]}
+    assert kinds == {"keep.jpg": "photo", "clip.mov": "video", "clip.MP4": "video"}
     assert payload["data"]["skipped"] == []
 
 
@@ -138,7 +140,7 @@ def test_scan_records_the_run_for_the_review_header(
             "SELECT folder, photos, skipped, videos FROM scan_run ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
-    assert row == (str(folder.resolve()), 1, 0, 1)
+    assert row == (str(folder.resolve()), 2, 0, 0)
 
 
 def _metadata_extracted(db: Path) -> list[int]:

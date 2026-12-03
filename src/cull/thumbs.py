@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from cull import imaging
+from cull import imaging, video
 
 _FULL = "full"
 
@@ -18,10 +18,15 @@ _FULL = "full"
 class ThumbnailCache:
     """``root/<哈希前两位>/<哈希>.jpg``。``get`` 返回 None 表示这张图解不出。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, video_backend: video.VideoBackend | None = None
+    ) -> None:
         self._root = root
+        self._video_backend = video_backend
 
-    def get(self, photo_id: int, path: Path, size: int) -> bytes | None:
+    def get(
+        self, photo_id: int, path: Path, size: int, *, media_kind: str = "photo"
+    ) -> bytes | None:
         try:
             stat = path.stat()
         except OSError:
@@ -29,10 +34,15 @@ class ThumbnailCache:
         target = self._target(path, stat.st_mtime_ns, stat.st_size, size)
         if target.is_file():
             return target.read_bytes()
-        try:
-            payload = imaging.render_thumb(path, size)
-        except (imaging.UnreadableImageError, OSError):
-            return None
+        if media_kind == "video":
+            payload = video.render_poster(path, size, backend=self._video_backend)
+            if payload is None:
+                return None
+        else:
+            try:
+                payload = imaging.render_thumb(path, size)
+            except (imaging.UnreadableImageError, OSError):
+                return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         return payload

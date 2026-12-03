@@ -139,7 +139,7 @@ def run(
     with store.connect(database) as db:
         photos = db.execute(
             "SELECT id, path, size, mtime_ns, indexed_at FROM photo"
-            " WHERE missing_at IS NULL ORDER BY id"
+            " WHERE missing_at IS NULL AND media_kind = 'photo' ORDER BY id"
         ).fetchall()
         total = len(photos)
         for done, (photo_id, path, size, mtime_ns, indexed_at) in enumerate(photos, start=1):

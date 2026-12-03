@@ -94,8 +94,12 @@ def test_orphans_keep_the_old_disclosure_and_still_index_as_photos(
 
     data = _scan(cull, folder, db)
 
-    assert data["excluded"] == {"videos": 1, "png": 0, "raw": 0, "sidecars": 1}
-    assert _names(data) == ["IMG_0001.JPG", "IMG_E9999.JPG"], "没有原图的修饰版仍是一张主图"
+    assert data["excluded"] == {"videos": 0, "png": 0, "raw": 0, "sidecars": 1}
+    assert _names(data) == [
+        "IMG_0001.JPG",
+        "IMG_7777.MOV",
+        "IMG_E9999.JPG",
+    ], "独立视频入主表，没有原图的修饰版仍是一张主图"
     assert _companions(db) == []
 
 
@@ -182,9 +186,17 @@ def test_missing_host_cascades_and_discloses_unbound_companions(
     data = _scan(cull, folder, db)
 
     assert data["missing"] == [str(removed.resolve())]
-    assert _names(data) == ["IMG_5678.JPG", "IMG_E1234.JPG"], "修饰版退回主图，照片不丢"
-    assert data["excluded"] == {"videos": 1, "png": 0, "raw": 0, "sidecars": 1}
-    assert all(value is not None for value in _missing(db).values()), "主图离盘必须级联软标"
+    assert _names(data) == [
+        "IMG_1234.MOV",
+        "IMG_5678.JPG",
+        "IMG_E1234.JPG",
+    ], "原图消失后，原 Live Photo .MOV 退回独立视频、修饰版退回主图，均不丢失"
+    assert data["excluded"] == {"videos": 0, "png": 0, "raw": 0, "sidecars": 0}
+    missing_map = _missing(db)
+    assert missing_map["IMG_1234.MOV"] is not None
+    assert missing_map["IMG_E1234.JPG"] is not None
+    # IMG_1234.AAE 同名重新绑定到退回主表的独立视频 IMG_1234.MOV
+    assert missing_map["IMG_1234.AAE"] is None
 
 
 def test_report_discloses_active_companions_by_kind(

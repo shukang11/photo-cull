@@ -387,7 +387,7 @@ def embed_library(
     with store.connect(db_path.resolve()) as db:
         rows = db.execute(
             "SELECT id, path, size, mtime_ns, indexed_at"
-            " FROM photo WHERE missing_at IS NULL ORDER BY id"
+            " FROM photo WHERE missing_at IS NULL AND media_kind = 'photo' ORDER BY id"
         ).fetchall()
         existing = {
             int(row[0]): (int(row[1]), str(row[2]))

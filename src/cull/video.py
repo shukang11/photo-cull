@@ -1,0 +1,469 @@
+"""视频元数据探测、封面抽帧与按需 H.264 兼容转码缓存。
+
+设计纪律：
+* 不 import ``sqlite3``、``cull.store``、``fastapi``，只知道路径、字节与 ``TakenAt``。
+* 可选依赖 ``imageio_ffmpeg`` 延迟导入：未安装 ``video`` 扩展时只报告不可用并优雅降级。
+* 所有外部 ffmpeg 子进程藏在 ``VideoBackend`` 协议后：单测注入假实现，零真实 ffmpeg（P0）。
+* 绝不调用 ``unlink`` / ``remove`` / ``rmtree``（P2 静态护栏）：转码写 ``.part.mp4`` 后原子替换。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import re
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Final, Protocol
+
+from cull.cluster import TakenAt
+
+VIDEO_SUFFIXES: Final = frozenset({".mov", ".mp4", ".m4v"})
+VIDEO_MIME_TYPES: Final[dict[str, str]] = {
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+}
+LONG_VIDEO_THRESHOLD_MS: Final = 60_000
+INSTALL_VIDEO_CMD: Final = "uv sync --extra video"
+
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([a-zA-Z0-9_+-]+)(.*)")
+_DIM_RE = re.compile(r"(?:^|[\s,])(\d{2,5})x(\d{2,5})(?:[\s,\[]|$)")
+_ROTATE_RE = re.compile(r"(?:rotate\s*:\s*(-?\d+)|rotation of\s+(-?\d+(?:\.\d+)?))")
+_CREATION_TIME_RE = re.compile(r"creation_time\s*:\s*([0-9T:\-+Z.]+)")
+_MAKE_RE = re.compile(r"(?:com\.apple\.quicktime\.make|^\s*make)\s*:\s*(.+)", re.IGNORECASE)
+_MODEL_RE = re.compile(r"(?:com\.apple\.quicktime\.model|^\s*model)\s*:\s*(.+)", re.IGNORECASE)
+
+
+class VideoUnavailableError(RuntimeError):
+    """未安装 ``video`` 可选扩展（``imageio-ffmpeg``）。"""
+
+
+class UnreadableVideoError(ValueError):
+    """视频文件损坏或无法被解码。"""
+
+    def __init__(self, reason: str, detail: str | None = None) -> None:
+        super().__init__(detail or reason)
+        self.reason = reason
+
+
+class TranscodeCancelledError(RuntimeError):
+    """按需兼容转码已被调用方取消。"""
+
+
+@dataclass(frozen=True)
+class VideoMeta:
+    """从视频容器读出的元数据事实；缺失字段一律为 ``None``。"""
+
+    width: int | None
+    height: int | None
+    duration_ms: int | None
+    codec: str | None
+    device: str | None = None
+    taken: TakenAt | None = None
+
+
+class VideoBackend(Protocol):
+    """视频能力协议：单测可注入假实现，零 ffmpeg 子进程跑全量测试（P0）。"""
+
+    def is_available(self) -> bool: ...
+
+    def probe(self, path: Path) -> VideoMeta: ...
+
+    def extract_poster(self, path: Path, size: int) -> bytes: ...
+
+    def transcode_h264(
+        self,
+        source: Path,
+        dest: Path,
+        *,
+        duration_ms: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None: ...
+
+
+def media_type_for(path: Path) -> str:
+    """按视频后缀返回 MIME 类型，未知后缀回退 ``video/mp4``。"""
+    return VIDEO_MIME_TYPES.get(path.suffix.lower(), "video/mp4")
+
+
+def _ffmpeg_executable() -> str:
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+    except ImportError as exc:
+        msg = f"未安装视频扩展，请运行：{INSTALL_VIDEO_CMD}"
+        raise VideoUnavailableError(msg) from exc
+    try:
+        exe = str(imageio_ffmpeg.get_ffmpeg_exe())
+    except RuntimeError as exc:
+        msg = f"无法定位 ffmpeg 二进制，请重新运行：{INSTALL_VIDEO_CMD}"
+        raise VideoUnavailableError(msg) from exc
+    return exe
+
+
+def _parse_creation_time(raw: str) -> TakenAt | None:
+    text = raw.strip()
+    if not text:
+        return None
+    offset: str | None = None
+    normalized = text
+    if normalized.endswith("Z"):
+        offset = "+00:00"
+        normalized = normalized[:-1]
+    else:
+        tz_match = re.search(r"([+-]\d{2}):?(\d{2})$", normalized)
+        if tz_match:
+            offset = f"{tz_match.group(1)}:{tz_match.group(2)}"
+            normalized = normalized[: tz_match.start()]
+    subsec: str | None = None
+    subsec_known = False
+    if "." in normalized:
+        main_part, frac = normalized.split(".", 1)
+        digits = "".join(ch for ch in frac if ch.isdigit())
+        if digits:
+            subsec = digits[:6]
+            subsec_known = True
+        normalized = main_part
+    try:
+        local = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return TakenAt(
+        local=local.replace(tzinfo=None),
+        offset=offset,
+        subsec=subsec,
+        subsec_known=subsec_known,
+    )
+
+
+def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
+    """解析 ``ffmpeg -hide_banner -i <file>`` 的 stderr 输出。"""
+    duration_ms: int | None = None
+    dur_match = _DURATION_RE.search(stderr)
+    if dur_match:
+        hours = int(dur_match.group(1))
+        minutes = int(dur_match.group(2))
+        seconds = float(dur_match.group(3))
+        duration_ms = round((hours * 3600 + minutes * 60 + seconds) * 1000)
+
+    codec: str | None = None
+    width: int | None = None
+    height: int | None = None
+    stream_match = _VIDEO_STREAM_RE.search(stderr)
+    if stream_match:
+        codec = stream_match.group(1).lower()
+        dim_match = _DIM_RE.search(stream_match.group(2))
+        if dim_match:
+            width = int(dim_match.group(1))
+            height = int(dim_match.group(2))
+
+    if duration_ms is None and codec is None:
+        raise UnreadableVideoError("corrupt-video", "无法解析视频流信息")
+
+    rot_match = _ROTATE_RE.search(stderr)
+    if rot_match and width is not None and height is not None:
+        angle_raw = rot_match.group(1) or rot_match.group(2)
+        if angle_raw is not None:
+            angle = abs(round(float(angle_raw))) % 360
+            if angle in {90, 270}:
+                width, height = height, width
+
+    taken: TakenAt | None = None
+    creation_match = _CREATION_TIME_RE.search(stderr)
+    if creation_match:
+        taken = _parse_creation_time(creation_match.group(1))
+
+    make: str | None = None
+    model: str | None = None
+    for line in stderr.splitlines():
+        if make is None:
+            m_make = _MAKE_RE.search(line)
+            if m_make:
+                make = m_make.group(1).strip()
+        if model is None:
+            m_model = _MODEL_RE.search(line)
+            if m_model:
+                model = m_model.group(1).strip()
+    device: str | None = None
+    if make or model:
+        device = f"{make or ''}|{model or ''}|"
+
+    return VideoMeta(
+        width=width,
+        height=height,
+        duration_ms=duration_ms,
+        codec=codec,
+        device=device,
+        taken=taken,
+    )
+
+
+def _scale_filter_for_transcode(duration_ms: int | None) -> str:
+    """超过 60 秒的长视频短边上限 720p；短视频保持原分辨率并确保偶数宽高。"""
+    if duration_ms is not None and duration_ms > LONG_VIDEO_THRESHOLD_MS:
+        return "scale='if(gt(iw,ih),-2,min(iw,720))':'if(gt(iw,ih),min(ih,720),-2)'"
+    return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+class FfmpegVideoBackend:
+    """基于 ``imageio-ffmpeg`` 静态二进制的默认视频后端。"""
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("imageio_ffmpeg") is not None
+
+    def probe(self, path: Path) -> VideoMeta:
+        exe = _ffmpeg_executable()
+        try:
+            completed = subprocess.run(
+                [exe, "-hide_banner", "-i", str(path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise UnreadableVideoError("corrupt-video", str(exc)) from exc
+        return parse_ffmpeg_probe(completed.stderr)
+
+    def extract_poster(self, path: Path, size: int) -> bytes:
+        exe = _ffmpeg_executable()
+        vf = f"scale='if(gt(iw,ih),min(iw,{size}),-2)':'if(gt(iw,ih),-2,min(ih,{size}))'"
+        for seek in ("0.1", "0"):
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                seek,
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-vf",
+                vf,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "3",
+                "pipe:1",
+            ]
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise UnreadableVideoError("corrupt-video", str(exc)) from exc
+            if completed.returncode == 0 and completed.stdout.startswith(b"\xff\xd8"):
+                return completed.stdout
+        raise UnreadableVideoError("corrupt-video", "无法抽取视频封面帧")
+
+    def transcode_h264(
+        self,
+        source: Path,
+        dest: Path,
+        *,
+        duration_ms: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        exe = _ffmpeg_executable()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(".part.mp4")
+        vf = _scale_filter_for_transcode(duration_ms)
+
+        attempts: list[list[str]] = []
+        if sys.platform == "darwin":
+            attempts.append(["-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p"])
+        attempts.append(
+            ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
+        )
+
+        last_err = "转码失败"
+        for video_args in attempts:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TranscodeCancelledError("转码已取消")
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(source),
+                "-vf",
+                vf,
+                *video_args,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                "-f",
+                "mp4",
+                str(part),
+            ]
+            rc, err_text = _run_transcode_process(
+                cmd,
+                duration_ms=duration_ms,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            if rc == 0 and part.is_file() and part.stat().st_size > 0:
+                part.replace(dest)
+                if on_progress is not None and duration_ms is not None and duration_ms > 0:
+                    on_progress(duration_ms, duration_ms)
+                return
+            if err_text:
+                last_err = err_text
+        raise UnreadableVideoError("transcode-failed", last_err)
+
+
+def _run_transcode_process(
+    cmd: list[str],
+    *,
+    duration_ms: int | None,
+    on_progress: Callable[[int, int], None] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                proc.wait(timeout=5)
+                raise TranscodeCancelledError("转码已取消")
+            if on_progress is not None and duration_ms and line.startswith("out_time_us="):
+                raw_us = line.partition("=")[2].strip()
+                if raw_us.isdigit():
+                    done_ms = min(duration_ms, int(raw_us) // 1000)
+                    on_progress(done_ms, duration_ms)
+        _, stderr = proc.communicate(timeout=30)
+        return proc.returncode, stderr.strip()
+    except TranscodeCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        proc.kill()
+        proc.wait()
+        return 1, str(exc)
+
+
+class VideoTranscodeCache:
+    """按内容指纹幂等缓存兼容 H.264 MP4：``root/<哈希前两位>/<哈希>.mp4``。
+
+    不提供删除缓存文件的方法（严守 P2 AST 零删除规则）。
+    """
+
+    def __init__(self, root: Path, *, backend: VideoBackend | None = None) -> None:
+        self._root = root
+        self._backend: VideoBackend = FfmpegVideoBackend() if backend is None else backend
+        self._guard = threading.Lock()
+        self._key_locks: dict[str, threading.Lock] = {}
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def backend(self) -> VideoBackend:
+        return self._backend
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def target_for(self, source: Path, mtime_ns: int, size_on_disk: int) -> Path:
+        raw_key = f"{source}|{mtime_ns}|{size_on_disk}|h264-v1".encode()
+        digest = hashlib.sha256(raw_key).hexdigest()
+        return self._root / digest[:2] / f"{digest}.mp4"
+
+    def get_or_transcode(
+        self,
+        source: Path,
+        *,
+        duration_ms: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        stat = source.stat()
+        target = self.target_for(source, stat.st_mtime_ns, stat.st_size)
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        if not self._backend.is_available():
+            msg = f"未安装视频扩展，无法进行兼容转码，请运行：{INSTALL_VIDEO_CMD}"
+            raise VideoUnavailableError(msg)
+        lock = self._lock_for(str(target))
+        with lock:
+            if target.is_file() and target.stat().st_size > 0:
+                return target
+            self._backend.transcode_h264(
+                source,
+                target,
+                duration_ms=duration_ms,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+        return target
+
+
+_DEFAULT_BACKEND = FfmpegVideoBackend()
+
+
+def default_backend() -> VideoBackend:
+    return _DEFAULT_BACKEND
+
+
+def is_available(backend: VideoBackend | None = None) -> bool:
+    active = _DEFAULT_BACKEND if backend is None else backend
+    return active.is_available()
+
+
+def probe_meta(path: Path, *, backend: VideoBackend | None = None) -> VideoMeta | None:
+    """探测视频元数据；未安装扩展返回 ``None``，损坏视频抛出 ``UnreadableVideoError``。"""
+    active = _DEFAULT_BACKEND if backend is None else backend
+    if not active.is_available():
+        return None
+    return active.probe(path)
+
+
+def render_poster(
+    path: Path, size: int, *, backend: VideoBackend | None = None
+) -> bytes | None:
+    """抽取视频封面帧 JPEG；未安装扩展或视频损坏返回 ``None``。"""
+    active = _DEFAULT_BACKEND if backend is None else backend
+    if not active.is_available():
+        return None
+    try:
+        return active.extract_poster(path, size)
+    except (VideoUnavailableError, UnreadableVideoError, OSError):
+        return None

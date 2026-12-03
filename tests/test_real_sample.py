@@ -67,7 +67,7 @@ def test_excluded_kinds_are_counted(real_db: Path) -> None:
     report = index.scan_folder(REAL, real_db)
 
     assert report.excluded.as_payload() == {
-        "videos": 3,
+        "videos": 0,
         "png": 2,
         "raw": 5,
         "sidecars": 0,
@@ -137,8 +137,8 @@ def test_dji_has_no_timezone_and_never_pretends_utc(real_db: Path) -> None:
 def test_every_photo_is_in_exactly_one_cluster(real_db: Path) -> None:
     state = store.session_state(real_db)
 
-    assert state.total == 64
-    assert sum(entry.summary.size for entry in state.groups) == 64
+    assert state.total == 67
+    assert sum(entry.summary.size for entry in state.groups) == 67
 
 
 def test_real_sample_feedback_report(
@@ -156,9 +156,9 @@ def test_real_sample_feedback_report(
             result = cull(["report", "--db", str(real_db), "--format", "json"])
             assert result.exit_code == 0
             data = json_payload(result)["data"]
-            assert data["clusters"] == 30 and data["flagged_mismerge"] == expected
-            assert data["mismerge_rate"] == expected / 30
-            assert data["conditions"]["photos"] == 64 and data["conditions"]["window_s"] == 10
+            assert data["clusters"] == 33 and data["flagged_mismerge"] == expected
+            assert data["mismerge_rate"] == expected / 33
+            assert data["conditions"]["photos"] == 67 and data["conditions"]["window_s"] == 10
             if evidence:
                 output = Path(evidence)
                 output.mkdir(parents=True, exist_ok=True)

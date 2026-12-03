@@ -164,6 +164,21 @@ def install_vision_extra() -> tuple[bool, str]:
     return True, "本地视觉推理引擎安装完成"
 
 
+def install_video_extra() -> tuple[bool, str]:
+    """尝试通过 uv 安装 video 可选依赖（imageio-ffmpeg）。"""
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        return False, "未检测到 uv，请手动安装：uv sync --extra video"
+    completed = subprocess.run(
+        [uv_bin, "sync", "--extra", "video"],
+        check=False,
+    )
+    importlib.invalidate_caches()
+    if completed.returncode != 0:
+        return False, "自动安装未成功，可稍后手动运行：uv sync --extra video"
+    return True, "视频支持组件安装完成"
+
+
 def _ask_line(prompt: str, stdin: TextIO, stdout: TextIO) -> str:
     stdout.write(prompt)
     stdout.flush()

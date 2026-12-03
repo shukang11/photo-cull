@@ -84,11 +84,12 @@ def _subsec_microseconds(subsec: str | None) -> int:
 
 @dataclass(frozen=True)
 class PhotoFact:
-    """切簇只需要这三个事实；路径、尺寸、哈希都不在词汇里。"""
+    """切簇只需要这四个事实；路径、尺寸、哈希都不在词汇里。"""
 
     id: int
     device_key: DeviceKey
     taken: TakenAt | None
+    media_kind: Literal["photo", "video"] = "photo"
 
 
 @dataclass(frozen=True)
@@ -196,17 +197,22 @@ def group_photos_hybrid(
     else:
         pool = sorted(fact_list, key=lambda item: item.id)
 
+    # L1 pHash 与 L2b 视觉聚类仅作用于静态照片；独立视频跳过视觉聚类直接落回单元素簇。
+    photo_pool = [fact for fact in pool if fact.media_kind == "photo"]
+    video_pool = [fact for fact in pool if fact.media_kind == "video"]
+
     # A 阶段：pHash 近似副本
     dup_clusters, remaining = _cluster_phash(
-        pool, phashes or {}, threshold=config.phash_threshold, max_size=max_size
+        photo_pool, phashes or {}, threshold=config.phash_threshold, max_size=max_size
     )
 
     # B 阶段：视觉向量质心约束聚类
-    vis_clusters, leftovers = _cluster_visual(
+    vis_clusters, photo_leftovers = _cluster_visual(
         remaining, embeddings or {}, threshold=config.visual_threshold, max_size=max_size
     )
 
-    # 仍未成组的照片退回单张簇
+    # 仍未成组的照片与独立视频退回单张簇
+    leftovers = [*photo_leftovers, *video_pool]
     singles = [
         Cluster(reason="no-time" if fact.taken is None else "time-window", members=(fact,))
         for fact in sorted(leftovers, key=lambda item: item.id)

@@ -1,7 +1,7 @@
 [project]
 name = "cull"
 version = "0.1.0"
-description = "给一个装满照片的文件夹，把同一时刻拍的与明显重复的照片归组，并替你做可撤销的技术性淘汰"
+description = "Local-first photo culling tool: group bursts, flag blur and exposure issues, and review fast from your keyboard without deleting originals."
 requires-python = ">=3.12"
 # 运行时依赖不再是零：pillow + pillow-heif 打开 HEIC（真实库 85% 是 HEIC），
 # fastapi / uvicorn / jinja2 起本地审查页（只绑 127.0.0.1）。CV/ML 依赖（嵌入、
@@ -18,6 +18,9 @@ dependencies = [
 vision = [
     "numpy>=2.0",
     "onnxruntime>=1.20",
+]
+video = [
+    "imageio-ffmpeg>=0.5",
 ]
 
 [project.scripts]

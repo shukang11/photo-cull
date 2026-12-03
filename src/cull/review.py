@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, PackageLoader, select_autoescape
 from pydantic import BaseModel, ConfigDict, Field
@@ -41,8 +41,10 @@ from cull import (
     scores,
     store,
     trials,
+    video,
 )
 from cull.thumbs import ThumbnailCache
+from cull.video import VideoTranscodeCache
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -173,11 +175,17 @@ class _WorkspaceState:
     database: Path | None
     cache: ThumbnailCache | None
     root_folder: Path | None
+    video_cache: VideoTranscodeCache | None = None
 
     def require_loaded(self) -> tuple[Path, ThumbnailCache]:
         if self.database is None or self.cache is None:
             raise HTTPException(status_code=409, detail="未选择图库")
         return self.database, self.cache
+
+    def require_video_cache(self) -> tuple[Path, VideoTranscodeCache]:
+        if self.database is None or self.video_cache is None:
+            raise HTTPException(status_code=409, detail="未选择图库")
+        return self.database, self.video_cache
 
 
 def _session_stats(session: store.SessionState) -> tuple[int, int, int, int]:
@@ -341,6 +349,42 @@ def _stream_file(path: Path, *, start: int, length: int) -> Iterator[bytes]:
             yield chunk
 
 
+def _serve_range_stream(path: Path, request: Request, *, media_type: str) -> Response:
+    """最小单段 Range 流：支持 200 / 206 / 416，供 ``/live`` 与 ``/video`` 共用。"""
+    total = path.stat().st_size
+    range_header = request.headers.get("range")
+    if range_header is None:
+        start, end = 0, total - 1
+        status = 200
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(total),
+        }
+    else:
+        parsed = _parse_single_range(range_header, total)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{total}",
+                },
+            )
+        start, end = parsed
+        status = 206
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Range": f"bytes {start}-{end}/{total}",
+            "Content-Length": str(end - start + 1),
+        }
+    return StreamingResponse(
+        _stream_file(path, start=start, length=max(end - start + 1, 0)),
+        status_code=status,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
 class _ProgressTracker:
     """一个应用一份的内存进度快照；写入在锁内，读取返回副本。"""
 
@@ -404,6 +448,8 @@ def create_app(
     *,
     calibrate: bool = False,
     recent_file: Path | None = None,
+    video_backend: video.VideoBackend | None = None,
+    video_cache_root: Path | None = None,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
 
@@ -412,20 +458,32 @@ def create_app(
     给标定用的量具，不是给人日常用的功能（作者 2026-11-20），要开就显式 ``--calibrate``。
     """
     model_setup_lock = threading.Lock()
+    video_setup_lock = threading.Lock()
     progress = _ProgressTracker()
+    active_video_backend = (
+        video.default_backend() if video_backend is None else video_backend
+    )
     if db_path is not None:
         resolved_db = db_path.resolve()
         resolved_thumbs = (
             thumbs_root if thumbs_root is not None else resolved_db.parent / "thumbs"
         )
+        resolved_video_cache = (
+            video_cache_root
+            if video_cache_root is not None
+            else resolved_db.parent / "video_cache"
+        )
         root_folder = resolved_db.parent.parent if resolved_db.parent.name == ".cull" else None
         workspace = _WorkspaceState(
             database=resolved_db,
-            cache=ThumbnailCache(resolved_thumbs),
+            cache=ThumbnailCache(resolved_thumbs, video_backend=active_video_backend),
             root_folder=root_folder,
+            video_cache=VideoTranscodeCache(resolved_video_cache, backend=active_video_backend),
         )
     else:
-        workspace = _WorkspaceState(database=None, cache=None, root_folder=None)
+        workspace = _WorkspaceState(
+            database=None, cache=None, root_folder=None, video_cache=None
+        )
 
     recent_path = DEFAULT_RECENT_FILE if recent_file is None else recent_file
     templates = Environment(
@@ -453,6 +511,7 @@ def create_app(
             "folder": None if workspace.root_folder is None else str(workspace.root_folder),
             "db_path": None if workspace.database is None else str(workspace.database),
             "can_pick_folder": sys.platform in {"darwin", "win32"},
+            "video_available": active_video_backend.is_available(),
             "recent": _list_recent(recent_path),
         }
 
@@ -591,6 +650,54 @@ def create_app(
             progress.finish()
             model_setup_lock.release()
 
+    @app.post("/api/video/setup", response_model=None)
+    def setup_video_support() -> Response | dict[str, object]:
+        """用户主动点击后，按需安装 video 扩展（imageio-ffmpeg）。"""
+        if not video_setup_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="正在准备视频支持组件，请稍候")
+        progress.begin("video-setup", "install", "安装视频支持组件", "正在安装视频支持组件")
+        try:
+            if active_video_backend.is_available():
+                return {
+                    "ok": True,
+                    "video_available": True,
+                    "command": video.INSTALL_VIDEO_CMD,
+                    "message": "视频支持组件已就绪",
+                }
+            ok, msg = config.install_video_extra()
+            if not ok:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "ok": False,
+                        "video_available": False,
+                        "detail": msg,
+                        "error": msg,
+                        "command": video.INSTALL_VIDEO_CMD,
+                    },
+                )
+            if not active_video_backend.is_available():
+                restart_msg = "组件已安装但当前进程尚未加载，请重启 Cull 后重试"
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "ok": False,
+                        "video_available": False,
+                        "detail": restart_msg,
+                        "error": restart_msg,
+                        "command": video.INSTALL_VIDEO_CMD,
+                    },
+                )
+            return {
+                "ok": True,
+                "video_available": True,
+                "command": video.INSTALL_VIDEO_CMD,
+                "message": msg,
+            }
+        finally:
+            progress.finish()
+            video_setup_lock.release()
+
     @app.post("/api/workspace/open", response_model=None)
     def workspace_open(request: OpenWorkspaceRequest) -> dict[str, object]:
         raw = request.folder.strip()
@@ -609,7 +716,10 @@ def create_app(
         progress.begin("workspace-open", "scan", "扫描照片", "正在扫描照片")
         try:
             scan_report = index.scan_folder(
-                root, target_db, on_progress=progress.on_progress
+                root,
+                target_db,
+                on_progress=progress.on_progress,
+                video_backend=active_video_backend,
             )
             progress.stage("rate", "检测清晰度与曝光", "正在检测清晰度与曝光")
             scores.run(target_db, on_progress=progress.on_progress)
@@ -631,7 +741,10 @@ def create_app(
             )
 
             workspace.database = target_db
-            workspace.cache = ThumbnailCache(target_thumbs)
+            workspace.cache = ThumbnailCache(target_thumbs, video_backend=active_video_backend)
+            workspace.video_cache = VideoTranscodeCache(
+                target_db.parent / "video_cache", backend=active_video_backend
+            )
             workspace.root_folder = root
 
             live_session = store.session_state(target_db)
@@ -651,6 +764,7 @@ def create_app(
     def session() -> dict[str, object]:
         database, _ = workspace.require_loaded()
         payload = store.session_state(database).as_payload()
+        payload["video_available"] = active_video_backend.is_available()
         clustering = payload.get("clustering")
         if isinstance(clustering, dict):
             clustering["models"] = [m.as_payload() for m in embed.list_models()]
@@ -776,45 +890,48 @@ def create_app(
             raise HTTPException(status_code=404, detail="这张图解不出原图")
         return Response(content=payload, media_type="image/jpeg")
 
+    def _resolve_compat_video(
+        source: Path,
+        video_cache: VideoTranscodeCache,
+        *,
+        duration_ms: int | None = None,
+    ) -> Path:
+        try:
+            return video_cache.get_or_transcode(source, duration_ms=duration_ms)
+        except video.VideoUnavailableError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except video.UnreadableVideoError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except video.TranscodeCancelledError as exc:
+            raise HTTPException(status_code=499, detail=str(exc)) from exc
+
     @app.get("/live/{photo_id}")
-    def live(photo_id: int, request: Request) -> Response:
-        """Live Photo 的最小单段 Range 流：Safari 的 ``<video>`` 只认 206。"""
-        database, _ = workspace.require_loaded()
+    def live(photo_id: int, request: Request, compat: bool = False) -> Response:
+        """Live Photo 的最小单段 Range 流；``?compat=1`` 按需转码为 H.264 MP4。"""
+        database, video_cache = workspace.require_video_cache()
         with store.connect(database) as db:
             path = store.live_photo_path(db, photo_id)
         if path is None or not path.is_file():
             raise HTTPException(status_code=404, detail="这张照片没有可播放的 Live Photo")
-        total = path.stat().st_size
-        range_header = request.headers.get("range")
-        if range_header is None:
-            start, end = 0, total - 1
-            status = 200
-            headers = {
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(total),
-            }
-        else:
-            parsed = _parse_single_range(range_header, total)
-            if parsed is None:
-                return Response(
-                    status_code=416,
-                    headers={
-                        "Accept-Ranges": "bytes",
-                        "Content-Range": f"bytes */{total}",
-                    },
-                )
-            start, end = parsed
-            status = 206
-            headers = {
-                "Accept-Ranges": "bytes",
-                "Content-Range": f"bytes {start}-{end}/{total}",
-                "Content-Length": str(end - start + 1),
-            }
-        return StreamingResponse(
-            _stream_file(path, start=start, length=max(end - start + 1, 0)),
-            status_code=status,
-            media_type="video/quicktime",
-            headers=headers,
+        if compat:
+            transcoded = _resolve_compat_video(path, video_cache)
+            return _serve_range_stream(transcoded, request, media_type="video/mp4")
+        return _serve_range_stream(path, request, media_type="video/quicktime")
+
+    @app.get("/video/{photo_id}")
+    def video_stream(photo_id: int, request: Request, compat: bool = False) -> Response:
+        """独立视频的单段 Range 流；``?compat=1`` 按需转码为 H.264 MP4。"""
+        database, video_cache = workspace.require_video_cache()
+        info = store.photo_file_info(database, photo_id)
+        if info is None or info.media_kind != "video" or not info.path.is_file():
+            raise HTTPException(status_code=404, detail="库里没有可播放的视频")
+        if compat:
+            transcoded = _resolve_compat_video(
+                info.path, video_cache, duration_ms=info.duration_ms
+            )
+            return _serve_range_stream(transcoded, request, media_type="video/mp4")
+        return _serve_range_stream(
+            info.path, request, media_type=video.media_type_for(info.path)
         )
 
     @app.post("/api/decisions/batch", response_model=None)
@@ -919,10 +1036,10 @@ def create_app(
         database, cache = workspace.require_loaded()
         if size not in THUMB_SIZES:
             raise HTTPException(status_code=422, detail=f"size 只能是 {THUMB_SIZES}")
-        path = store.photo_path(database, photo_id)
-        if path is None:
+        info = store.photo_file_info(database, photo_id)
+        if info is None:
             raise HTTPException(status_code=404, detail="库里没有这张照片")
-        payload = cache.get(photo_id, path, size)
+        payload = cache.get(photo_id, info.path, size, media_kind=info.media_kind)
         if payload is None:
             raise HTTPException(status_code=404, detail="这张图解不出缩略图")
         return Response(content=payload, media_type="image/jpeg")

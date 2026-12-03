@@ -1094,3 +1094,132 @@ def test_overview_endpoint_handles_empty_library(tmp_path: Path) -> None:
         assert core["bytes"]["releasable"] == 0
         assert core["by_day"] == []
         assert data["facets"] == []
+
+
+# ------------------------------------------------------- 视频流、兼容转码、总览 facet 与一键安装
+
+
+def test_video_routes_stream_range_compat_poster_overview_and_setup(
+    library: LibraryManifest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import config as cull_config
+    from test_video import _FAKE_JPEG, _FAKE_MP4, FakeVideoBackend
+
+    folder = tmp_path / "video-http"
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1001.JPG").write_bytes(frame)
+    (folder / "IMG_1001.MOV").write_bytes(_LIVE_BYTES)
+    video_bytes = b"0123456789" * 100
+    (folder / "clip.mp4").write_bytes(video_bytes)
+
+    backend = FakeVideoBackend(available=True)
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+
+    app = create_app(db, tmp_path / "thumbs", video_backend=backend)
+    with TestClient(app) as tc:
+        ws = tc.get("/api/workspace").json()
+        assert ws["video_available"] is True
+
+        sess = tc.get("/api/session").json()
+        assert sess["video_available"] is True
+        all_items = [p for g in sess["groups"] for p in g["photos"]]
+        photo_item = next(p for p in all_items if p["media_kind"] == "photo")
+        video_item = next(p for p in all_items if p["media_kind"] == "video")
+        assert photo_item["duration_ms"] is None
+        assert video_item["duration_ms"] == 12_500
+
+        # Overview 包含 video facet
+        ov = tc.get("/api/overview").json()
+        video_facets = [f for f in ov["facets"] if f["id"] == "video"]
+        assert video_facets == [
+            {
+                "id": "video",
+                "kind": "media",
+                "label": "视频",
+                "unit": "个",
+                "count": 1,
+                "filter": {"media": "video"},
+            }
+        ]
+
+        vid_id = int(video_item["id"])
+        photo_id = int(photo_item["id"])
+
+        # GET /video/{id} 全量 200 / 单段 Range 206 / 越界 416 / 非视频或不存在 404
+        full_resp = tc.get(f"/video/{vid_id}")
+        assert full_resp.status_code == 200
+        assert full_resp.headers["content-type"] == "video/mp4"
+        assert full_resp.headers["accept-ranges"] == "bytes"
+        assert full_resp.content == video_bytes
+
+        part_resp = tc.get(f"/video/{vid_id}", headers={"Range": "bytes=10-19"})
+        assert part_resp.status_code == 206
+        assert part_resp.headers["content-range"] == f"bytes 10-19/{len(video_bytes)}"
+        assert part_resp.content == video_bytes[10:20]
+
+        assert tc.get(f"/video/{vid_id}", headers={"Range": "bytes=99999-"}).status_code == 416
+        assert tc.get(f"/video/{photo_id}").status_code == 404
+        assert tc.get("/video/99999").status_code == 404
+
+        # GET /video/{id}?compat=1 与 GET /live/{id}?compat=1 走按需转码缓存
+        compat_vid = tc.get(f"/video/{vid_id}?compat=1")
+        assert compat_vid.status_code == 200
+        assert compat_vid.headers["content-type"] == "video/mp4"
+        assert compat_vid.content == _FAKE_MP4
+
+        compat_live = tc.get(f"/live/{photo_id}?compat=1")
+        assert compat_live.status_code == 200
+        assert compat_live.headers["content-type"] == "video/mp4"
+        assert compat_live.content == _FAKE_MP4
+
+        # GET /thumbs/{vid_id} 走封面抽帧
+        thumb_resp = tc.get(f"/thumbs/{vid_id}?size=320")
+        assert thumb_resp.status_code == 200
+        assert thumb_resp.content == _FAKE_JPEG
+
+        # POST /api/video/setup 已就绪直接返回 ok
+        setup_ok = tc.post("/api/video/setup")
+        assert setup_ok.status_code == 200
+        assert setup_ok.json()["ok"] is True
+        assert setup_ok.json()["video_available"] is True
+
+    # 未安装 video 扩展时：?compat=1 返回 501，封面 404，setup 失败返回 503 + 命令提示
+    unavailable = FakeVideoBackend(available=False)
+    app_unavail = create_app(
+        db,
+        tmp_path / "thumbs-unavail",
+        video_backend=unavailable,
+        video_cache_root=tmp_path / "vcache-unavail",
+    )
+    with TestClient(app_unavail) as tc_u:
+        assert tc_u.get("/api/workspace").json()["video_available"] is False
+        assert tc_u.get("/api/session").json()["video_available"] is False
+        assert tc_u.get(f"/video/{vid_id}?compat=1").status_code == 501
+        assert tc_u.get(f"/live/{photo_id}?compat=1").status_code == 501
+        assert tc_u.get(f"/thumbs/{vid_id}?size=320").status_code == 404
+
+        monkeypatch.setattr(
+            cull_config,
+            "install_video_extra",
+            lambda: (False, "未检测到 uv，请手动安装：uv sync --extra video"),
+        )
+        setup_fail = tc_u.post("/api/video/setup")
+        assert setup_fail.status_code == 503
+        fail_body = setup_fail.json()
+        assert fail_body["ok"] is False
+        assert fail_body["command"] == "uv sync --extra video"
+        assert "uv sync --extra video" in fail_body["error"]
+
+        # 无视频库时 overview 不含 video facet
+        empty_folder = tmp_path / "photos-only"
+        empty_folder.mkdir()
+        (empty_folder / "only.jpg").write_bytes(frame)
+        db_only = tmp_path / "only.sqlite"
+        index.scan_folder(empty_folder, db_only, video_backend=unavailable)
+        group.rebuild(db_only)
+        with TestClient(create_app(db_only, tmp_path / "t-only")) as tc_only:
+            facets = tc_only.get("/api/overview").json()["facets"]
+            assert not any(f["id"] == "video" for f in facets)

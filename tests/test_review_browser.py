@@ -257,7 +257,8 @@ def test_group_feedback_visible_persistent_and_reversible(calibrated_grid: Any) 
 
 def test_review_preview_arrow_keys_follow_photo_order(grid: Any) -> None:
     expect = pytest.importorskip("playwright.sync_api").expect
-    grid.goto("http://localhost/")
+    grid.goto("http://localhost/#/review")
+    grid.reload()
     stage = grid.locator("#wb-img-b")
     expect(stage).to_be_visible()
     grid.locator("#wb-filter-all").click()
@@ -292,7 +293,7 @@ def test_review_preview_arrow_keys_follow_photo_order(grid: Any) -> None:
 
 def test_review_preview_preserves_strip_and_protects_wrapup(grid: Any) -> None:
     expect = pytest.importorskip("playwright.sync_api").expect
-    grid.goto("http://localhost/")
+    grid.goto("http://localhost/#/review")
     strip = grid.locator("#wb-strip")
     expect(strip.locator(".is-current")).to_be_visible()
     grid.locator("#wb-skip").click()
@@ -592,6 +593,7 @@ def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(
         first_cluster.get_by_role("button", name="标为已看").click()
     expect(first_cluster.get_by_role("button", name="已看 ✓")).to_be_visible()
 
+    grid.goto("http://localhost/#/review")
     grid.reload()
     grid.locator("#wb-img-b").wait_for()
     expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
@@ -664,7 +666,8 @@ def test_review_stable_timeline_auto_advance_and_boundary_hud(grid: Any) -> None
     first_unviewed_photo = str(unviewed[0]["photos"][0]["id"])
     second_unviewed_photo = str(unviewed[1]["photos"][0]["id"])
 
-    grid.goto("http://localhost/")
+    grid.goto("http://localhost/#/review")
+    grid.reload()
     stage = grid.locator("#wb-img-b")
     expect(stage).to_be_visible()
     expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
@@ -793,7 +796,7 @@ def test_theme_toggle_switches_and_persists_across_reload(grid: Any) -> None:
     expect(grid.locator("#theme-toggle-label")).to_have_text("暗黑")
 
     grid.reload()
-    grid.locator("#wb-img-b").wait_for()
+    grid.locator("#theme-toggle").wait_for()
     assert grid.evaluate("document.documentElement.dataset.theme") == "light"
     expect(grid.locator("#theme-toggle-label")).to_have_text("暗黑")
 
@@ -1014,3 +1017,223 @@ def test_workbench_live_photo_badge_fallback_and_zoom(tmp_path: Path) -> None:
         expect(page.locator("#wb-img-b")).to_have_attribute("src", "/full/1")
         context.close()
         browser.close()
+
+
+def test_video_overview_facet_album_filter_grid_preview_and_darkroom(tmp_path: Path) -> None:
+    """独立视频：总览入口、相册筛选、网格预览开关、暗房播放与兼容回退。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from PIL import Image
+
+    photos = tmp_path / "mixed-album"
+    photos.mkdir()
+    Image.new("RGB", (64, 64), (30, 100, 180)).save(photos / "IMG_0001.jpg", "JPEG")
+    (photos / "CLIP_0002.mp4").write_bytes(b"not-a-real-mp4-stream")
+    db = tmp_path / "mixed.sqlite"
+    index.scan_folder(photos, db)
+    group.rebuild(db)
+
+    compat_requests: list[str] = []
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1024, "height": 640})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "compat=1" in req.url:
+                compat_requests.append(req.url)
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/overview")
+        page.locator("#ov-facets-card").wait_for()
+
+        # 总览页视频 facet 点击直达 #/album?media=video
+        video_facet = page.locator("#ov-facets-grid .ov-facet-card", has_text="视频")
+        expect(video_facet).to_be_visible()
+        video_facet.click()
+        expect(page.locator("#grid-view")).to_be_visible()
+        assert "media=video" in page.url
+        expect(page.locator("#album-active-filters")).to_contain_text("仅看视频")
+        expect(page.locator("#timeline .photo.is-video")).to_have_count(1)
+        expect(page.locator("#timeline .photo")).to_have_count(1)
+        expect(page.locator("#timeline .photo.is-video .photo-video-badge")).to_be_visible()
+
+        # 网格预览模式开关持久化到 localStorage
+        preview_select = page.locator("#grid-video-preview-mode")
+        expect(preview_select).to_have_value("viewport")
+        preview_select.select_option("hover")
+        assert page.evaluate("localStorage.getItem('cull:grid-video-preview')") == "hover"
+        page.reload()
+        page.locator("#grid-view").wait_for()
+        expect(page.locator("#grid-video-preview-mode")).to_have_value("hover")
+        page.locator("#grid-video-preview-mode").select_option("viewport")
+        assert page.evaluate("localStorage.getItem('cull:grid-video-preview')") == "viewport"
+
+        # 点击视频进入暗房
+        page.locator("#timeline .photo.is-video .photo-open").click()
+        expect(page.locator("#wb-video")).to_be_visible()
+        expect(page.locator("#wb-video-controls")).to_be_visible()
+        expect(page.locator("#wb-video-badge")).to_contain_text("VIDEO")
+        expect(page.locator("#wb-100")).to_be_disabled()
+
+        # 海报帧 404 时底部胶片带缩略图自动切为视频占位符
+        strip_video = page.locator("#wb-strip .strip-item.is-video")
+        expect(strip_video).to_be_visible()
+        expect(strip_video.locator("img")).to_be_hidden()
+        expect(strip_video.locator(".strip-video-placeholder")).to_be_visible()
+
+        # 假流解码失败应自动尝试 ?compat=1 并展示优雅降级提示
+        expect(page.locator("#wb-video-fallback")).to_be_visible()
+        assert any("/video/" in u and "compat=1" in u for u in compat_requests)
+
+        # M 键切换静音并持久化
+        mute_btn = page.locator("#wb-video-mute")
+        expect(mute_btn).to_have_attribute("aria-pressed", "true")
+        page.keyboard.press("m")
+        expect(mute_btn).to_have_attribute("aria-pressed", "false")
+        assert page.evaluate("localStorage.getItem('cull:media-muted')") == "0"
+        page.keyboard.press("m")
+        expect(mute_btn).to_have_attribute("aria-pressed", "true")
+
+        # Space 播放/暂停不离开当前视频，←/→ 仍可切到另一条媒体
+        current_id = page.locator("#wb-video").get_attribute("data-photo")
+        page.keyboard.press(" ")
+        expect(page.locator("#wb-video")).to_have_attribute("data-photo", current_id)
+        page.keyboard.press("ArrowLeft")
+        if page.locator("#wb-img-b").is_hidden():
+            page.keyboard.press("ArrowRight")
+        expect(page.locator("#wb-img-b")).to_be_visible()
+
+        context.close()
+        browser.close()
+
+
+def test_live_photo_sound_hover_hold_and_compat_fallback(tmp_path: Path) -> None:
+    """Live Photo：M 静音开关持久化、悬停与按住预览松开恢复静态帧、失败自动尝试 ?compat=1。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from PIL import Image
+
+    photos = tmp_path / "live-enhanced"
+    photos.mkdir()
+    Image.new("RGB", (64, 64), (80, 140, 210)).save(photos / "IMG_3001.jpg", "JPEG")
+    (photos / "IMG_3001.MOV").write_bytes(b"fake-hevc-live-bytes")
+    db = tmp_path / "live-enhanced.sqlite"
+    index.scan_folder(photos, db)
+    group.rebuild(db)
+
+    compat_requests: list[str] = []
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 900, "height": 540})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "/live/" in req.url and "compat=1" in req.url:
+                compat_requests.append(req.url)
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/")
+        page.locator("#wb-live-badge").wait_for()
+        expect(page.locator("#wb-live-mute")).to_be_visible()
+        expect(page.locator("#wb-live-mute")).to_have_attribute("aria-pressed", "true")
+
+        # 失败后自动请求 /live/1?compat=1 并回落静态图
+        expect(page.locator("#wb-live-fallback")).to_be_visible()
+        assert any("/live/1" in u and "compat=1" in u for u in compat_requests)
+
+        # M 键切换 Live Photo 声音偏好并持久化
+        page.keyboard.press("m")
+        expect(page.locator("#wb-live-mute")).to_have_attribute("aria-pressed", "false")
+        assert page.evaluate("localStorage.getItem('cull:media-muted')") == "0"
+        page.locator("#wb-live-mute").click()
+        expect(page.locator("#wb-live-mute")).to_have_attribute("aria-pressed", "true")
+        assert page.evaluate("localStorage.getItem('cull:media-muted')") == "1"
+
+        # 模拟可播放状态，验证按住与桌面悬停触发动态视频、松开/移出恢复静态帧
+        page.evaluate("""() => {
+          const v = document.getElementById('wb-live-video');
+          v.dataset.failed = '';
+          v.play = () => Promise.resolve();
+          v.pause = () => {};
+        }""")
+        frame = page.locator("#wb-frame")
+        frame.dispatch_event("pointerdown", {"button": 0, "pointerType": "mouse"})
+        expect(page.locator("#wb-live-video")).to_be_visible()
+        frame.dispatch_event("pointerup", {"button": 0, "pointerType": "mouse"})
+        expect(page.locator("#wb-live-video")).to_be_hidden()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+
+        frame.dispatch_event("pointerenter", {"pointerType": "mouse"})
+        page.wait_for_timeout(320)
+        expect(page.locator("#wb-live-video")).to_be_visible()
+        frame.dispatch_event("pointerleave", {"pointerType": "mouse"})
+        expect(page.locator("#wb-live-video")).to_be_hidden()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+
+        context.close()
+        browser.close()
+
+
+def test_library_video_support_card_and_setup_fallback(grid: Any) -> None:
+    """图库页展示视频支持状态卡，未启用时点击一键启用失败可回落展示 uv sync --extra video。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+
+    session_data = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    session_data["video_available"] = False
+
+    def mock_session(route: Any) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(session_data),
+        )
+
+    def mock_setup(route: Any) -> None:
+        route.fulfill(
+            status=503,
+            content_type="application/json",
+            body=json.dumps({
+                "ok": False,
+                "video_available": False,
+                "detail": "模拟离线环境无法安装",
+                "error": "模拟离线环境无法安装",
+                "command": "uv sync --extra video",
+            }),
+        )
+
+    grid.route("**/api/session", mock_session)
+    grid.route("**/api/video/setup", mock_setup)
+    grid.reload()
+    grid.locator("#nav-library").wait_for()
+    grid.locator("#nav-library").click()
+    expect(grid.locator("#video-support-card")).to_be_visible()
+    expect(grid.locator("#btn-setup-video")).to_be_visible()
+    grid.locator("#btn-setup-video").click()
+    expect(grid.locator("#video-setup-fallback")).to_be_visible()
+    expect(grid.locator("#video-setup-cmd")).to_contain_text("uv sync --extra video")
+    expect(grid.locator("#video-setup-status")).to_contain_text("模拟离线环境无法安装")
+    grid.unroute("**/api/video/setup")
+    grid.unroute("**/api/session")

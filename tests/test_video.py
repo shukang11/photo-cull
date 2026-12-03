@@ -1,0 +1,366 @@
+"""普通视频支持、伴生绑定、混合分组、兼容转码缓存与安全隔离单测（零真实 ffmpeg）。"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from cull import cluster, decisions, embed, group, index, quarantine, scores, thumbs, video
+from cull.cluster import PhotoFact, TakenAt
+from fixtures.make_library import LibraryManifest
+
+_FAKE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+_FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\xab" * 128
+
+
+class FakeVideoBackend:
+    """测试专用视频后端：完全离线、零子进程、可统计调用次数与模拟失败/取消。"""
+
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        meta_by_name: dict[str, video.VideoMeta] | None = None,
+        corrupt_names: set[str] | None = None,
+    ) -> None:
+        self.available = available
+        self.meta_by_name = meta_by_name or {}
+        self.corrupt_names = corrupt_names or set()
+        self.probe_calls: list[str] = []
+        self.poster_calls: list[tuple[str, int]] = []
+        self.transcode_calls: list[tuple[str, int | None]] = []
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def probe(self, path: Path) -> video.VideoMeta:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        self.probe_calls.append(path.name)
+        if path.name in self.corrupt_names:
+            raise video.UnreadableVideoError("corrupt-video", "bad stream")
+        if path.name in self.meta_by_name:
+            return self.meta_by_name[path.name]
+        return video.VideoMeta(
+            width=1920,
+            height=1080,
+            duration_ms=12_500,
+            codec="hevc",
+            device="Apple|iPhone 15 Pro|",
+            taken=TakenAt(local=datetime(2026, 3, 3, 9, 15, 0), offset="+08:00"),
+        )
+
+    def extract_poster(self, path: Path, size: int) -> bytes:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        self.poster_calls.append((path.name, size))
+        if path.name in self.corrupt_names:
+            raise video.UnreadableVideoError("corrupt-video")
+        return _FAKE_JPEG
+
+    def transcode_h264(
+        self,
+        source: Path,
+        dest: Path,
+        *,
+        duration_ms: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        if cancel_event is not None and cancel_event.is_set():
+            raise video.TranscodeCancelledError("cancelled")
+        self.transcode_calls.append((source.name, duration_ms))
+        if source.name in self.corrupt_names:
+            raise video.UnreadableVideoError("transcode-failed")
+        if on_progress is not None and duration_ms:
+            on_progress(duration_ms // 2, duration_ms)
+            on_progress(duration_ms, duration_ms)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(".part.mp4")
+        part.write_bytes(_FAKE_MP4)
+        part.replace(dest)
+
+
+class _DummyEmbedder:
+    kind = "dummy/1"
+    dim = 4
+
+    def encode_batch(self, images: Sequence[Image.Image]) -> list[tuple[float, ...]]:
+        return [(1.0, 0.0, 0.0, 0.0) for _ in images]
+
+
+def _frame(library: LibraryManifest) -> bytes:
+    return library.by_group("scene-01")[0].path.read_bytes()
+
+
+def test_parse_ffmpeg_probe_handles_metadata_rotation_and_errors() -> None:
+    stderr = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'IMG_1001.MOV':
+      Metadata:
+        creation_time   : 2026-03-03T09:15:00.250000Z
+        com.apple.quicktime.make: Apple
+        com.apple.quicktime.model: iPhone 15 Pro
+      Duration: 00:01:05.50, start: 0.000000, bitrate: 14000 kb/s
+      Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le, 1920x1080, 30 fps
+        Side data:
+          displaymatrix: rotation of -90.00 degrees
+    """
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.duration_ms == 65_500
+    assert meta.codec == "hevc"
+    assert (meta.width, meta.height) == (1080, 1920), "90 度旋转应互换宽高"
+    assert meta.device == "Apple|iPhone 15 Pro|"
+    assert meta.taken is not None
+    assert meta.taken.local == datetime(2026, 3, 3, 9, 15, 0)
+    assert meta.taken.offset == "+00:00"
+    assert meta.taken.subsec == "250000"
+    assert meta.taken.subsec_known is True
+
+    with pytest.raises(video.UnreadableVideoError):
+        video.parse_ffmpeg_probe("Invalid data found when processing input")
+
+
+def test_scale_filter_caps_long_videos_at_720p() -> None:
+    short_vf = video._scale_filter_for_transcode(30_000)
+    long_vf = video._scale_filter_for_transcode(90_000)
+    assert "720" not in short_vf
+    assert "720" in long_vf
+
+
+def test_scan_separates_live_photo_from_standalone_video_and_binds_video_companions(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder = tmp_path / "mixed"
+    folder.mkdir()
+    (folder / "IMG_1000.JPG").write_bytes(_frame(library))
+    (folder / "IMG_1000.MOV").write_bytes(b"live-motion-bytes")
+    (folder / "IMG_2000.MOV").write_bytes(b"standalone-video-bytes")
+    (folder / "IMG_E2000.MOV").write_bytes(b"edited-video-bytes")
+    (folder / "IMG_2000.AAE").write_bytes(b"<?xml version='1.0'?>")
+    (folder / "clip.mp4").write_bytes(b"mp4-bytes")
+
+    backend = FakeVideoBackend()
+    db = tmp_path / "cull.sqlite"
+    report = index.scan_folder(folder, db, video_backend=backend)
+
+    assert report.exit_code == 0
+    assert report.excluded.videos == 0
+    by_name = {Path(p.path).name: p for p in report.photos}
+    assert set(by_name) == {"IMG_1000.JPG", "IMG_2000.MOV", "clip.mp4"}
+    assert by_name["IMG_1000.JPG"].media_kind == "photo"
+    assert by_name["IMG_2000.MOV"].media_kind == "video"
+    assert by_name["IMG_2000.MOV"].duration_ms == 12_500
+    assert by_name["IMG_2000.MOV"].video_codec == "hevc"
+    assert by_name["clip.mp4"].media_kind == "video"
+
+    with sqlite3.connect(db) as conn:
+        comps = conn.execute(
+            "SELECT c.kind, c.path, p.path FROM companion c JOIN photo p ON p.id = c.photo_id"
+            " ORDER BY c.path"
+        ).fetchall()
+    assert [(k, Path(cp).name, Path(pp).name) for k, cp, pp in comps] == [
+        ("live-photo", "IMG_1000.MOV", "IMG_1000.JPG"),
+        ("edit-record", "IMG_2000.AAE", "IMG_2000.MOV"),
+        ("edited-render", "IMG_E2000.MOV", "IMG_2000.MOV"),
+    ]
+
+    # 二次增量扫描：不重复 probe 也不重复 hash
+    backend.probe_calls.clear()
+    second = index.scan_folder(folder, db, video_backend=backend)
+    assert second.stats.hashed == 0
+    assert second.stats.unchanged == 3
+    assert backend.probe_calls == []
+
+
+def test_scan_degrades_gracefully_without_video_extra_and_enriches_once_available(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "videos-only"
+    folder.mkdir()
+    clip = folder / "trip.mp4"
+    clip.write_bytes(b"video-content")
+    db = tmp_path / "cull.sqlite"
+
+    unavailable = FakeVideoBackend(available=False)
+    first = index.scan_folder(folder, db, video_backend=unavailable)
+    assert first.exit_code == 0
+    assert len(first.photos) == 1
+    assert first.photos[0].media_kind == "video"
+    assert first.photos[0].duration_ms is None
+    assert first.photos[0].taken_local is not None, "无扩展时拍摄时间回退到 mtime"
+
+    # 仍无扩展时重扫：增量复用
+    second = index.scan_folder(folder, db, video_backend=unavailable)
+    assert second.stats.unchanged == 1
+    assert second.stats.hashed == 0
+
+    # 安装扩展后重扫：自动补齐元数据
+    available = FakeVideoBackend(available=True)
+    third = index.scan_folder(folder, db, video_backend=available)
+    assert third.stats.hashed == 1
+    assert third.photos[0].duration_ms == 12_500
+    assert third.photos[0].video_codec == "hevc"
+
+
+def test_corrupt_video_is_skipped_and_returns_partial(tmp_path: Path) -> None:
+    folder = tmp_path / "broken"
+    folder.mkdir()
+    (folder / "broken.mov").write_bytes(b"not-a-valid-mov")
+    db = tmp_path / "cull.sqlite"
+
+    backend = FakeVideoBackend(corrupt_names={"broken.mov"})
+    report = index.scan_folder(folder, db, video_backend=backend)
+
+    assert report.exit_code == index.PARTIAL
+    assert len(report.photos) == 0
+    assert len(report.skipped) == 1
+    assert report.skipped[0].reason == "corrupt-video"
+
+
+def test_rate_and_embed_skip_videos_while_l0_allows_mixed_groups_and_visual_skips_videos(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    folder = tmp_path / "pipeline"
+    folder.mkdir()
+    (folder / "shot.jpg").write_bytes(_frame(library))
+    (folder / "clip.mov").write_bytes(b"video-bytes")
+    db = tmp_path / "cull.sqlite"
+
+    # 让照片与视频同设备同时间窗，验证 L0 允许混组
+    photo_facts = index.scan_folder(folder, db, video_backend=FakeVideoBackend())
+    photo_item = next(p for p in photo_facts.photos if p.media_kind == "photo")
+    backend = FakeVideoBackend(
+        meta_by_name={
+            "clip.mov": video.VideoMeta(
+                width=1920,
+                height=1080,
+                duration_ms=5000,
+                codec="h264",
+                device=photo_item.device_key,
+                taken=TakenAt.from_stored(
+                    photo_item.taken_local,
+                    photo_item.taken_offset,
+                    photo_item.subsec,
+                    photo_item.subsec_known,
+                ),
+            )
+        }
+    )
+    db2 = tmp_path / "cull2.sqlite"
+    index.scan_folder(folder, db2, video_backend=backend)
+
+    rate_report = scores.run(db2)
+    assert rate_report.photos == 1
+    assert rate_report.computed == 1
+
+    embed_report = embed.embed_library(db2, embedder=_DummyEmbedder())
+    assert embed_report.photos == 1
+    assert embed_report.computed == 1
+
+    group_report = group.rebuild(db2, window_s=10, mode="auto")
+    assert group_report.clusters == 1
+    assert group_report.photos == 2
+
+    # 纯函数验证：L1 pHash 与 L2b 视觉聚类跳过视频
+    facts = [
+        PhotoFact(
+            id=1,
+            device_key="cam-a",
+            taken=TakenAt(datetime(2026, 1, 1, 10, 0, 0)),
+            media_kind="photo",
+        ),
+        PhotoFact(
+            id=2,
+            device_key="cam-a",
+            taken=TakenAt(datetime(2026, 1, 1, 10, 5, 0)),
+            media_kind="photo",
+        ),
+        PhotoFact(
+            id=3,
+            device_key="cam-a",
+            taken=TakenAt(datetime(2026, 1, 1, 10, 10, 0)),
+            media_kind="video",
+        ),
+    ]
+    clusters = cluster.group_photos_hybrid(
+        facts,
+        config=cluster.GroupConfig(mode="visual", phash_threshold=8, visual_threshold=0.8),
+        phashes={1: 0, 2: 0, 3: 0},
+        embeddings={1: (1.0, 0.0), 2: (1.0, 0.0), 3: (1.0, 0.0)},
+    )
+    reasons = {tuple(m.id for m in c.members): c.reason for c in clusters}
+    assert reasons[(1, 2)] == "near-duplicate"
+    assert reasons[(3,)] == "time-window"
+
+
+def test_standalone_video_and_companions_quarantine_and_restore_atomically(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "quarantine-video"
+    folder.mkdir()
+    main_vid = folder / "IMG_3000.MOV"
+    edited_vid = folder / "IMG_E3000.MOV"
+    aae = folder / "IMG_3000.AAE"
+    main_vid.write_bytes(b"main-video")
+    edited_vid.write_bytes(b"edited-video")
+    aae.write_bytes(b"<plist/>")
+
+    db = tmp_path / "cull.sqlite"
+    report = index.scan_folder(folder, db, video_backend=FakeVideoBackend())
+    vid_id = report.photos[0].id
+    decisions.record(db, vid_id, decisions.DROP)
+
+    purged = quarantine.purge(db, apply=True)
+    assert purged.moved == 1
+    assert not main_vid.exists()
+    assert not edited_vid.exists()
+    assert not aae.exists()
+
+    assert purged.batch_id is not None
+    restored = quarantine.restore(db, batch_id=purged.batch_id)
+    assert restored.restored == 1
+    assert main_vid.exists()
+    assert edited_vid.exists()
+    assert aae.exists()
+
+
+def test_transcode_cache_idempotency_progress_cancel_and_poster_dispatch(tmp_path: Path) -> None:
+    src = tmp_path / "sample.mov"
+    src.write_bytes(b"raw-hevc-video")
+
+    backend = FakeVideoBackend()
+    cache = video.VideoTranscodeCache(tmp_path / "video_cache", backend=backend)
+
+    # 取消事件生效
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(video.TranscodeCancelledError):
+        cache.get_or_transcode(src, duration_ms=10_000, cancel_event=cancel)
+
+    # 正常转码 + 进度回调 + 二次命中缓存
+    ticks: list[tuple[int, int]] = []
+    out1 = cache.get_or_transcode(
+        src, duration_ms=10_000, on_progress=lambda d, t: ticks.append((d, t))
+    )
+    assert out1.is_file()
+    assert out1.read_bytes() == _FAKE_MP4
+    assert ticks == [(5_000, 10_000), (10_000, 10_000)]
+    assert len(backend.transcode_calls) == 1
+
+    out2 = cache.get_or_transcode(src, duration_ms=10_000)
+    assert out2 == out1
+    assert len(backend.transcode_calls) == 1, "二次请求必须命中磁盘缓存"
+
+    # ThumbnailCache 按 media_kind 分派到 video.render_poster
+    tcache = thumbs.ThumbnailCache(tmp_path / "thumbs", video_backend=backend)
+    poster = tcache.get(1, src, 320, media_kind="video")
+    assert poster == _FAKE_JPEG
+    assert backend.poster_calls == [("sample.mov", 320)]

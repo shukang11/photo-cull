@@ -63,6 +63,17 @@ def test_imaging_does_not_know_about_the_database() -> None:
         assert not any(name.startswith("cull.store") for name in _imports(path))
 
 
+def test_video_does_not_depend_on_database_or_web() -> None:
+    imports = _imports(SRC / "video.py")
+    forbidden = {
+        name
+        for name in imports
+        if name.split(".")[0] in {"sqlite3", "fastapi"}
+        or name.startswith(("cull.store", "cull.review", "cull.web"))
+    }
+    assert not forbidden, f"video.py 不应依赖数据库或 web 层：{sorted(forbidden)}"
+
+
 def test_decisions_reads_lock_state_without_importing_marks() -> None:
     assert not any(name.startswith('cull.marks') for name in _imports(SRC / 'decisions.py'))
 
@@ -94,7 +105,7 @@ def test_review_exposes_exactly_thirty_three_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 35, (
+    assert len(routes) == 37, (
         "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 4 条工作区路由（含移除最近打开）"
         " + 2 条视觉成簇与嵌入路由（group/rebuild、embed）"
         " + 2 条全局配置路由（GET/POST /api/config）"
@@ -102,6 +113,8 @@ def test_review_exposes_exactly_thirty_three_routes() -> None:
         " + 1 条 Live Photo 单段 Range 路由（GET /live/{photo_id}）"
         " + 1 条内存实时进度路由（GET /api/progress）"
         " + 1 条总览统计路由（GET /api/overview）"
+        " + 1 条独立视频单段 Range 与兼容转码路由（GET /video/{photo_id}）"
+        " + 1 条视频支持一键启用路由（POST /api/video/setup）"
     )
 
 

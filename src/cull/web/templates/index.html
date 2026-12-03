@@ -405,9 +405,37 @@
           <figure class="wb-slot" id="wb-slot">
             <div class="wb-frame" id="wb-frame">
               <img id="wb-img-b" alt="" draggable="false" fetchpriority="high">
+              <video id="wb-video" class="wb-video" controls muted loop playsinline preload="metadata" hidden></video>
               <video id="wb-live-video" class="wb-live-video" muted playsinline hidden></video>
-              <button type="button" id="wb-live-badge" class="wb-live-badge" title="重播 Live Photo (V)" hidden>LIVE</button>
+              <div id="wb-live-controls" class="wb-media-controls" hidden>
+                <button type="button" id="wb-live-badge" class="wb-live-badge" title="重播 Live Photo (V) · 悬停或长按画面可预览" hidden>LIVE</button>
+                <button type="button" id="wb-live-mute" class="wb-mute-btn" aria-label="切换声音" aria-pressed="true" title="切换声音 (M)" hidden>
+                  <svg aria-hidden="true"><use id="wb-live-mute-icon" href="#icon-volume-x"/></svg>
+                  <span id="wb-live-mute-label">静音</span>
+                  <kbd class="keycap">M</kbd>
+                </button>
+              </div>
+              <div id="wb-video-controls" class="wb-media-controls" hidden>
+                <span id="wb-video-badge" class="wb-video-badge">VIDEO</span>
+                <button type="button" id="wb-video-play" class="wb-media-pill" aria-label="播放或暂停" title="播放 / 暂停 (Space)">
+                  <span id="wb-video-play-label">暂停</span>
+                  <kbd class="keycap">Space</kbd>
+                </button>
+                <button type="button" id="wb-video-mute" class="wb-mute-btn" aria-label="切换声音" aria-pressed="true" title="切换声音 (M)">
+                  <svg aria-hidden="true"><use id="wb-video-mute-icon" href="#icon-volume-x"/></svg>
+                  <span id="wb-video-mute-label">静音</span>
+                  <kbd class="keycap">M</kbd>
+                </button>
+              </div>
+              <div id="wb-compat-loading" class="wb-compat-loading" role="status" hidden>
+                <span class="wb-compat-spinner" aria-hidden="true"></span>
+                <span>正在准备兼容播放…</span>
+              </div>
               <div id="wb-live-fallback" class="wb-live-fallback" role="status" hidden>当前浏览器不支持 HEVC 动态预览，已切回静态图</div>
+              <div id="wb-video-fallback" class="wb-video-fallback" role="status" hidden>
+                <span id="wb-video-fallback-text"></span>
+                <button type="button" id="wb-video-fallback-setup" class="ghost-btn wb-fallback-btn" hidden>前往图库启用</button>
+              </div>
               <div class="wb-drop-vignette" aria-hidden="true"></div>
             </div>
             <figcaption class="wb-caption">
@@ -485,6 +513,13 @@
             <label class="filter-chip"><input type="checkbox" id="only-undone"> <span>只看未处理</span></label>
             <label class="filter-chip"><input type="checkbox" id="only-starred"> <span>只看星标</span></label>
             <label class="filter-chip" hidden><input type="checkbox" id="only-flagged"> <span>只看有瑕疵</span></label>
+            <label class="filter-chip video-preview-chip" id="grid-video-preview-wrap" title="相册网格中视频卡片的预览方式">
+              <span>视频预览</span>
+              <select id="grid-video-preview-mode" class="grid-video-preview-select" aria-label="相册视频预览方式">
+                <option value="viewport">视口自动静音预览</option>
+                <option value="hover">仅悬停播放</option>
+              </select>
+            </label>
           </div>
         </header>
         <div class="grid-body">
@@ -614,6 +649,37 @@
               <p class="progress-detail tabular" id="clustering-progress-detail"></p>
             </div>
           </div>
+          <div class="lib-card lib-card-wide" id="video-support-card">
+            <div class="shortcut-head">
+              <div>
+                <h2>视频支持（封面抽帧与兼容播放）</h2>
+                <p class="note">用于读取视频时长、生成封面帧，以及在浏览器不支持 HEVC 时按需本地转码兼容播放。</p>
+              </div>
+            </div>
+            <div class="cluster-model-bar" id="video-status-bar">
+              <div class="cluster-model-info">
+                <span class="cluster-status-dot" id="video-status-dot" aria-hidden="true"></span>
+                <p id="video-status-note" class="note cluster-model-note"></p>
+              </div>
+              <div class="cluster-setup-action" id="video-setup-action" hidden>
+                <button type="button" id="btn-setup-video" class="primary">一键启用视频支持</button>
+                <div class="cluster-setup-action" id="video-setup-fallback" hidden>
+                  <code class="cluster-cmd" id="video-setup-cmd">uv sync --extra video</code>
+                  <button type="button" id="btn-copy-video-cmd" class="ghost-btn">复制命令</button>
+                </div>
+              </div>
+            </div>
+            <div class="cluster-settings-grid video-settings-grid">
+              <label class="cluster-field">
+                <span>相册视频网格预览</span>
+                <select id="cfg-grid-video-preview">
+                  <option value="viewport">视口自动静音预览</option>
+                  <option value="hover">仅悬停播放</option>
+                </select>
+              </label>
+            </div>
+            <p id="video-setup-status" class="note" role="status" hidden></p>
+          </div>
           <div class="lib-card lib-card-wide">
             <div class="shortcut-head">
               <h2>快捷键设置</h2>
@@ -633,7 +699,7 @@
                 <button type="button" class="shortcut-key" data-shortcut="star">S</button>
               </div>
             </div>
-            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">Enter</kbd> 100% · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
+            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">Space</kbd> 视频播放/暂停 · <kbd class="keycap">M</kbd> 静音 · <kbd class="keycap">V</kbd> 重播 Live · <kbd class="keycap">Enter</kbd> 100% · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
             <p id="shortcut-note" class="note" role="status" hidden></p>
           </div>
           <div class="lib-card" id="calibrate-card" hidden>
@@ -674,6 +740,9 @@
               <ul>
                 <li><span>展开 / 收起组列表</span><span class="shortcut-modal-keys"><kbd class="keycap">Q</kbd></span></li>
                 <li><span>展开 / 收起照片详情</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd></span></li>
+                <li><span>视频播放 / 暂停</span><span class="shortcut-modal-keys"><kbd class="keycap">Space</kbd></span></li>
+                <li><span>视频 / Live 切换静音</span><span class="shortcut-modal-keys"><kbd class="keycap">M</kbd></span></li>
+                <li><span>重播 Live Photo</span><span class="shortcut-modal-keys"><kbd class="keycap">V</kbd></span></li>
                 <li><span>打开 / 关闭本速查表</span><span class="shortcut-modal-keys"><kbd class="keycap">?</kbd></span></li>
               </ul>
             </div>
@@ -731,6 +800,9 @@
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
     <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
     <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="icon-volume-2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
+    <symbol id="icon-volume-x" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></symbol>
+    <symbol id="icon-film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></symbol>
   </svg>
 
   <script src="/static/app.js"></script>

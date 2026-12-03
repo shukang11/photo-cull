@@ -21,6 +21,8 @@ const SHORTCUT_STORAGE_KEY = "cull.shortcuts.v1";
 const THEME_STORAGE_KEY = "cull:theme";
 const LAUNCH_TRANSITION_STORAGE_KEY = "cull:launch-transition";
 const VISITED_LIBS_STORAGE_KEY = "cull:visited-libs.v1";
+const MEDIA_MUTED_STORAGE_KEY = "cull:media-muted";
+const GRID_VIDEO_PREVIEW_STORAGE_KEY = "cull:grid-video-preview";
 const DEFAULT_LAUNCH_TRANSITION = "iris-relay"; // "iris-relay"（接力光圈破框） | "matrix"（纯点阵显影）
 const VIEW_TO_HASH = {
   overview: "#/overview",
@@ -74,6 +76,72 @@ function loadTheme() {
   } catch {
     return "dark";
   }
+}
+
+function loadMediaMuted() {
+  try {
+    const stored = window.localStorage.getItem(MEDIA_MUTED_STORAGE_KEY);
+    return stored === "0" ? false : true;
+  } catch {
+    return true;
+  }
+}
+
+function saveMediaMuted(muted) {
+  try {
+    window.localStorage.setItem(MEDIA_MUTED_STORAGE_KEY, muted ? "1" : "0");
+  } catch {
+    // 隐私模式等禁用存储时静默回退到内存态
+  }
+}
+
+function loadGridVideoPreviewMode() {
+  try {
+    const stored = window.localStorage.getItem(GRID_VIDEO_PREVIEW_STORAGE_KEY);
+    return stored === "hover" ? "hover" : "viewport";
+  } catch {
+    return "viewport";
+  }
+}
+
+function saveGridVideoPreviewMode(mode) {
+  try {
+    window.localStorage.setItem(GRID_VIDEO_PREVIEW_STORAGE_KEY, mode === "hover" ? "hover" : "viewport");
+  } catch {
+    // 隐私模式等禁用存储时静默回退到内存态
+  }
+}
+
+function isVideoPhoto(photo) {
+  return Boolean(photo && photo.media_kind === "video");
+}
+
+function isVideoAvailable() {
+  if (state.session && typeof state.session.video_available === "boolean") {
+    return state.session.video_available;
+  }
+  if (state.workspace && typeof state.workspace.video_available === "boolean") {
+    return state.workspace.video_available;
+  }
+  return false;
+}
+
+function formatDuration(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) < 0) return "";
+  const num = Number(ms);
+  const totalSec = num > 0 ? Math.max(1, Math.round(num / 1000)) : 0;
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function videoExtLabel(path) {
+  const name = shortName(path || "");
+  const dot = name.lastIndexOf(".");
+  if (dot < 0 || dot === name.length - 1) return "VIDEO";
+  return name.slice(dot + 1).toUpperCase();
 }
 
 function loadLaunchTransition() {
@@ -149,6 +217,14 @@ const state = {
   albumDay: null,
   albumFlag: null,
   albumReason: null,
+  albumMedia: null,
+  mediaMuted: loadMediaMuted(),
+  gridVideoPreview: loadGridVideoPreviewMode(),
+  compatAbort: null,
+  mediaToken: 0,
+  liveHoverTimer: null,
+  liveHolding: false,
+  liveHovering: false,
   diagnostic: false,
   focus: null, // {groupId, index}
   stripInitialized: false,
@@ -293,7 +369,8 @@ function visibleGroups() {
     (!state.onlyFlagged || g.photos.some((p) => p.signals.length > 0)) &&
     (!state.albumDay || groupDay(g) === state.albumDay) &&
     (!state.albumReason || (g.reason === state.albumReason && g.size > 1)) &&
-    (!state.albumFlag || g.photos.some((p) => (p.signals || []).some((s) => s.signal === state.albumFlag))));
+    (!state.albumFlag || g.photos.some((p) => (p.signals || []).some((s) => s.signal === state.albumFlag))) &&
+    (!state.albumMedia || g.photos.some((p) => (p.media_kind || "photo") === state.albumMedia)));
 }
 
 function reviewGroups() {
@@ -381,6 +458,7 @@ function buildHashForView(view) {
   if (state.albumDay) params.set("day", state.albumDay);
   if (state.albumFlag) params.set("flag", state.albumFlag);
   if (state.albumReason) params.set("reason", state.albumReason);
+  if (state.albumMedia) params.set("media", state.albumMedia);
   if (state.onlyUnviewed) params.set("unviewed", "1");
   if (state.onlyUndone) params.set("undone", "1");
   if (state.onlyStarred) params.set("mark", "star");
@@ -392,6 +470,7 @@ function applyAlbumParamsFromHash(params) {
   state.albumDay = params.get("day") || null;
   state.albumFlag = params.get("flag") || null;
   state.albumReason = params.get("reason") || null;
+  state.albumMedia = params.get("media") || null;
   state.onlyUnviewed = params.get("unviewed") === "1";
   state.onlyUndone = params.get("undone") === "1";
   state.onlyStarred = params.get("mark") === "star";
@@ -405,6 +484,7 @@ function openAlbumWithFilter(filter = {}) {
   state.albumDay = filter.day || null;
   state.albumFlag = filter.flag || null;
   state.albumReason = filter.reason || null;
+  state.albumMedia = filter.media || null;
   state.onlyUnviewed = Boolean(filter.unviewed);
   state.onlyUndone = Boolean(filter.undone);
   state.onlyStarred = filter.mark === "star";
@@ -422,6 +502,7 @@ function renderAlbumFilterChips() {
   const chips = [];
   const flagNames = { sharpness: "疑似糊片", highlight_clip: "高光过曝", shadow_clip: "暗部欠曝" };
   const reasonNames = { "near-duplicate": "近似重复", "visual-similar": "画面相似" };
+  const mediaNames = { video: "仅看视频", photo: "仅看照片" };
   if (state.albumDay) {
     chips.push({
       label: state.albumDay === "no-time" ? "未记录日期" : `日期 ${state.albumDay}`,
@@ -438,6 +519,12 @@ function renderAlbumFilterChips() {
     chips.push({
       label: flagNames[state.albumFlag] || state.albumFlag,
       clear: () => { state.albumFlag = null; },
+    });
+  }
+  if (state.albumMedia) {
+    chips.push({
+      label: mediaNames[state.albumMedia] || state.albumMedia,
+      clear: () => { state.albumMedia = null; },
     });
   }
   box.hidden = chips.length === 0;
@@ -595,18 +682,23 @@ function setActiveView(view, options = {}) {
   }
   if (view !== "review") {
     state.zoom = false;
-    stopLiveVideo();
+    stopDarkroomMedia();
+  }
+  if (view !== "grid") {
+    pauseAllGridVideos();
   }
   if (view !== "library") state.listeningShortcut = null;
 
   // 先完成目标视图 DOM 更新，再切换显隐，避免旧列表/旧筛选闪帧
   if (view === "grid") {
+    syncGridVideoPreviewUI();
     renderTimeline();
     renderSidebar();
     updateFocusRing();
   } else if (view === "trash") {
     renderTrashView();
   } else if (view === "library") {
+    renderVideoSupportSettings();
     syncShortcutUI();
   }
 
@@ -1233,6 +1325,59 @@ async function setupVisionModel() {
   }
 }
 
+function renderVideoSupportSettings() {
+  const dotEl = el("video-status-dot");
+  const noteEl = el("video-status-note");
+  const setupEl = el("video-setup-action");
+  const previewSelect = el("cfg-grid-video-preview");
+  if (previewSelect) previewSelect.value = state.gridVideoPreview;
+  if (!noteEl) return;
+  const available = isVideoAvailable();
+  if (available) {
+    noteEl.textContent =
+      "视频支持已就绪（封面抽帧与按需 H.264 兼容播放可用）· 兼容缓存保存在库目录 video_cache/";
+    if (dotEl) dotEl.classList.add("is-ready");
+    if (setupEl) setupEl.hidden = true;
+  } else {
+    noteEl.textContent =
+      "视频支持尚未启用（视频仍可原生播放，但无封面抽帧与 HEVC 兼容转码）· 点击右侧按钮即可启用";
+    if (dotEl) dotEl.classList.remove("is-ready");
+    if (setupEl) setupEl.hidden = false;
+  }
+}
+
+async function setupVideoSupport() {
+  const btn = el("btn-setup-video");
+  const fallbackEl = el("video-setup-fallback");
+  const cmdEl = el("video-setup-cmd");
+  const statusEl = el("video-setup-status");
+  if (!btn || !statusEl) return;
+  btn.disabled = true;
+  btn.textContent = "正在启用视频支持…";
+  if (fallbackEl) fallbackEl.hidden = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在安装视频支持组件（imageio-ffmpeg，仅需一次），请稍候…";
+  try {
+    const res = await api("/api/video/setup", { method: "POST" });
+    if (res && res.ok === false) {
+      const cmd = res.command || "uv sync --extra video";
+      if (cmdEl) cmdEl.textContent = cmd;
+      if (fallbackEl) fallbackEl.hidden = false;
+      statusEl.textContent = `启用未完成：${res.error || "安装失败"}。也可在终端运行右侧命令完成配置。`;
+    } else {
+      await refresh();
+      statusEl.textContent = "视频支持已就绪，封面抽帧与兼容播放现已可用。";
+    }
+  } catch (err) {
+    if (cmdEl) cmdEl.textContent = "uv sync --extra video";
+    if (fallbackEl) fallbackEl.hidden = false;
+    statusEl.textContent = `启用未完成：${err.message}。也可在终端运行右侧命令完成配置。`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "一键启用视频支持";
+  }
+}
+
 async function applyGroupSettings() {
   const btn = el("btn-rebuild-group");
   const statusEl = el("clustering-status");
@@ -1366,6 +1511,7 @@ function renderHeader() {
       (sum, g) => sum + g.photos.filter((p) => p.marks.includes("lock")).length, 0)} 张`;
   }
   renderClusteringSettings();
+  renderVideoSupportSettings();
   syncShortcutUI();
   renderTrashBadge();
   renderAgreement();
@@ -1982,10 +2128,16 @@ function wasViewed(photoId) {
 
 function recordDisplayedPhoto() {
   const image = el("wb-img-b");
+  const video = el("wb-video");
   const photo = focusedPhoto();
   if (!photo || state.activeView !== "review" || document.hidden ||
-      image.dataset.photo !== String(photo.id) || image.currentSrc !== image.src ||
-      !image.complete || !image.naturalWidth || wasViewed(photo.id) || pendingViews.has(photo.id)) return;
+      wasViewed(photo.id) || pendingViews.has(photo.id)) return;
+  if (isVideoPhoto(photo)) {
+    if (!video || video.dataset.photo !== String(photo.id)) return;
+  } else {
+    if (image.dataset.photo !== String(photo.id) || image.currentSrc !== image.src ||
+        !image.complete || !image.naturalWidth) return;
+  }
   pendingViews.add(photo.id);
   viewWrites = viewWrites.then(async () => {
     try {
@@ -2023,7 +2175,87 @@ function reviewOf(groupId) {
 
 // ------------------------------------------------------------------ 照片总览（网格）
 
+const activeGridVideos = new Set();
+
+function startGridVideoPreview(video, photoId) {
+  if (!video || state.activeView !== "grid") return;
+  video.muted = true;
+  video.loop = true;
+  const targetSrc = `/video/${photoId}`;
+  if (video.dataset.src !== targetSrc) {
+    video.dataset.src = targetSrc;
+    video.src = targetSrc;
+  }
+  video.hidden = false;
+  activeGridVideos.add(video);
+  const p = video.play();
+  if (p && typeof p.catch === "function") {
+    p.catch(() => {
+      // 浏览器策略或无法解码时回落封面图，不报错
+      video.hidden = true;
+      activeGridVideos.delete(video);
+    });
+  }
+}
+
+function stopGridVideoPreview(video) {
+  if (!video) return;
+  try {
+    video.pause();
+  } catch {
+    // 忽略暂停异常
+  }
+  video.hidden = true;
+  activeGridVideos.delete(video);
+}
+
+const gridVideoObserver = typeof IntersectionObserver !== "undefined"
+  ? new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const card = entry.target;
+        const video = card.querySelector(".photo-video-preview");
+        if (!video) continue;
+        if (entry.isIntersecting && state.activeView === "grid" && state.gridVideoPreview === "viewport") {
+          startGridVideoPreview(video, card.dataset.photo);
+        } else {
+          stopGridVideoPreview(video);
+        }
+      }
+    },
+    { threshold: 0.25 },
+  )
+  : null;
+
+function pauseAllGridVideos() {
+  for (const video of [...activeGridVideos]) {
+    stopGridVideoPreview(video);
+  }
+  if (gridVideoObserver) gridVideoObserver.disconnect();
+}
+
+function syncGridVideoPreviewUI() {
+  const mode = state.gridVideoPreview;
+  const gridSelect = el("grid-video-preview-mode");
+  const libSelect = el("cfg-grid-video-preview");
+  if (gridSelect) gridSelect.value = mode;
+  if (libSelect) libSelect.value = mode;
+  pauseAllGridVideos();
+  if (state.activeView === "grid" && mode === "viewport" && gridVideoObserver) {
+    for (const card of document.querySelectorAll("#timeline .photo.is-video")) {
+      gridVideoObserver.observe(card);
+    }
+  }
+}
+
+function setGridVideoPreviewMode(mode) {
+  state.gridVideoPreview = mode === "hover" ? "hover" : "viewport";
+  saveGridVideoPreviewMode(state.gridVideoPreview);
+  syncGridVideoPreviewUI();
+}
+
 function renderTimeline() {
+  pauseAllGridVideos();
   clusterEls.clear();
   dayEls.clear();
   const timeline = el("timeline");
@@ -2032,8 +2264,10 @@ function renderTimeline() {
   if (!byDay.size) {
     const empty = document.createElement("p");
     empty.className = "empty";
-    empty.textContent = state.onlyUnviewed || state.onlyUndone || state.onlyStarred || state.onlyFlagged
-      ? "没有符合筛选条件的照片组" : "库里还没有分组：先跑 cull group";
+    empty.textContent =
+      state.onlyUnviewed || state.onlyUndone || state.onlyStarred || state.onlyFlagged ||
+      state.albumDay || state.albumFlag || state.albumReason || state.albumMedia
+        ? "没有符合筛选条件的照片组" : "库里还没有分组：先跑 cull group";
     timeline.append(empty);
     return;
   }
@@ -2124,6 +2358,7 @@ function clusterBlock(group) {
   grid.className = "photos";
   const photos = new Map();
   group.photos.forEach((photo, index) => {
+    if (state.albumMedia && (photo.media_kind || "photo") !== state.albumMedia) return;
     const card = photoCard(group, photo, index);
     photos.set(photo.id, card);
     grid.append(card.card);
@@ -2157,9 +2392,11 @@ function renderPhotoCorners(container, photo) {
 }
 
 function photoCard(group, photo, index) {
+  const isVideo = isVideoPhoto(photo);
   const card = document.createElement("figure");
-  card.className = "photo";
+  card.className = isVideo ? "photo is-video" : "photo";
   card.dataset.photo = photo.id;
+  if (isVideo) card.dataset.mediaKind = "video";
   if (photo.decision === "drop") card.classList.add("dropped");
 
   const image = document.createElement("img");
@@ -2169,9 +2406,62 @@ function photoCard(group, photo, index) {
   const open = document.createElement("button");
   open.className = "photo-open";
   open.type = "button";
-  open.setAttribute("aria-label", `查看照片 ${shortName(photo.path)}`);
+  open.setAttribute("aria-label", `${isVideo ? "查看视频" : "查看照片"} ${shortName(photo.path)}`);
   open.append(image);
   open.addEventListener("click", () => openWorkbench(group, index));
+
+  if (isVideo) {
+    const placeholder = document.createElement("span");
+    placeholder.className = "photo-video-placeholder";
+    placeholder.hidden = true;
+    placeholder.innerHTML =
+      `<svg aria-hidden="true"><use href="#icon-film"/></svg>` +
+      `<span>${videoExtLabel(photo.path)}</span>`;
+    image.addEventListener("error", () => {
+      image.hidden = true;
+      placeholder.hidden = false;
+    });
+
+    const preview = document.createElement("video");
+    preview.className = "photo-video-preview";
+    preview.muted = true;
+    preview.loop = true;
+    preview.playsInline = true;
+    preview.preload = "none";
+    preview.hidden = true;
+    preview.addEventListener("error", () => {
+      stopGridVideoPreview(preview);
+    });
+    open.append(placeholder, preview);
+
+    const badge = document.createElement("span");
+    badge.className = "photo-video-badge";
+    const dur = formatDuration(photo.duration_ms);
+    badge.textContent = dur ? `▶ ${dur}` : "▶ 视频";
+    card.append(badge);
+
+    let hoverTimer = null;
+    card.addEventListener("mouseenter", () => {
+      if (state.gridVideoPreview !== "hover" || state.activeView !== "grid") return;
+      if (hoverTimer) window.clearTimeout(hoverTimer);
+      hoverTimer = window.setTimeout(() => {
+        hoverTimer = null;
+        startGridVideoPreview(preview, photo.id);
+      }, 120);
+    });
+    card.addEventListener("mouseleave", () => {
+      if (hoverTimer) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = null;
+      }
+      if (state.gridVideoPreview === "hover") {
+        stopGridVideoPreview(preview);
+      }
+    });
+    if (gridVideoObserver && state.activeView === "grid" && state.gridVideoPreview === "viewport") {
+      gridVideoObserver.observe(card);
+    }
+  }
 
   const corners = document.createElement("div");
   corners.className = "photo-corners";
@@ -2331,11 +2621,324 @@ function renderWorkbench() {
   el("wb-drop").disabled = !drop && locked;
 }
 
+function syncMediaMuteUI() {
+  const muted = state.mediaMuted;
+  const video = el("wb-video");
+  const live = el("wb-live-video");
+  if (video) video.muted = muted;
+  if (live) live.muted = muted;
+  const iconHref = muted ? "#icon-volume-x" : "#icon-volume-2";
+  const label = muted ? "静音" : "有声";
+  for (const prefix of ["wb-live-mute", "wb-video-mute"]) {
+    const btn = el(prefix);
+    const icon = el(`${prefix}-icon`);
+    const text = el(`${prefix}-label`);
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(muted));
+      btn.title = muted ? "开启声音 (M)" : "静音 (M)";
+    }
+    if (icon) icon.setAttribute("href", iconHref);
+    if (text) text.textContent = label;
+  }
+}
+
+function toggleMediaMute() {
+  state.mediaMuted = !state.mediaMuted;
+  saveMediaMuted(state.mediaMuted);
+  syncMediaMuteUI();
+  showHud(state.mediaMuted ? "已静音" : "已开启声音", state.mediaMuted ? "muted" : "lock");
+}
+
+function syncDarkroomVideoPlayUI() {
+  const video = el("wb-video");
+  const label = el("wb-video-play-label");
+  if (!video || !label) return;
+  label.textContent = video.paused ? "播放" : "暂停";
+}
+
+function toggleDarkroomVideoPlay() {
+  const video = el("wb-video");
+  const photo = focusedPhoto();
+  if (!video || !isVideoPhoto(photo) || video.hidden) return;
+  if (video.paused) {
+    video.play().catch(() => {});
+    showHud("播放", "lock");
+  } else {
+    video.pause();
+    showHud("暂停", "muted");
+  }
+  syncDarkroomVideoPlayUI();
+}
+
+function abortPendingCompat() {
+  if (state.compatAbort) {
+    try {
+      state.compatAbort.abort();
+    } catch {
+      // 忽略已中止异常
+    }
+    state.compatAbort = null;
+  }
+  const loading = el("wb-compat-loading");
+  if (loading) loading.hidden = true;
+}
+
+async function probeAndSwitchCompat(url, token) {
+  abortPendingCompat();
+  const controller = new AbortController();
+  state.compatAbort = controller;
+  const loading = el("wb-compat-loading");
+  if (loading) loading.hidden = false;
+  try {
+    const res = await fetch(url, {
+      headers: { Range: "bytes=0-1" },
+      signal: controller.signal,
+    });
+    if (token !== state.mediaToken) return { aborted: true };
+    if (loading) loading.hidden = true;
+    state.compatAbort = null;
+    return { aborted: false, ok: res.ok, status: res.status };
+  } catch (err) {
+    if (state.compatAbort === controller) {
+      state.compatAbort = null;
+      if (loading) loading.hidden = true;
+    }
+    if (err && err.name === "AbortError") return { aborted: true };
+    if (token !== state.mediaToken) return { aborted: true };
+    return { aborted: false, ok: false, status: 0 };
+  }
+}
+
+function stopDarkroomVideo() {
+  const video = el("wb-video");
+  const controls = el("wb-video-controls");
+  const fallback = el("wb-video-fallback");
+  if (video) {
+    try {
+      video.pause();
+    } catch {
+      // 忽略未就绪视频的 pause 异常
+    }
+    video.hidden = true;
+    if (video.dataset.photo) {
+      video.removeAttribute("src");
+      video.dataset.photo = "";
+      video.dataset.compatTried = "";
+      video.dataset.failed = "";
+      video.load();
+    }
+  }
+  if (controls) controls.hidden = true;
+  if (fallback) fallback.hidden = true;
+}
+
+function clearLiveHoverTimer() {
+  if (state.liveHoverTimer) {
+    window.clearTimeout(state.liveHoverTimer);
+    state.liveHoverTimer = null;
+  }
+}
+
+function stopLiveMotionToStill() {
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  if (!video) return;
+  try {
+    video.pause();
+  } catch {
+    // 忽略暂停异常
+  }
+  video.hidden = true;
+  if (image) image.hidden = false;
+}
+
+function stopLiveVideo() {
+  clearLiveHoverTimer();
+  state.liveHovering = false;
+  state.liveHolding = false;
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const controls = el("wb-live-controls");
+  const badge = el("wb-live-badge");
+  const muteBtn = el("wb-live-mute");
+  const fallback = el("wb-live-fallback");
+  if (!video) return;
+  try {
+    video.pause();
+  } catch {
+    // 忽略未就绪视频的 pause 异常
+  }
+  video.hidden = true;
+  if (image) image.hidden = false;
+  if (controls) controls.hidden = true;
+  if (badge) badge.hidden = true;
+  if (muteBtn) muteBtn.hidden = true;
+  if (fallback) fallback.hidden = true;
+}
+
+function stopDarkroomMedia() {
+  state.mediaToken += 1;
+  abortPendingCompat();
+  stopDarkroomVideo();
+  stopLiveVideo();
+}
+
+function showDarkroomVideoFallback(message, showSetupBtn = false) {
+  const box = el("wb-video-fallback");
+  const text = el("wb-video-fallback-text");
+  const btn = el("wb-video-fallback-setup");
+  if (!box || !text) return;
+  text.textContent = message;
+  if (btn) btn.hidden = !showSetupBtn;
+  box.hidden = false;
+}
+
+async function triggerDarkroomVideoCompat() {
+  const video = el("wb-video");
+  if (!video || !video.dataset.photo || video.dataset.failed === "1") return;
+  const photoId = video.dataset.photo;
+  const token = state.mediaToken;
+  if (video.dataset.compatTried === "1") {
+    video.dataset.failed = "1";
+    showDarkroomVideoFallback("当前视频无法解码播放，可尝试在系统播放器中查看", false);
+    return;
+  }
+  video.dataset.compatTried = "1";
+  const compatUrl = `/video/${photoId}?compat=1`;
+  const result = await probeAndSwitchCompat(compatUrl, token);
+  if (result.aborted || token !== state.mediaToken || video.dataset.photo !== photoId) return;
+  if (result.ok) {
+    video.muted = state.mediaMuted;
+    video.loop = true;
+    video.src = compatUrl;
+    video.hidden = false;
+    const p = video.play();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+    syncDarkroomVideoPlayUI();
+  } else if (result.status === 501) {
+    video.dataset.failed = "1";
+    showDarkroomVideoFallback("当前浏览器不支持此视频编码，启用视频支持可自动兼容播放", true);
+  } else {
+    video.dataset.failed = "1";
+    showDarkroomVideoFallback("当前视频兼容播放准备失败，可尝试在系统播放器中查看", false);
+  }
+}
+
+async function triggerLiveVideoCompat() {
+  const video = el("wb-live-video");
+  const image = el("wb-img-b");
+  const fallback = el("wb-live-fallback");
+  if (!video || !image || !fallback || !video.dataset.photo || video.dataset.failed === "1") return;
+  const photoId = video.dataset.photo;
+  const token = state.mediaToken;
+  if (video.dataset.compatTried === "1") {
+    video.dataset.failed = "1";
+    video.hidden = true;
+    image.hidden = false;
+    fallback.textContent = "当前浏览器不支持 HEVC 动态预览，已切回静态图";
+    fallback.hidden = false;
+    return;
+  }
+  video.dataset.compatTried = "1";
+  const compatUrl = `/live/${photoId}?compat=1`;
+  const result = await probeAndSwitchCompat(compatUrl, token);
+  if (result.aborted || token !== state.mediaToken || video.dataset.photo !== photoId) return;
+  if (result.ok) {
+    video.dataset.compatReady = "1";
+    video.muted = state.mediaMuted;
+    video.src = compatUrl;
+    video.currentTime = 0;
+    video.hidden = false;
+    image.hidden = true;
+    fallback.hidden = true;
+    const p = video.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {
+        if (video.dataset.photo === photoId && video.dataset.failed !== "1") {
+          video.hidden = true;
+          image.hidden = false;
+        }
+      });
+    }
+  } else {
+    video.dataset.failed = "1";
+    video.hidden = true;
+    image.hidden = false;
+    fallback.textContent = result.status === 501
+      ? "当前浏览器不支持 HEVC 动态预览，已切回静态图（可在图库启用视频支持）"
+      : "当前浏览器不支持 HEVC 动态预览，已切回静态图";
+    fallback.hidden = false;
+  }
+}
+
 function paintStage(photo, nav = null) {
   const image = el("wb-img-b");
+  const video = el("wb-video");
   const frame = image.parentElement;
-  const source = state.zoom ? `/full/${photo.id}` : `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
+  const isVideo = isVideoPhoto(photo);
   const photoChanged = image.dataset.photo !== String(photo.id);
+
+  el("wb-100").disabled = isVideo;
+  if (isVideo && state.zoom) {
+    state.zoom = false;
+    el("wb-fit").setAttribute("aria-pressed", "true");
+    el("wb-100").setAttribute("aria-pressed", "false");
+  }
+
+  frame.classList.toggle("is-zoomed", !isVideo && state.zoom);
+  frame.classList.toggle("is-dropped", photo.decision === "drop");
+
+  if (isVideo) {
+    stopLiveVideo();
+    image.dataset.photo = String(photo.id);
+    image.dataset.zoom = "false";
+    image.hidden = true;
+    image.classList.remove("is-zoomed", "is-nav-next", "is-nav-prev");
+    frame.scrollTo(0, 0);
+
+    const controls = el("wb-video-controls");
+    const badge = el("wb-video-badge");
+    if (controls) controls.hidden = false;
+    if (badge) {
+      const dur = formatDuration(photo.duration_ms);
+      badge.textContent = dur ? `VIDEO · ${dur}` : "VIDEO";
+    }
+    syncMediaMuteUI();
+
+    const key = String(photo.id);
+    if (video && (photoChanged || video.dataset.photo !== key)) {
+      state.mediaToken += 1;
+      abortPendingCompat();
+      video.dataset.photo = key;
+      video.dataset.compatTried = "";
+      video.dataset.failed = "";
+      const fallback = el("wb-video-fallback");
+      if (fallback) fallback.hidden = true;
+      video.muted = state.mediaMuted;
+      video.loop = true;
+      video.src = `/video/${photo.id}`;
+      video.hidden = false;
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          // 浏览器策略阻止有声自动播放时回退静音播一次
+          if (!video.muted && video.dataset.photo === key) {
+            video.muted = true;
+            video.play().catch(() => {});
+          }
+        });
+      }
+      syncDarkroomVideoPlayUI();
+    } else if (video) {
+      video.hidden = false;
+      syncDarkroomVideoPlayUI();
+    }
+    recordDisplayedPhoto();
+    return;
+  }
+
+  stopDarkroomVideo();
+  const source = state.zoom ? `/full/${photo.id}` : `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
   if (photoChanged || image.dataset.zoom !== String(state.zoom)) {
     image.src = source;
     image.dataset.photo = String(photo.id);
@@ -2351,8 +2954,6 @@ function paintStage(photo, nav = null) {
   }
   image.alt = photo.path;
   image.classList.toggle("is-zoomed", state.zoom);
-  frame.classList.toggle("is-zoomed", state.zoom);
-  frame.classList.toggle("is-dropped", photo.decision === "drop");
   if (state.zoom) {
     if (image.complete) centerFrame(frame);
     else image.addEventListener("load", () => centerFrame(frame), { once: true });
@@ -2363,43 +2964,38 @@ function paintStage(photo, nav = null) {
   recordDisplayedPhoto();
 }
 
-function stopLiveVideo() {
-  const video = el("wb-live-video");
-  const image = el("wb-img-b");
-  const badge = el("wb-live-badge");
-  const fallback = el("wb-live-fallback");
-  if (!video) return;
-  try {
-    video.pause();
-  } catch {
-    // 忽略未就绪视频的 pause 异常
-  }
-  video.hidden = true;
-  if (image) image.hidden = false;
-  if (badge) badge.hidden = true;
-  if (fallback) fallback.hidden = true;
-}
-
 function syncLivePhoto(photo, photoChanged) {
   const video = el("wb-live-video");
   const image = el("wb-img-b");
+  const controls = el("wb-live-controls");
   const badge = el("wb-live-badge");
+  const muteBtn = el("wb-live-mute");
   const fallback = el("wb-live-fallback");
   if (!video || !image || !badge || !fallback) return;
 
   if (!photo || !photo.has_live) {
     stopLiveVideo();
     if (video.dataset.photo) {
+      state.mediaToken += 1;
+      abortPendingCompat();
       video.removeAttribute("src");
       video.dataset.photo = "";
+      video.dataset.compatTried = "";
+      video.dataset.compatReady = "";
       video.dataset.failed = "";
       video.load();
     }
     return;
   }
 
+  if (controls) controls.hidden = state.zoom;
   badge.hidden = state.zoom;
+  if (muteBtn) muteBtn.hidden = state.zoom;
+  syncMediaMuteUI();
   if (state.zoom) {
+    clearLiveHoverTimer();
+    state.liveHovering = false;
+    state.liveHolding = false;
     try {
       video.pause();
     } catch {
@@ -2422,8 +3018,16 @@ function syncLivePhoto(photo, photoChanged) {
 
   fallback.hidden = true;
   if (photoChanged || video.dataset.photo !== key) {
+    state.mediaToken += 1;
+    abortPendingCompat();
+    clearLiveHoverTimer();
+    state.liveHovering = false;
+    state.liveHolding = false;
     video.dataset.photo = key;
+    video.dataset.compatTried = "";
+    video.dataset.compatReady = "";
     video.dataset.failed = "";
+    video.muted = state.mediaMuted;
     video.src = `/live/${photo.id}`;
     video.currentTime = 0;
     video.hidden = false;
@@ -2431,17 +3035,29 @@ function syncLivePhoto(photo, photoChanged) {
     const playPromise = video.play();
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch(() => {
-        // 自动播放受策略限制时保持静态图，不视为解码失败
-        if (video.dataset.photo === key && video.dataset.failed !== "1") {
-          video.hidden = true;
-          image.hidden = false;
+        if (video.dataset.photo !== key || video.dataset.failed === "1") return;
+        if (!video.muted) {
+          video.muted = true;
+          const retry = video.play();
+          if (retry && typeof retry.catch === "function") {
+            retry.catch(() => {
+              if (video.dataset.photo === key && video.dataset.failed !== "1") {
+                video.hidden = true;
+                image.hidden = false;
+              }
+            });
+          }
+          return;
         }
+        // 自动播放受策略限制时保持静态图，不视为解码失败
+        video.hidden = true;
+        image.hidden = false;
       });
     }
   }
 }
 
-function replayLivePhoto() {
+function playLiveMotion() {
   const photo = focusedPhoto();
   const video = el("wb-live-video");
   const image = el("wb-img-b");
@@ -2454,10 +3070,12 @@ function replayLivePhoto() {
     return;
   }
   fallback.hidden = true;
-  if (video.dataset.photo !== key) {
+  const targetUrl = video.dataset.compatReady === "1" ? `/live/${photo.id}?compat=1` : `/live/${photo.id}`;
+  if (video.dataset.photo !== key || !video.getAttribute("src")) {
     video.dataset.photo = key;
-    video.src = `/live/${photo.id}`;
+    video.src = targetUrl;
   }
+  video.muted = state.mediaMuted;
   video.hidden = false;
   image.hidden = true;
   try {
@@ -2468,10 +3086,16 @@ function replayLivePhoto() {
   const playPromise = video.play();
   if (playPromise && typeof playPromise.catch === "function") {
     playPromise.catch(() => {
-      video.hidden = true;
-      image.hidden = false;
+      if (video.dataset.photo === key && video.dataset.failed !== "1") {
+        video.hidden = true;
+        image.hidden = false;
+      }
     });
   }
+}
+
+function replayLivePhoto() {
+  playLiveMotion();
 }
 
 function renderGroupDots(group, photo) {
@@ -2673,12 +3297,28 @@ function renderStrip(visible, currentGroup, photo) {
         button.dataset.photo = entry.id;
         button.setAttribute("aria-label", shortName(entry.path));
         const thumb = document.createElement("img");
-        thumb.src = `/thumbs/${entry.id}?size=${STRIP_SIZE}`;
         thumb.alt = "";
         thumb.loading = "lazy";
         const flags = document.createElement("span");
         flags.className = "strip-flags";
         button.append(thumb, flags);
+        if (isVideoPhoto(entry)) {
+          button.classList.add("is-video");
+          const placeholder = document.createElement("span");
+          placeholder.className = "strip-video-placeholder";
+          placeholder.hidden = true;
+          placeholder.innerHTML = `<svg aria-hidden="true"><use href="#icon-film"/></svg>`;
+          thumb.addEventListener("error", () => {
+            thumb.hidden = true;
+            placeholder.hidden = false;
+          });
+          button.append(placeholder);
+          const vbadge = document.createElement("span");
+          vbadge.className = "strip-video-badge";
+          vbadge.textContent = formatDuration(entry.duration_ms) || "▶";
+          button.append(vbadge);
+        }
+        thumb.src = `/thumbs/${entry.id}?size=${STRIP_SIZE}`;
         button.addEventListener("click", () => {
           const prevGroupId = state.focus?.groupId;
           const prevIndex = state.focus?.index ?? 0;
@@ -2743,11 +3383,14 @@ function renderStrip(visible, currentGroup, photo) {
       button.classList.toggle("is-drop", entry.decision === "drop");
       button.classList.toggle("is-lock", entry.marks.includes("lock"));
       button.classList.toggle("is-star", entry.marks.includes("star"));
-      button.lastElementChild.textContent = [
-        entry.decision === "drop" ? "✕" : "",
-        entry.marks.includes("star") ? "★" : "",
-        entry.marks.includes("lock") ? "🔒" : "",
-      ].join("");
+      const flagsEl = button.querySelector(".strip-flags");
+      if (flagsEl) {
+        flagsEl.textContent = [
+          entry.decision === "drop" ? "✕" : "",
+          entry.marks.includes("star") ? "★" : "",
+          entry.marks.includes("lock") ? "🔒" : "",
+        ].join("");
+      }
     });
   }
   if (!current) return;
@@ -2882,6 +3525,9 @@ function renderInfoPanel(photo) {
     ["设备", deviceText, false],
     ["拍摄时间", formatTime(photo.taken_local), false],
   ];
+  if (isVideoPhoto(photo) && photo.duration_ms !== null && photo.duration_ms !== undefined) {
+    kvItems.push(["时长", formatDuration(photo.duration_ms), false]);
+  }
   if (CALIBRATE || photo.taken_offset) {
     kvItems.push(["时区", zoneLabel(photo.taken_offset), false]);
   }
@@ -3468,7 +4114,7 @@ document.addEventListener("keydown", async (event) => {
     return;
   }
   const tag = event.target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (event.key === "?") {
     event.preventDefault();
     toggleShortcutModal(true);
@@ -3477,21 +4123,25 @@ document.addEventListener("keydown", async (event) => {
   if (state.activeView === "review" && !event.shiftKey) {
     if (event.key === "ArrowRight") {
       event.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
       moveFocus(1);
       return;
     }
     if (event.key === "ArrowLeft") {
       event.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
       moveFocus(-1);
       return;
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
       moveCluster(1);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
+      if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
       moveCluster(-1);
       return;
     }
@@ -3508,7 +4158,7 @@ document.addEventListener("keydown", async (event) => {
     if (tag === "BUTTON") return;
     event.preventDefault();
     if (state.activeView === "review") {
-      setZoom(!state.zoom);
+      if (!isVideoPhoto(focusedPhoto())) setZoom(!state.zoom);
     } else {
       const group = focusedGroup();
       if (group) openWorkbench(group, state.focus.index);
@@ -3516,6 +4166,13 @@ document.addEventListener("keydown", async (event) => {
     return;
   }
   if (state.activeView !== "review") return;
+  if (event.key === " ") {
+    if (isVideoPhoto(focusedPhoto())) {
+      event.preventDefault();
+      toggleDarkroomVideoPlay();
+    }
+    return;
+  }
   if (event.key === "Backspace" || event.key === "Delete") {
     event.preventDefault();
     await toggleFocused();
@@ -3533,6 +4190,12 @@ document.addEventListener("keydown", async (event) => {
     renderWorkbench();
   } else if (key === "v") {
     replayLivePhoto();
+  } else if (key === "m") {
+    const current = focusedPhoto();
+    if (isVideoPhoto(current) || current?.has_live) {
+      event.preventDefault();
+      toggleMediaMute();
+    }
   }
 });
 
@@ -3556,17 +4219,104 @@ el("wb-queue-toggle").addEventListener("click", () => {
   renderWorkbench();
 });
 el("wb-img-b").addEventListener("load", recordDisplayedPhoto);
-el("wb-live-badge")?.addEventListener("click", () => replayLivePhoto());
-el("wb-live-video")?.addEventListener("error", () => {
-  const video = el("wb-live-video");
-  const image = el("wb-img-b");
-  const fallback = el("wb-live-fallback");
-  if (!video || !image || !fallback || !video.dataset.photo) return;
-  video.dataset.failed = "1";
-  video.hidden = true;
-  image.hidden = false;
-  fallback.hidden = false;
+el("wb-live-badge")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  replayLivePhoto();
 });
+el("wb-live-mute")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleMediaMute();
+});
+el("wb-video-mute")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleMediaMute();
+});
+el("wb-video-play")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleDarkroomVideoPlay();
+});
+el("wb-video-fallback-setup")?.addEventListener("click", () => {
+  setActiveView("library");
+});
+el("wb-video")?.addEventListener("play", syncDarkroomVideoPlayUI);
+el("wb-video")?.addEventListener("pause", syncDarkroomVideoPlayUI);
+el("wb-video")?.addEventListener("volumechange", () => {
+  const video = el("wb-video");
+  if (!video || video.hidden) return;
+  if (video.muted !== state.mediaMuted) {
+    state.mediaMuted = video.muted;
+    saveMediaMuted(state.mediaMuted);
+    syncMediaMuteUI();
+  }
+});
+el("wb-video")?.addEventListener("error", () => {
+  triggerDarkroomVideoCompat();
+});
+el("wb-video")?.addEventListener("loadeddata", () => {
+  const video = el("wb-video");
+  if (video && video.dataset.photo && video.videoWidth === 0) {
+    triggerDarkroomVideoCompat();
+  }
+});
+el("wb-live-video")?.addEventListener("error", () => {
+  triggerLiveVideoCompat();
+});
+el("wb-live-video")?.addEventListener("loadeddata", () => {
+  const video = el("wb-live-video");
+  if (video && video.dataset.photo && video.videoWidth === 0) {
+    triggerLiveVideoCompat();
+  }
+});
+el("wb-live-video")?.addEventListener("ended", () => {
+  if (!state.liveHovering && !state.liveHolding) {
+    stopLiveMotionToStill();
+  }
+});
+
+// Live Photo 桌面悬停（250ms 防抖）与按住播放手势
+{
+  const frame = el("wb-frame");
+  if (frame) {
+    frame.addEventListener("pointerenter", (event) => {
+      if (event.pointerType !== "mouse" || state.zoom || state.activeView !== "review") return;
+      const photo = focusedPhoto();
+      if (!photo || !photo.has_live) return;
+      clearLiveHoverTimer();
+      state.liveHoverTimer = window.setTimeout(() => {
+        state.liveHoverTimer = null;
+        if (state.zoom || state.activeView !== "review") return;
+        const current = focusedPhoto();
+        if (!current || !current.has_live) return;
+        state.liveHovering = true;
+        playLiveMotion();
+      }, 250);
+    });
+    frame.addEventListener("pointerleave", () => {
+      clearLiveHoverTimer();
+      if (state.liveHovering || state.liveHolding) {
+        state.liveHovering = false;
+        state.liveHolding = false;
+        stopLiveMotionToStill();
+      }
+    });
+    frame.addEventListener("pointerdown", (event) => {
+      if (state.zoom || state.activeView !== "review" || event.button !== 0) return;
+      if (event.target && event.target.closest(".wb-media-controls, .wb-video-fallback")) return;
+      const photo = focusedPhoto();
+      if (!photo || !photo.has_live) return;
+      clearLiveHoverTimer();
+      state.liveHolding = true;
+      playLiveMotion();
+    });
+    const endHold = () => {
+      if (!state.liveHolding) return;
+      state.liveHolding = false;
+      stopLiveMotionToStill();
+    };
+    frame.addEventListener("pointerup", endHold);
+    frame.addEventListener("pointercancel", endHold);
+  }
+}
 document.addEventListener("visibilitychange", recordDisplayedPhoto);
 
 el("wb-continue").addEventListener("click", () => continueFromNextUnreviewed());
@@ -3754,6 +4504,26 @@ el("btn-rebuild-group").addEventListener("click", applyGroupSettings);
 el("btn-save-default-config").addEventListener("click", saveDefaultConfig);
 el("btn-run-embed").addEventListener("click", triggerEmbed);
 el("btn-setup-model").addEventListener("click", setupVisionModel);
+el("btn-setup-video")?.addEventListener("click", setupVideoSupport);
+el("btn-copy-video-cmd")?.addEventListener("click", async () => {
+  const cmd = el("video-setup-cmd")?.textContent?.trim() || "uv sync --extra video";
+  const btn = el("btn-copy-video-cmd");
+  try {
+    await navigator.clipboard.writeText(cmd);
+    btn.textContent = "已复制";
+  } catch {
+    btn.textContent = "请手动复制";
+  }
+  window.setTimeout(() => {
+    btn.textContent = "复制命令";
+  }, 1800);
+});
+el("grid-video-preview-mode")?.addEventListener("change", (event) => {
+  setGridVideoPreviewMode(event.target.value);
+});
+el("cfg-grid-video-preview")?.addEventListener("change", (event) => {
+  setGridVideoPreviewMode(event.target.value);
+});
 el("cfg-visual-model").addEventListener("change", renderClusteringSettings);
 el("btn-copy-setup-cmd").addEventListener("click", async () => {
   const cmd = el("model-setup-cmd")?.textContent?.trim() || "uv run cull config";
@@ -3771,6 +4541,8 @@ el("btn-copy-setup-cmd").addEventListener("click", async () => {
 
 async function bootstrap() {
   syncShortcutUI();
+  syncMediaMuteUI();
+  syncGridVideoPreviewUI();
   if (state.workspaceLoaded) {
     const fromHash = readHashView();
     if (fromHash) {

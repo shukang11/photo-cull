@@ -154,7 +154,7 @@ def _embeddings(db: sqlite3.Connection, kind: str) -> dict[int, tuple[float, ...
 
 def _facts(db: sqlite3.Connection) -> list[PhotoFact]:
     rows = db.execute(
-        "SELECT id, device_key, taken_local, taken_offset, subsec, subsec_known"
+        "SELECT id, device_key, taken_local, taken_offset, subsec, subsec_known, media_kind"
         " FROM photo WHERE missing_at IS NULL ORDER BY id"
     ).fetchall()
     return [
@@ -162,6 +162,7 @@ def _facts(db: sqlite3.Connection) -> list[PhotoFact]:
             id=row[0],
             device_key=row[1] if row[1] is not None else f"unknown:{row[0]}",
             taken=_taken(row),
+            media_kind="video" if str(row[6]) == "video" else "photo",
         )
         for row in rows
     ]

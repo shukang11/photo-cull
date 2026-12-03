@@ -47,7 +47,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal, cast
 
-from cull import signals
+from cull import signals, video
 from cull.cluster import TakenAt
 
 _BASELINE_VERSION = 1
@@ -378,6 +378,13 @@ CREATE TABLE IF NOT EXISTS quarantine_companion (
 CREATE INDEX IF NOT EXISTS ix_quarantine_companion_item ON quarantine_companion(item_id);
 """
 
+_VIDEO_DDL = """
+ALTER TABLE photo ADD COLUMN media_kind  TEXT NOT NULL DEFAULT 'photo'
+    CHECK (media_kind IN ('photo', 'video'));
+ALTER TABLE photo ADD COLUMN duration_ms INTEGER;
+ALTER TABLE photo ADD COLUMN video_codec TEXT;
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -392,6 +399,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (12, _QUARANTINE_DDL),
     (13, _VISUAL_CLUSTER_DDL),
     (14, _COMPANION_DDL),
+    (15, _VIDEO_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 
@@ -424,8 +432,18 @@ def _migrate(connection: sqlite3.Connection) -> None:
 # --------------------------------------------------------------- 伴生文件（v14）
 
 
+MediaKind = Literal["photo", "video"]
 CompanionKind = Literal["live-photo", "edit-record", "edited-render"]
 COMPANION_KINDS: tuple[CompanionKind, ...] = ("live-photo", "edit-record", "edited-render")
+
+
+@dataclass(frozen=True)
+class PhotoFileInfo:
+    """单条媒体文件的路径、类型与时长（供缩略图、原图与视频流路由使用）。"""
+
+    path: Path
+    media_kind: MediaKind
+    duration_ms: int | None
 
 
 @dataclass(frozen=True)
@@ -768,6 +786,8 @@ class PhotoEntry:
     signals: tuple[SignalFlag, ...]
     has_live: bool = False
     companions: tuple[tuple[str, str], ...] = ()
+    media_kind: MediaKind = "photo"
+    duration_ms: int | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -789,6 +809,8 @@ class PhotoEntry:
             "companions": [
                 {"kind": kind, "name": name} for kind, name in self.companions
             ],
+            "media_kind": self.media_kind,
+            "duration_ms": self.duration_ms,
         }
 
 
@@ -910,6 +932,7 @@ class SessionState:
     review: GroupReviewSummary | None
     resume: ResumePoint | None
     clustering: ClusteringState | None = None
+    video_available: bool = False
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -923,6 +946,7 @@ class SessionState:
             "review": None if self.review is None else self.review.as_payload(),
             "resume": None if self.resume is None else self.resume.as_payload(),
             "clustering": None if self.clustering is None else self.clustering.as_payload(),
+            "video_available": self.video_available,
         }
 
 
@@ -983,6 +1007,7 @@ def session_state(db_path: Path) -> SessionState:
         review=review,
         resume=resume,
         clustering=clustering,
+        video_available=video.is_available(),
     )
 
 
@@ -1237,6 +1262,17 @@ def photo_path(db_path: Path, photo_id: int) -> Path | None:
     return None if row is None else Path(row[0])
 
 
+def photo_file_info(db_path: Path, photo_id: int) -> PhotoFileInfo | None:
+    with connect(db_path.resolve()) as db:
+        row = db.execute(
+            "SELECT path, media_kind, duration_ms FROM photo WHERE id = ?", (photo_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    kind: MediaKind = "video" if str(row[1]) == "video" else "photo"
+    return PhotoFileInfo(path=Path(str(row[0])), media_kind=kind, duration_ms=_opt_int(row[2]))
+
+
 def photo_exists(db: sqlite3.Connection, photo_id: int) -> bool:
     return db.execute("SELECT 1 FROM photo WHERE id = ?", (photo_id,)).fetchone() is not None
 
@@ -1361,7 +1397,8 @@ SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
        (SELECT d.action FROM decision d
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
        (SELECT d.id FROM decision d
-          WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1)
+          WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
+       p.media_kind, p.duration_ms
 FROM group_member m
 JOIN photo_group g ON g.id = m.group_id
 JOIN photo p ON p.id = m.photo_id
@@ -1466,6 +1503,8 @@ def _photo_entry(
         signals=flags.get(photo_id, ()),
         has_live=any(kind == "live-photo" for kind, _ in briefs),
         companions=briefs,
+        media_kind="video" if str(row[14]) == "video" else "photo",
+        duration_ms=_opt_int(row[15]),
     )
 
 
@@ -1534,7 +1573,8 @@ def overview_stats(db_path: Path) -> dict[str, object]:
         photo_rows = db.execute(
             """
             SELECT p.id, p.size, p.taken_local, p.device_key, p.missing_at,
-                   CASE WHEN q.id IS NOT NULL THEN 1 ELSE 0 END AS is_quarantined
+                   CASE WHEN q.id IS NOT NULL THEN 1 ELSE 0 END AS is_quarantined,
+                   p.media_kind
             FROM photo p
             LEFT JOIN quarantine_item q
               ON q.photo_id = p.id AND q.restored_at IS NULL
@@ -1597,6 +1637,7 @@ def overview_stats(db_path: Path) -> dict[str, object]:
         # 独立叠加标记（不混入互斥四分区）
         locked_count = 0
         starred_count = 0
+        video_count = 0
 
         active_bytes = 0
         dropped_bytes = 0
@@ -1613,6 +1654,7 @@ def overview_stats(db_path: Path) -> dict[str, object]:
             device_key = _opt_str(row[3])
             missing_at = _opt_str(row[4])
             is_q = bool(row[5])
+            media_kind = str(row[6])
 
             if missing_at is not None and not is_q:
                 missing_count += 1
@@ -1641,6 +1683,8 @@ def overview_stats(db_path: Path) -> dict[str, object]:
                 continue
 
             active_ids.add(pid)
+            if media_kind == "video":
+                video_count += 1
             c_bytes = comp_bytes_by_photo.get(pid, 0)
             active_bytes += size + c_bytes
 
@@ -1718,6 +1762,17 @@ def overview_stats(db_path: Path) -> dict[str, object]:
 
         # 可插拔 facets（有真实计数才返回，零噪音、无命中率）
         facets: list[dict[str, object]] = []
+        if video_count > 0:
+            facets.append(
+                {
+                    "id": "video",
+                    "kind": "media",
+                    "label": "视频",
+                    "unit": "个",
+                    "count": video_count,
+                    "filter": {"media": "video"},
+                }
+            )
         if by_reason["near-duplicate"] > 0:
             facets.append(
                 {
