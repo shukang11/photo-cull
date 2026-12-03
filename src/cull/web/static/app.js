@@ -699,6 +699,7 @@ function setActiveView(view, options = {}) {
     renderTrashView();
   } else if (view === "library") {
     renderVideoSupportSettings();
+    renderCacheInfo();
     syncShortcutUI();
   }
 
@@ -1378,6 +1379,62 @@ async function setupVideoSupport() {
   }
 }
 
+function getCacheInfo() {
+  return (state.session && state.session.cache_info) || (state.workspace && state.workspace.cache_info) || null;
+}
+
+function renderCacheInfo() {
+  const card = el("cache-info-card");
+  if (!card) return;
+  const info = getCacheInfo();
+  const totalEl = el("cache-total-bytes");
+  const thumbsEl = el("cache-thumbs-bytes");
+  const videoEl = el("cache-video-bytes");
+  const dbEl = el("cache-db-bytes");
+  const pathEl = el("cache-dir-path");
+  const revealBtn = el("btn-reveal-cache");
+  if (!info) {
+    if (totalEl) totalEl.textContent = "—";
+    if (thumbsEl) thumbsEl.textContent = "—";
+    if (videoEl) videoEl.textContent = "—";
+    if (dbEl) dbEl.textContent = "—";
+    if (pathEl) pathEl.textContent = "尚未加载图库";
+    if (revealBtn) revealBtn.disabled = true;
+    return;
+  }
+  if (totalEl) totalEl.textContent = formatBytes(info.total_bytes || 0);
+  if (thumbsEl) thumbsEl.textContent = formatBytes(info.thumbs_bytes || 0);
+  if (videoEl) videoEl.textContent = formatBytes(info.video_cache_bytes || 0);
+  if (dbEl) dbEl.textContent = formatBytes(info.db_bytes || 0);
+  if (pathEl) pathEl.textContent = info.cache_dir || "—";
+  if (revealBtn) revealBtn.disabled = !info.cache_dir;
+}
+
+async function revealCacheDir() {
+  const btn = el("btn-reveal-cache");
+  const copyBtn = el("btn-copy-cache-dir");
+  const statusEl = el("cache-reveal-status");
+  if (!btn || !statusEl) return;
+  btn.disabled = true;
+  statusEl.hidden = false;
+  statusEl.textContent = "正在打开缓存目录…";
+  try {
+    const res = await api("/api/workspace/reveal-cache", { method: "POST" });
+    if (res && res.ok === false) {
+      if (copyBtn) copyBtn.hidden = false;
+      statusEl.textContent = `无法自动打开缓存目录：${res.detail || "请手动前往该路径"}。`;
+    } else {
+      statusEl.textContent = "已在系统文件管理器中打开缓存目录。";
+    }
+  } catch (err) {
+    if (copyBtn) copyBtn.hidden = false;
+    statusEl.textContent = `无法自动打开缓存目录：${err.message}。可点击「复制路径」手动打开。`;
+  } finally {
+    const info = getCacheInfo();
+    btn.disabled = !(info && info.cache_dir);
+  }
+}
+
 async function applyGroupSettings() {
   const btn = el("btn-rebuild-group");
   const statusEl = el("clustering-status");
@@ -1512,6 +1569,7 @@ function renderHeader() {
   }
   renderClusteringSettings();
   renderVideoSupportSettings();
+  renderCacheInfo();
   syncShortcutUI();
   renderTrashBadge();
   renderAgreement();
@@ -4505,6 +4563,21 @@ el("btn-save-default-config").addEventListener("click", saveDefaultConfig);
 el("btn-run-embed").addEventListener("click", triggerEmbed);
 el("btn-setup-model").addEventListener("click", setupVisionModel);
 el("btn-setup-video")?.addEventListener("click", setupVideoSupport);
+el("btn-reveal-cache")?.addEventListener("click", revealCacheDir);
+el("btn-copy-cache-dir")?.addEventListener("click", async () => {
+  const path = el("cache-dir-path")?.textContent?.trim() || "";
+  const btn = el("btn-copy-cache-dir");
+  if (!path || !btn) return;
+  try {
+    await navigator.clipboard.writeText(path);
+    btn.textContent = "已复制路径";
+  } catch {
+    btn.textContent = "请手动复制";
+  }
+  window.setTimeout(() => {
+    btn.textContent = "复制路径";
+  }, 1800);
+});
 el("btn-copy-video-cmd")?.addEventListener("click", async () => {
   const cmd = el("video-setup-cmd")?.textContent?.trim() || "uv sync --extra video";
   const btn = el("btn-copy-video-cmd");

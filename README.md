@@ -37,10 +37,10 @@ Move rejected photos into `_cull_trash` in batches and restore any batch or indi
 ## Features
 
 - **Non-destructive by default** — Everything stays kept until you explicitly confirm quarantine. Cull never permanently deletes files and never modifies macOS `.photoslibrary` packages directly.
-- **Apple companion file awareness** — Moves and restores matching `.MOV` (Live Photo), `.AAE`, `IMG_O*.AAE`, and `IMG_E*` edited companions together so no orphan files are left behind.
-- **HEIC & Live Photo ready** — Native support for HEIC/HEIF and JPEG. Live Photos play silently once in the darkroom and can be replayed with `V` (no `ffmpeg` required; browsers without HEVC playback fall back to the still frame).
-- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. Runs on CPU with 5 core runtime packages, and supports optional local DINOv2 visual clustering via the `vision` extra.
-- **Incremental scanning** — Stores metadata and cached thumbnails under `<folder>/.cull/cull.sqlite`, detects external changes on rescan, and automatically skips `.cull` and `_cull_trash`.
+- **Apple companion file awareness** — Moves and restores matching `.MOV` (Live Photo), `.AAE`, `IMG_O*.AAE`, and `IMG_E*` edited photo/video companions together so no orphan files are left behind.
+- **HEIC, Live Photo & standalone videos** — Native support for HEIC/HEIF, JPEG, and standalone `.mov` / `.mp4` / `.m4v` clips. Live Photos support auto-play on entry, `V` replay, `M` sound toggle, and hover/press-and-hold playback. Ordinary videos auto-play muted in the darkroom and album grid (switchable between viewport auto-play and hover-only), with automatic on-demand H.264 compatibility transcoding (`?compat=1`) when the optional `video` extra is installed.
+- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. Runs on CPU with 5 core runtime packages, and supports optional local DINOv2 visual clustering (`vision` extra) and video poster/compat transcoding (`video` extra).
+- **Incremental scanning & transparent cache** — Stores metadata, thumbnails, and on-demand video compat caches under `<folder>/.cull/` (`cull.sqlite`, `thumbs/`, `video_cache/`), detects external changes on rescan, automatically skips `.cull` and `_cull_trash`, and exposes local cache size and folder reveal in **Library** settings.
 
 ## Quick Start
 
@@ -72,12 +72,18 @@ By default, the web interface listens on `http://127.0.0.1:8765`.
 - `--no-browser` — Start the server without opening a browser tab
 - `--calibrate` — Show calibration controls for group and signal feedback
 
-### Optional: Visual Clustering
+### Optional: Visual Clustering & Video Support
 
 To enable local DINOv2 visual similarity clustering alongside time-based grouping:
 
 ```bash
 uv sync --extra vision
+```
+
+To enable video poster frame extraction, metadata probing, and on-demand H.264 compatibility transcoding for HEVC / 10-bit HDR videos & Live Photos:
+
+```bash
+uv sync --extra video
 ```
 
 <details>
@@ -123,7 +129,9 @@ Action keys (drop, protect, star) can be customized from the **Library** menu in
 | `C` or `Delete` / `Backspace` | Mark as drop / restore | Letter key is customizable; `Delete`/`Backspace` always work |
 | `A` | Protect / unprotect | Locks a photo against dropping and quarantine |
 | `S` | Star / favorite | Customizable |
-| `V` | Replay Live Photo | Available for photos paired with a `.MOV` file |
+| `Space` | Play / pause video | For standalone videos in the darkroom |
+| `M` | Mute / unmute | Shared across standalone videos and Live Photos |
+| `V` | Replay Live Photo | Available for photos paired with a `.MOV` file (also supports hover & press-and-hold) |
 
 ## Development
 

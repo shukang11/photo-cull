@@ -1237,3 +1237,50 @@ def test_library_video_support_card_and_setup_fallback(grid: Any) -> None:
     expect(grid.locator("#video-setup-status")).to_contain_text("模拟离线环境无法安装")
     grid.unroute("**/api/video/setup")
     grid.unroute("**/api/session")
+
+
+def test_library_cache_info_card_and_reveal_cache(grid: Any) -> None:
+    """图库页展示本地缓存占用与目录路径，支持打开缓存目录及失败回落复制路径。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+
+    grid.locator("#nav-library").click()
+    card = grid.locator("#cache-info-card")
+    expect(card).to_be_visible()
+    expect(card).to_contain_text("均为只读预览缓存，可随时手动清理，不会影响原片。")
+    expect(grid.locator("#cache-total-bytes")).not_to_have_text("—")
+    expect(grid.locator("#cache-thumbs-bytes")).not_to_have_text("—")
+    expect(grid.locator("#cache-video-bytes")).not_to_have_text("—")
+    expect(grid.locator("#cache-db-bytes")).not_to_have_text("—")
+    cache_dir = grid.locator("#cache-dir-path").inner_text().strip()
+    assert cache_dir and cache_dir != "—"
+
+    # 成功打开缓存目录
+    grid.route(
+        "**/api/workspace/reveal-cache",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"ok": True, "cache_dir": cache_dir}),
+        ),
+    )
+    grid.locator("#btn-reveal-cache").click()
+    expect(grid.locator("#cache-reveal-status")).to_contain_text("已")
+    grid.unroute("**/api/workspace/reveal-cache")
+
+    # 失败时给出提示并露出复制路径回落按钮
+    grid.route(
+        "**/api/workspace/reveal-cache",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body=json.dumps({
+                "ok": False,
+                "cache_dir": cache_dir,
+                "detail": "headless-no-gui",
+            }),
+        ),
+    )
+    grid.locator("#btn-reveal-cache").click()
+    expect(grid.locator("#cache-reveal-status")).to_contain_text("headless-no-gui")
+    expect(grid.locator("#btn-copy-cache-dir")).to_be_visible()
+    grid.unroute("**/api/workspace/reveal-cache")

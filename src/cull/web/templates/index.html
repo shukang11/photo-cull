@@ -680,6 +680,41 @@
             </div>
             <p id="video-setup-status" class="note" role="status" hidden></p>
           </div>
+          <div class="lib-card lib-card-wide" id="cache-info-card">
+            <div class="shortcut-head">
+              <div>
+                <h2>本地缓存与目录</h2>
+                <p class="note">均为只读预览缓存，可随时手动清理，不会影响原片。</p>
+              </div>
+              <div class="cluster-head-actions">
+                <button type="button" id="btn-copy-cache-dir" class="ghost-btn" hidden>复制路径</button>
+                <button type="button" id="btn-reveal-cache" class="ghost-btn">打开缓存目录</button>
+              </div>
+            </div>
+            <div class="cache-stats-grid" id="cache-stats-grid">
+              <div class="cache-stat-item">
+                <span class="cache-stat-label">总占用</span>
+                <strong class="cache-stat-value tabular" id="cache-total-bytes">—</strong>
+              </div>
+              <div class="cache-stat-item">
+                <span class="cache-stat-label">缩略图缓存</span>
+                <strong class="cache-stat-value tabular" id="cache-thumbs-bytes">—</strong>
+              </div>
+              <div class="cache-stat-item">
+                <span class="cache-stat-label">视频兼容缓存</span>
+                <strong class="cache-stat-value tabular" id="cache-video-bytes">—</strong>
+              </div>
+              <div class="cache-stat-item">
+                <span class="cache-stat-label">索引库</span>
+                <strong class="cache-stat-value tabular" id="cache-db-bytes">—</strong>
+              </div>
+            </div>
+            <div class="cache-dir-row">
+              <span class="cache-dir-label">缓存目录</span>
+              <code class="cluster-cmd cache-dir-path" id="cache-dir-path">—</code>
+            </div>
+            <p id="cache-reveal-status" class="note" role="status" hidden></p>
+          </div>
           <div class="lib-card lib-card-wide">
             <div class="shortcut-head">
               <h2>快捷键设置</h2>

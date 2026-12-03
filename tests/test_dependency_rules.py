@@ -105,8 +105,9 @@ def test_review_exposes_exactly_thirty_three_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 37, (
-        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 4 条工作区路由（含移除最近打开）"
+    assert len(routes) == 38, (
+        "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 5 条工作区路由"
+        "（含移除最近打开与打开缓存目录）"
         " + 2 条视觉成簇与嵌入路由（group/rebuild、embed）"
         " + 2 条全局配置路由（GET/POST /api/config）"
         " + 1 条本地模型一键启用路由（POST /api/model/setup）"

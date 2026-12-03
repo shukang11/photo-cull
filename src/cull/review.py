@@ -10,11 +10,13 @@ web 层不写 SQL（模块契约第五节），读走 ``store``，写走 ``decis
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -442,6 +444,72 @@ class _ProgressTracker:
             self._state["active"] = False
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        base = Path(dirpath)
+        for name in filenames:
+            with contextlib.suppress(OSError):
+                total += (base / name).stat().st_size
+    return total
+
+
+def _cache_info(workspace: _WorkspaceState) -> dict[str, object] | None:
+    if workspace.database is None:
+        return None
+    cache_dir = workspace.database.parent
+    db_bytes = 0
+    for candidate in (
+        workspace.database,
+        Path(f"{workspace.database}-wal"),
+        Path(f"{workspace.database}-shm"),
+    ):
+        with contextlib.suppress(OSError):
+            if candidate.is_file():
+                db_bytes += candidate.stat().st_size
+    thumbs_root = workspace.cache.root if workspace.cache is not None else cache_dir / "thumbs"
+    video_cache_root = (
+        workspace.video_cache.root
+        if workspace.video_cache is not None
+        else cache_dir / "video_cache"
+    )
+    thumbs_bytes = _dir_bytes(thumbs_root)
+    video_cache_bytes = _dir_bytes(video_cache_root)
+    return {
+        "cache_dir": str(cache_dir),
+        "db_bytes": db_bytes,
+        "thumbs_bytes": thumbs_bytes,
+        "video_cache_bytes": video_cache_bytes,
+        "total_bytes": db_bytes + thumbs_bytes + video_cache_bytes,
+    }
+
+
+def _default_reveal_dir(target: Path) -> tuple[bool, str]:
+    if not target.is_dir():
+        return False, f"缓存目录不存在：{target}"
+    if sys.platform == "darwin":
+        cmd = ["open", str(target)]
+    elif sys.platform == "win32":
+        cmd = ["explorer", str(target)]
+    else:
+        cmd = ["xdg-open", str(target)]
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"无法打开缓存目录：{exc}"
+    if completed.returncode != 0:
+        return False, completed.stderr.strip() or "无法打开缓存目录"
+    return True, ""
+
+
 def create_app(
     db_path: Path | None = None,
     thumbs_root: Path | None = None,
@@ -450,6 +518,7 @@ def create_app(
     recent_file: Path | None = None,
     video_backend: video.VideoBackend | None = None,
     video_cache_root: Path | None = None,
+    reveal_dir: Callable[[Path], tuple[bool, str]] | None = None,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
 
@@ -463,6 +532,7 @@ def create_app(
     active_video_backend = (
         video.default_backend() if video_backend is None else video_backend
     )
+    active_reveal_dir = _default_reveal_dir if reveal_dir is None else reveal_dir
     if db_path is not None:
         resolved_db = db_path.resolve()
         resolved_thumbs = (
@@ -512,8 +582,25 @@ def create_app(
             "db_path": None if workspace.database is None else str(workspace.database),
             "can_pick_folder": sys.platform in {"darwin", "win32"},
             "video_available": active_video_backend.is_available(),
+            "cache_info": _cache_info(workspace),
             "recent": _list_recent(recent_path),
         }
+
+    @app.post("/api/workspace/reveal-cache", response_model=None)
+    def workspace_reveal_cache() -> Response | dict[str, object]:
+        database, _ = workspace.require_loaded()
+        cache_dir = database.parent
+        ok, detail = active_reveal_dir(cache_dir)
+        if not ok:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "cache_dir": str(cache_dir),
+                    "detail": detail or "无法打开缓存目录",
+                },
+            )
+        return {"ok": True, "cache_dir": str(cache_dir)}
 
     @app.get("/api/progress", response_model=None)
     def progress_status() -> dict[str, object]:
@@ -765,6 +852,7 @@ def create_app(
         database, _ = workspace.require_loaded()
         payload = store.session_state(database).as_payload()
         payload["video_available"] = active_video_backend.is_available()
+        payload["cache_info"] = _cache_info(workspace)
         clustering = payload.get("clustering")
         if isinstance(clustering, dict):
             clustering["models"] = [m.as_payload() for m in embed.list_models()]

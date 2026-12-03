@@ -1,6 +1,6 @@
 [project]
 name = "cull"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first photo culling tool: group bursts, flag blur and exposure issues, and review fast from your keyboard without deleting originals."
 requires-python = ">=3.12"
 # 运行时依赖不再是零：pillow + pillow-heif 打开 HEIC（真实库 85% 是 HEIC），

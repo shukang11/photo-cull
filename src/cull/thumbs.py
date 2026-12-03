@@ -24,6 +24,10 @@ class ThumbnailCache:
         self._root = root
         self._video_backend = video_backend
 
+    @property
+    def root(self) -> Path:
+        return self._root
+
     def get(
         self, photo_id: int, path: Path, size: int, *, media_kind: str = "photo"
     ) -> bytes | None:

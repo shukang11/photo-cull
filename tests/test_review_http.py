@@ -1223,3 +1223,67 @@ def test_video_routes_stream_range_compat_poster_overview_and_setup(
         with TestClient(create_app(db_only, tmp_path / "t-only")) as tc_only:
             facets = tc_only.get("/api/overview").json()["facets"]
             assert not any(f["id"] == "video" for f in facets)
+
+
+def test_workspace_cache_info_and_reveal_cache_route(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    recent_file = tmp_path / "recent.json"
+    with TestClient(create_app(None, None, recent_file=recent_file)) as unloaded:
+        ws = unloaded.get("/api/workspace").json()
+        assert ws["cache_info"] is None
+        assert unloaded.post("/api/workspace/reveal-cache").status_code == 409
+
+    folder = tmp_path / "cache-album"
+    folder.mkdir()
+    (folder / "IMG_0001.JPG").write_bytes(library.by_group("scene-01")[0].path.read_bytes())
+    cache_dir = folder / ".cull"
+    db = cache_dir / "cull.sqlite"
+    thumbs_dir = cache_dir / "thumbs"
+    video_cache_dir = cache_dir / "video_cache"
+    index.scan_folder(folder, db)
+    group.rebuild(db)
+
+    (thumbs_dir / "ab").mkdir(parents=True, exist_ok=True)
+    (thumbs_dir / "ab" / "sample.jpg").write_bytes(b"x" * 123)
+    (video_cache_dir / "cd").mkdir(parents=True, exist_ok=True)
+    (video_cache_dir / "cd" / "sample.mp4").write_bytes(b"y" * 456)
+
+    revealed: list[Path] = []
+    app_ok = create_app(
+        db,
+        thumbs_dir,
+        video_cache_root=video_cache_dir,
+        reveal_dir=lambda target: (revealed.append(target) or True, ""),
+    )
+    with TestClient(app_ok) as tc:
+        ws_info = tc.get("/api/workspace").json()["cache_info"]
+        sess_info = tc.get("/api/session").json()["cache_info"]
+        assert ws_info == sess_info
+        assert ws_info["cache_dir"] == str(cache_dir.resolve())
+        assert ws_info["db_bytes"] > 0
+        assert ws_info["thumbs_bytes"] == 123
+        assert ws_info["video_cache_bytes"] == 456
+        assert ws_info["total_bytes"] == (
+            ws_info["db_bytes"] + ws_info["thumbs_bytes"] + ws_info["video_cache_bytes"]
+        )
+
+        ok_resp = tc.post("/api/workspace/reveal-cache")
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {"ok": True, "cache_dir": str(cache_dir.resolve())}
+        assert revealed == [cache_dir.resolve()]
+
+    app_fail = create_app(
+        db,
+        thumbs_dir,
+        video_cache_root=video_cache_dir,
+        reveal_dir=lambda _target: (False, "finder unavailable"),
+    )
+    with TestClient(app_fail) as tc_fail:
+        fail_resp = tc_fail.post("/api/workspace/reveal-cache")
+        assert fail_resp.status_code == 503
+        assert fail_resp.json() == {
+            "ok": False,
+            "cache_dir": str(cache_dir.resolve()),
+            "detail": "finder unavailable",
+        }
