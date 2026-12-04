@@ -1287,3 +1287,32 @@ def test_workspace_cache_info_and_reveal_cache_route(
             "cache_dir": str(cache_dir.resolve()),
             "detail": "finder unavailable",
         }
+
+
+def test_session_exposes_sharpness_for_rated_photos_and_none_for_unrated_or_videos(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    from test_video import FakeVideoBackend
+
+    folder = tmp_path / "sharpness-album"
+    folder.mkdir()
+    (folder / "IMG_0001.JPG").write_bytes(library.by_group("scene-01")[0].path.read_bytes())
+    (folder / "clip.mp4").write_bytes(b"video-bytes")
+    db = tmp_path / "cull.sqlite"
+    backend = FakeVideoBackend(available=True)
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+
+    # 未运行 rate 前，照片与视频的 sharpness 均为 None
+    with TestClient(create_app(db, tmp_path / "thumbs", video_backend=backend)) as tc:
+        before_items = [p for g in tc.get("/api/session").json()["groups"] for p in g["photos"]]
+        assert all("sharpness" in item and item["sharpness"] is None for item in before_items)
+
+    # 运行 rate 后，照片有 float 清晰度值，视频仍为 None
+    scores.run(db)
+    with TestClient(create_app(db, tmp_path / "thumbs", video_backend=backend)) as tc:
+        after_items = [p for g in tc.get("/api/session").json()["groups"] for p in g["photos"]]
+        photo_item = next(p for p in after_items if p["media_kind"] == "photo")
+        video_item = next(p for p in after_items if p["media_kind"] == "video")
+        assert isinstance(photo_item["sharpness"], float)
+        assert video_item["sharpness"] is None

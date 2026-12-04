@@ -88,7 +88,7 @@ def test_grid_cross_group_backwards_reveals_the_target_image(grid: Any) -> None:
     target = prior.locator(".photo").last
     target_id = target.get_attribute("data-photo")
     current.locator(".photo-open").first.click()
-    expect(grid.locator("#wb-img-b")).to_be_visible()
+    expect(grid.locator("#workbench")).to_be_visible()
     grid.keyboard.press("ArrowLeft")
     expect(grid.locator("#wb-img-b")).to_have_attribute("data-photo", target_id)
     grid.keyboard.press("Escape")
@@ -116,6 +116,7 @@ def test_grid_checkbox_reanchors_navigation(grid: Any, checked: bool) -> None:
         groups[0].locator(".photo").first.dispatch_event("click")
     box.set_checked(checked)
     assert "focused" in first.get_attribute("class").split()
+    grid.evaluate("state.compareLayoutPref = 1")
     grid.locator("#view-review").click()
     expect(grid.locator("#wb-img-b")).to_have_attribute(
         "data-photo", first.get_attribute("data-photo")
@@ -137,6 +138,7 @@ def test_review_completes_after_all_large_images_and_resumes_a_partial_group(gri
     assert not set(ids).intersection(payload["review"]["viewed"])
     expect(grid.locator("#wb-next")).to_have_count(0)
 
+    grid.evaluate("state.compareLayoutPref = 1")
     with grid.expect_response(lambda r: r.url.endswith(f"/{ids[0]}/viewed") and r.ok):
         grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
     stage = grid.locator("#wb-img-b")
@@ -294,6 +296,7 @@ def test_review_preview_arrow_keys_follow_photo_order(grid: Any) -> None:
 def test_review_preview_preserves_strip_and_protects_wrapup(grid: Any) -> None:
     expect = pytest.importorskip("playwright.sync_api").expect
     grid.goto("http://localhost/#/review")
+    grid.evaluate("state.compareLayoutPref = 1")
     strip = grid.locator("#wb-strip")
     expect(strip.locator(".is-current")).to_be_visible()
     grid.locator("#wb-skip").click()
@@ -308,23 +311,23 @@ def test_review_preview_preserves_strip_and_protects_wrapup(grid: Any) -> None:
     expect(status).to_have_text("默认保留")
     grid.locator("#nav-trash").click()
     grid.keyboard.press("ArrowRight")
-    grid.keyboard.press("c")
+    grid.keyboard.press("x")
     grid.keyboard.press("Escape")
     expect(stage).to_have_attribute("data-photo", photo)
-    # Vimium 高频冲突键（x/j/k/l）不能触发任何页面动作
-    for letter in ("x", "j", "k", "l"):
+    # 未绑定按键（j/l）不能触发任何页面动作（x 已为默认不要，k 已分配给 M3 本屏晋级）
+    for letter in ("j", "l"):
         grid.keyboard.press(letter)
     expect(stage).to_have_attribute("data-photo", photo)
     payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
     assert payload["dropped"] == []
-    # 默认快捷键：c 标不要（自动前进下一张），回退再按 c 恢复保留（留在当前张），a 保护，s 星标
+    # 默认快捷键：x 标不要（自动前进下一张），回退再按 x 恢复保留（留在当前张），a 保护，s 星标
     with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
-        grid.keyboard.press("c")
+        grid.keyboard.press("x")
     expect(stage).not_to_have_attribute("data-photo", photo)
     grid.keyboard.press("ArrowLeft")
     expect(stage).to_have_attribute("data-photo", photo)
     expect(status).to_have_text("已标不要")
-    grid.keyboard.press("c")
+    grid.keyboard.press("x")
     expect(stage).to_have_attribute("data-photo", photo)
     expect(status).to_have_text("默认保留")
     grid.keyboard.press("a")
@@ -341,7 +344,7 @@ def test_customizable_shortcuts_rebind_and_persist(grid: Any) -> None:
     expect = pytest.importorskip("playwright.sync_api").expect
     grid.locator("#nav-library").click()
     drop_btn = grid.locator('#shortcut-list .shortcut-key[data-shortcut="drop"]')
-    expect(drop_btn).to_have_text("C")
+    expect(drop_btn).to_have_text("X")
     drop_btn.click()
     expect(drop_btn).to_have_text("请按按键…")
     grid.keyboard.press("q")
@@ -350,7 +353,7 @@ def test_customizable_shortcuts_rebind_and_persist(grid: Any) -> None:
     grid.locator("#view-review").click()
     stage = grid.locator("#wb-img-b")
     target_photo = stage.get_attribute("data-photo")
-    grid.keyboard.press("c")
+    grid.keyboard.press("x")
     expect(stage).to_have_attribute("data-photo", target_photo)
     expect(grid.locator("#wb-photo-state")).to_have_text("默认保留")
     with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
@@ -364,7 +367,7 @@ def test_customizable_shortcuts_rebind_and_persist(grid: Any) -> None:
     grid.locator("#nav-library").click()
     expect(drop_btn).to_have_text("Q")
     grid.locator("#shortcut-reset").click()
-    expect(drop_btn).to_have_text("C")
+    expect(drop_btn).to_have_text("X")
 
 
 def test_wrapup_keeps_keyboard_focus_and_restores_the_trigger(grid: Any) -> None:
@@ -595,14 +598,14 @@ def test_review_inbox_filters_done_groups_and_shows_empty_state_with_all_switch(
 
     grid.goto("http://localhost/#/review")
     grid.reload()
-    grid.locator("#wb-img-b").wait_for()
+    grid.locator("#workbench").wait_for()
     expect(grid.locator("#wb-filter-all")).to_have_attribute("aria-pressed", "true")
     expect(grid.locator("#wb-queue-list .queue-item")).to_have_count(len(groups))
     expect(grid.locator("#wb-img-b")).to_have_attribute(
         "data-photo", str(unviewed[1]["photos"][0]["id"])
     )
-    # 稳定时间轴下按 ArrowUp / ArrowLeft 可随时退回前面已看组
-    grid.keyboard.press("ArrowUp")
+    # 稳定时间轴下按 ArrowLeft 可随时退回前面已看组
+    grid.keyboard.press("ArrowLeft")
     expect(grid.locator("#wb-img-b")).to_have_attribute(
         "data-photo", str(unviewed[0]["photos"][0]["id"])
     )
@@ -692,16 +695,18 @@ def test_review_stable_timeline_auto_advance_and_boundary_hud(grid: Any) -> None
     grid.keyboard.press("ArrowUp")
     expect(stage).to_have_attribute("data-photo", cur_in_unreviewed)
 
-    # 切回全部，按 C 标不要自动前进下一张，回退确认处于 drop 状态，再按 C 恢复保留不跳转
+    # 切回全部，单图模式下按 X 标不要自动前进下一张，回退确认处于 drop 状态，再按 X 恢复保留不跳转
     grid.locator("#wb-filter-all").click()
+    if grid.locator("#wb-compare-grid").is_visible():
+        grid.keyboard.press("d")
     current_photo = stage.get_attribute("data-photo")
     with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
-        grid.keyboard.press("c")
+        grid.keyboard.press("x")
     expect(stage).not_to_have_attribute("data-photo", current_photo)
     grid.keyboard.press("ArrowLeft")
     expect(stage).to_have_attribute("data-photo", current_photo)
     expect(grid.locator("#wb-photo-state")).to_have_text("已标不要")
-    grid.keyboard.press("c")
+    grid.keyboard.press("x")
     expect(stage).to_have_attribute("data-photo", current_photo)
     expect(grid.locator("#wb-photo-state")).to_have_text("默认保留")
     expect(grid.locator("#wb-counts")).not_to_contain_text("本组已看")
@@ -864,7 +869,7 @@ def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
 
         expect(page.locator("#launch-view")).to_be_hidden()
         expect(page.locator("#app-rail")).to_be_visible()
-        expect(page.locator("#wb-img-b")).to_be_visible()
+        expect(page.locator("#workbench")).to_be_visible()
         expect(page.locator("#iris-portal")).to_be_hidden()
 
         # 暗房按 ? 唤出快捷键轻浮层，Esc 关闭
@@ -911,10 +916,12 @@ def test_review_group_dots_and_cross_group_anchor(grid: Any) -> None:
     multi_idx, multi = next((i, g) for i, g in enumerate(groups) if g["size"] >= 3)
     single = next((g for g in groups if g["size"] == 1), None)
 
-    # 通过组列表跳到多张组，验证组内微圆点数量、点击跳转与不要/保护圆点语义
+    # 通过组列表跳到多张组，切到单图视图验证组内微圆点数量、点击跳转与不要/保护圆点语义
     grid.locator("#wb-queue-toggle").click()
     grid.locator(f'#wb-queue-list .queue-item[data-cluster="{multi["id"]}"]').click()
     grid.locator("#wb-queue-toggle").click()
+    if grid.locator("#wb-compare-grid").is_visible():
+        grid.keyboard.press("d")
 
     dots = grid.locator("#wb-group-dots")
     expect(dots).to_be_visible()
@@ -1284,3 +1291,502 @@ def test_library_cache_info_card_and_reveal_cache(grid: Any) -> None:
     expect(grid.locator("#cache-reveal-status")).to_contain_text("headless-no-gui")
     expect(grid.locator("#btn-copy-cache-dir")).to_be_visible()
     grid.unroute("**/api/workspace/reveal-cache")
+
+
+def test_m3_compare_auto_2up_4up_d_toggle_and_live_refill(grid: Any) -> None:
+    """M3 快速对比：多张组自动进 4 格、D 键切换 1/2/4 格、1-4 选槽、淘汰就地补位与胶片带换槽。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": 1280, "height": 800})
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst = next(g for g in payload["groups"] if g["size"] >= 5)
+    ids = [str(p["id"]) for p in burst["photos"]]
+
+    grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
+    compare = grid.locator("#wb-compare-grid")
+    expect(compare).to_be_visible()
+    expect(compare).to_have_attribute("data-count", "4")
+    expect(compare.locator(".compare-slot")).to_have_count(4)
+    expect(compare.locator(".compare-slot").nth(0)).to_have_class("compare-slot is-focused")
+
+    # D 键循环切换 4 -> 1 -> 2 -> 4
+    grid.keyboard.press("d")
+    expect(compare).to_be_hidden()
+    expect(grid.locator("#wb-img-b")).to_be_visible()
+    grid.keyboard.press("d")
+    expect(compare).to_be_visible()
+    expect(compare).to_have_attribute("data-count", "2")
+    expect(compare.locator(".compare-slot")).to_have_count(2)
+    grid.keyboard.press("d")
+    expect(compare).to_have_attribute("data-count", "4")
+
+    # 按 2 聚焦第 2 槽，按 x 淘汰后自动就地补入组内第 5 张
+    grid.keyboard.press("2")
+    expect(compare.locator(".compare-slot").nth(1)).to_have_class("compare-slot is-focused")
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.keyboard.press("x")
+    expect(compare.locator(".compare-slot")).to_have_count(4)
+    expect(compare.locator(".compare-slot").nth(1)).to_have_attribute("data-photo", ids[4])
+
+    # 点击底部胶片带中未在对比池里的照片，将其换入当前聚焦槽位
+    grid.locator(f'#wb-strip .strip-item[data-photo="{ids[1]}"]').click()
+    expect(compare.locator(".compare-slot").nth(1)).to_have_attribute("data-photo", ids[1])
+
+    # 空间稳定：同组内继续淘汰到仅剩 2 张保留图，仍维持 2x2 is-quad 网格不跳变 1x2
+    grid.keyboard.press("1")
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.keyboard.press("x")
+    grid.keyboard.press("3")
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.keyboard.press("x")
+    expect(compare).to_have_class("wb-compare-grid is-quad")
+    expect(compare.locator(".compare-slot")).to_have_count(4)
+    expect(compare.locator(".compare-slot.is-empty")).to_have_count(1)
+
+
+def test_m3_compare_k_pick_and_drop_rest_with_z_undo_toast(grid: Any) -> None:
+    """M3 本屏晋级：K 仅淘汰本屏其余并补入未看图，最后一批才推进下一组，Z 键撤回。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": 1280, "height": 800})
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_idx, burst = next(
+        (i, g) for i, g in enumerate(payload["groups"])
+        if g["size"] >= 5 and i + 1 < len(payload["groups"])
+    )
+    ids = [str(p["id"]) for p in burst["photos"]]
+    next_group = payload["groups"][burst_idx + 1]
+
+    grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
+    compare = grid.locator("#wb-compare-grid")
+    expect(compare).to_be_visible()
+
+    # 星标槽位 2，保护槽位 3
+    grid.keyboard.press("2")
+    with grid.expect_response(lambda r: "/marks" in r.url and r.ok):
+        grid.keyboard.press("s")
+    expect(
+        compare.locator(".compare-slot").nth(1).locator(".compare-slot-pill.is-star")
+    ).to_be_visible()
+    grid.keyboard.press("3")
+    with grid.expect_response(lambda r: "/marks" in r.url and r.ok):
+        grid.keyboard.press("a")
+    expect(
+        compare.locator(".compare-slot").nth(2).locator(".compare-slot-pill.is-lock")
+    ).to_be_visible()
+
+    # 第 1 次按 E（5 张组：本屏 4 张 + 1 张未看）：仅淘汰本屏未选的 2 张，补进剩余 1 张
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions/batch") and r.ok):
+        grid.keyboard.press("e")
+    expect(grid.locator("#pick-undo-bar")).to_be_visible()
+    expect(grid.locator("#pick-undo-text")).to_contain_text("已淘汰 2 张 · 补进本组剩余 1 张")
+    expect(compare).to_have_class("wb-compare-grid is-quad")
+    expect(compare.locator(f'.compare-slot[data-photo="{ids[4]}"]')).to_be_visible()
+    expect(compare.locator(".compare-slot.is-empty")).to_have_count(1)
+
+    after_k1 = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_after_k1 = next(g for g in after_k1["groups"] if g["id"] == burst["id"])
+    kept_after_k1 = {str(p["id"]) for p in burst_after_k1["photos"] if p["decision"] != "drop"}
+    assert kept_after_k1 == {ids[1], ids[2], ids[4]}
+
+    # 第 2 次按 Space（左手本屏晋级，组内已无未看图）：淘汰第 5 张，标记已看并推进到下一组
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions/batch") and r.ok):
+        grid.keyboard.press(" ")
+    expect(grid.locator("#pick-undo-bar")).to_be_visible()
+    expect(grid.locator("#pick-undo-text")).to_contain_text("已淘汰 1 张 · 已切下一组")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(next_group["photos"][0]["id"])
+    )
+
+    after_k2 = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_after_k2 = next(g for g in after_k2["groups"] if g["id"] == burst["id"])
+    kept_after_k2 = {str(p["id"]) for p in burst_after_k2["photos"] if p["decision"] != "drop"}
+    assert kept_after_k2 == {ids[1], ids[2]}
+
+    # 按 Z 撤回：恢复第 5 张并跳回该组
+    with grid.expect_response(
+        lambda r: "/api/decisions/batch/" in r.url and r.request.method == "DELETE" and r.ok
+    ):
+        grid.keyboard.press("z")
+    expect(grid.locator("#pick-undo-bar")).to_be_hidden()
+    after_z = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_restored = next(g for g in after_z["groups"] if g["id"] == burst["id"])
+    kept_after_z = {str(p["id"]) for p in burst_restored["photos"] if p["decision"] != "drop"}
+    assert kept_after_z == {ids[1], ids[2], ids[4]}
+
+
+def test_m3_compare_shift_c_drop_screen_and_c_empties_group_auto_advance(grid: Any) -> None:
+    """M3：Shift+X 本屏全不要（补位/推进+Z 撤回），以及 X 淘汰最后 1 张自动推进+Z 撤回。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": 1280, "height": 800})
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_idx, burst = next(
+        (i, g) for i, g in enumerate(payload["groups"])
+        if g["size"] >= 5 and i + 1 < len(payload["groups"])
+    )
+    ids = [str(p["id"]) for p in burst["photos"]]
+    next_group = payload["groups"][burst_idx + 1]
+
+    grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
+    compare = grid.locator("#wb-compare-grid")
+    expect(compare).to_be_visible()
+
+    # Shift+X：淘汰本屏 4 张，自动补进组内剩余 1 张（ids[4]），停留在当前组
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions/batch") and r.ok):
+        grid.keyboard.press("Shift+X")
+    expect(grid.locator("#pick-undo-bar")).to_be_visible()
+    expect(grid.locator("#pick-undo-text")).to_contain_text("已淘汰本屏 4 张 · 补进本组剩余 1 张")
+    expect(compare.locator(f'.compare-slot[data-photo="{ids[4]}"]')).to_be_visible()
+
+    # 按 Z 撤回 Shift+X，恢复全部 4 张
+    with grid.expect_response(
+        lambda r: "/api/decisions/batch/" in r.url and r.request.method == "DELETE" and r.ok
+    ):
+        grid.keyboard.press("z")
+    expect(compare.locator(".compare-slot.is-empty")).to_have_count(0)
+
+    # 再次 Shift+X 留最后 1 张，然后按 X 淘汰最后 1 张 -> 自动推进下一组，Z 撤回
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions/batch") and r.ok):
+        grid.keyboard.press("Shift+X")
+    expect(compare.locator(".compare-slot.is-empty")).to_have_count(3)
+    last_id = compare.locator(".compare-slot:not(.is-empty)").first.get_attribute("data-photo")
+    assert last_id is not None
+
+    with grid.expect_response(lambda r: r.url.endswith("/api/decisions") and r.ok):
+        grid.keyboard.press("x")
+    expect(grid.locator("#pick-undo-bar")).to_be_visible()
+    expect(grid.locator("#pick-undo-text")).to_contain_text("已淘汰本组最后 1 张")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(next_group["photos"][0]["id"])
+    )
+
+    with grid.expect_response(
+        lambda r: f"/api/decisions/{last_id}" in r.url and r.request.method == "DELETE" and r.ok
+    ):
+        grid.keyboard.press("z")
+    expect(grid.locator("#pick-undo-bar")).to_be_hidden()
+    expect(grid.locator("#wb-img-b")).to_have_attribute("data-photo", last_id)
+
+
+def test_m3_compare_sync_100_zoom_pan_and_shift_offset(tmp_path: Path) -> None:
+    """M3 快速对比：滚轮无模式放大与 Enter 2.5x、transform 同步平移、Shift 微调、Esc/滚轮还原。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    import piexif
+    from PIL import Image, ImageDraw
+
+    folder = tmp_path / "zoom-burst"
+    folder.mkdir()
+    for i in range(4):
+        img = Image.new("RGB", (800, 600), (20 + i * 30, 60, 120))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([60, 60, 740, 540], outline=(240, 240, 240), width=10)
+        exif = piexif.dump({
+            "0th": {piexif.ImageIFD.Model: b"TestCam"},
+            "Exif": {piexif.ExifIFD.DateTimeOriginal: f"2026:06:01 12:00:0{i}".encode()},
+        })
+        img.save(folder / f"ZOOM_{i + 1:04d}.jpg", "JPEG", exif=exif)
+    db = tmp_path / "zoom.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db)
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1000, "height": 700})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/review")
+        compare = page.locator("#wb-compare-grid")
+        expect(compare).to_be_visible()
+        expect(compare.locator(".compare-slot")).to_have_count(4)
+        pill = page.locator("#wb-zoom-pill")
+        expect(pill).to_be_hidden()
+
+        # 1. 无模式滚轮放大：在槽位 1 上向上滚轮，所有照片槽同步放大、原地升级 /full/ 并出现缩放胶囊
+        slot0 = compare.locator(".compare-slot-media").nth(0)
+        box0 = slot0.bounding_box()
+        assert box0 is not None
+        page.mouse.move(box0["x"] + box0["width"] * 0.65, box0["y"] + box0["height"] * 0.4)
+        page.mouse.wheel(0, -180)
+        page.mouse.wheel(0, -180)
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(4)
+        expect(pill).to_be_visible()
+        expect(pill).to_contain_text("×")
+        expect(pill).to_contain_text("拖动同步平移")
+        wheel_state = page.evaluate("""() => {
+          const imgs = [...document.querySelectorAll('.compare-slot-img')];
+          return imgs.map(i => ({
+            scale: parseFloat(i.dataset.scale || '1'),
+            tx: parseFloat(i.dataset.tx || '0'),
+            ty: parseFloat(i.dataset.ty || '0'),
+            src: i.getAttribute('src') || '',
+          }));
+        }""")
+        assert wheel_state[0]["scale"] > 1.5
+        assert all("/full/" in s["src"] for s in wheel_state)
+        assert abs(wheel_state[0]["scale"] - wheel_state[1]["scale"]) < 0.01
+
+        # 2. 直接拖拽槽位 1，验证所有槽位 CSS transform 同步平移
+        page.mouse.move(box0["x"] + box0["width"] / 2, box0["y"] + box0["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(
+            box0["x"] + box0["width"] / 2 - 90,
+            box0["y"] + box0["height"] / 2 - 50,
+            steps=5,
+        )
+        page.mouse.up()
+        after_sync = page.evaluate("""() => {
+          const imgs = [...document.querySelectorAll('.compare-slot-img')];
+          return imgs.map(i => [parseFloat(i.dataset.tx || '0'), parseFloat(i.dataset.ty || '0')]);
+        }""")
+        assert after_sync[0][0] < wheel_state[0]["tx"]
+        assert abs(after_sync[0][0] - after_sync[1][0]) <= 2.0
+
+        # 3. Shift+拖拽槽位 2 微调独立偏移，槽位 1 保持不变
+        slot1 = compare.locator(".compare-slot-media").nth(1)
+        box1 = slot1.bounding_box()
+        assert box1 is not None
+        page.keyboard.down("Shift")
+        page.mouse.move(box1["x"] + box1["width"] / 2, box1["y"] + box1["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(box1["x"] + box1["width"] / 2 + 60, box1["y"] + box1["height"] / 2, steps=4)
+        page.mouse.up()
+        page.keyboard.up("Shift")
+        after_shift = page.evaluate("""() => {
+          const imgs = [...document.querySelectorAll('.compare-slot-img')];
+          return imgs.map(i => [parseFloat(i.dataset.tx || '0'), parseFloat(i.dataset.ty || '0')]);
+        }""")
+        assert abs(after_shift[0][0] - after_sync[0][0]) <= 2.0
+        assert after_shift[1][0] != after_sync[1][0]
+
+        # 4. Esc 还原到 1.0x，缩放胶囊自动隐藏；Enter 切 2.5x，再向下滚轮缩回 1.0x
+        page.keyboard.press("Escape")
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(0)
+        expect(pill).to_be_hidden()
+
+        page.keyboard.press("Enter")
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(4)
+        expect(pill).to_contain_text("2.5×")
+        for _ in range(6):
+            page.mouse.wheel(0, 180)
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(0)
+        expect(pill).to_be_hidden()
+
+        context.close()
+        browser.close()
+
+
+def test_m3_compare_sharpness_sort_toggle_and_persistence(tmp_path: Path) -> None:
+    """M3 快速对比：清晰度优先排序开关持久化到 localStorage，最清晰照片排到 1 号槽。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    import piexif
+    from PIL import Image
+
+    def _exif(sec: int) -> bytes:
+        return piexif.dump({
+            "0th": {piexif.ImageIFD.Model: b"TestCam"},
+            "Exif": {piexif.ExifIFD.DateTimeOriginal: f"2026:06:02 12:00:0{sec}".encode()},
+        })
+
+    folder = tmp_path / "sharpness-burst"
+    folder.mkdir()
+    # 2 张纯色模糊图 + 1 张高对比棋盘格清晰图
+    Image.new("RGB", (256, 256), (90, 90, 90)).save(folder / "A_blur_1.jpg", "JPEG", exif=_exif(1))
+    Image.new("RGB", (256, 256), (110, 110, 110)).save(
+        folder / "B_blur_2.jpg", "JPEG", exif=_exif(2),
+    )
+    sharp = Image.new("RGB", (256, 256), (0, 0, 0))
+    px = sharp.load()
+    assert px is not None
+    for y in range(256):
+        for x in range(256):
+            if ((x // 4) + (y // 4)) % 2 == 0:
+                px[x, y] = (255, 255, 255)
+    sharp.save(folder / "C_sharp_3.jpg", "JPEG", exif=_exif(3))
+
+    db = tmp_path / "sharpness.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db)
+    scores.run(db)
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1100, "height": 700})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/review")
+        compare = page.locator("#wb-compare-grid")
+        expect(compare).to_be_visible()
+        sort_btn = page.locator("#wb-compare-sort")
+        expect(sort_btn).to_be_visible()
+        expect(sort_btn).to_have_attribute("aria-pressed", "false")
+        expect(compare.locator(".compare-slot-sharpness").first).to_be_visible()
+
+        # 切到清晰度优先，最清晰的 C_sharp_3.jpg 应排到 1 号槽
+        sort_btn.click()
+        expect(sort_btn).to_have_attribute("aria-pressed", "true")
+        assert page.evaluate("localStorage.getItem('cull:compare-sort')") == "sharpness"
+        expect(compare.locator(".compare-slot").nth(0).locator(".compare-slot-name")).to_have_text(
+            "C_sharp_3.jpg"
+        )
+
+        # 点击排序按钮后立刻按 Enter 应进入 100% 缩放，而非再次切回排序按钮
+        page.keyboard.press("Enter")
+        expect(sort_btn).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("#wb-100")).to_have_attribute("aria-pressed", "true")
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(3)
+        page.keyboard.press("Escape")
+        expect(compare.locator(".compare-slot-media.is-zoomed")).to_have_count(0)
+
+        # 刷新后保持清晰度优先
+        page.reload()
+        expect(page.locator("#wb-compare-sort")).to_have_attribute("aria-pressed", "true")
+        expect(
+            page.locator("#wb-compare-grid .compare-slot").nth(0).locator(".compare-slot-name")
+        ).to_have_text("C_sharp_3.jpg")
+        context.close()
+        browser.close()
+
+
+@pytest.mark.parametrize("width", [768, 1024])
+def test_responsive_all_five_views_narrow_and_split_screen(grid: Any, width: int) -> None:
+    """分屏/窄屏（768px / 1024px）下 5 大视图均无横向溢出，暗房顶栏不竖排折行且不重叠。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": width, "height": 900})
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst = next(g for g in payload["groups"] if g["size"] >= 4)
+
+    # 1. 暗房 2x2 对比视图
+    grid.locator(f'.photo[data-photo="{burst["photos"][0]["id"]}"] .photo-open').click()
+    expect(grid.locator("#wb-compare-grid")).to_be_visible()
+    review_metrics = grid.evaluate("""() => {
+      const head = document.querySelector('#workbench .wb-head');
+      const title = document.getElementById('wb-title');
+      const sub = document.getElementById('wb-position');
+      const foot = document.querySelector('#workbench .wb-foot');
+      const dock = document.querySelector('#workbench .floating-dock');
+      const controls = [...head.querySelectorAll('button')].filter(b => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      let overlap = false;
+      for (let i = 0; i < controls.length; i++) {
+        const a = controls[i].getBoundingClientRect();
+        for (let j = i + 1; j < controls.length; j++) {
+          const b = controls[j].getBoundingClientRect();
+          if (a.left < b.right - 1 && a.right > b.left + 1 &&
+              a.top < b.bottom - 1 && a.bottom > b.top + 1) {
+            overlap = true;
+          }
+        }
+      }
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        headHeight: head.getBoundingClientRect().height,
+        titleHeight: title.getBoundingClientRect().height,
+        subHeight: sub.getBoundingClientRect().height,
+        dockRight: dock.getBoundingClientRect().right,
+        footRight: foot.getBoundingClientRect().right,
+        overlap,
+      };
+    }""")
+    assert not review_metrics["overflowX"], review_metrics
+    assert review_metrics["headHeight"] <= 88, review_metrics
+    assert review_metrics["titleHeight"] <= 28, review_metrics
+    assert review_metrics["subHeight"] <= 28, review_metrics
+    assert not review_metrics["overlap"], review_metrics
+    assert review_metrics["dockRight"] <= width + 1, review_metrics
+
+    # 2-5. 总览、相册、待删清单、图库设置均无横向溢出
+    for nav_id, view_id in [
+        ("#view-overview", "#overview-view"),
+        ("#view-grid", "#grid-view"),
+        ("#nav-trash", "#trash-view"),
+        ("#nav-library", "#library-view"),
+    ]:
+        grid.locator(nav_id).click()
+        expect(grid.locator(view_id)).to_be_visible()
+        overflow = grid.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        assert not overflow, f"{view_id} overflowed horizontally at {width}px"
+
+
+def test_m3_compare_2d_spatial_arrow_navigation(grid: Any) -> None:
+    """2x2 对比模式下 2D 空间方向键：0->1->3->1->0、上下行不误跨组、左右边缘跨组。"""
+    expect = pytest.importorskip("playwright.sync_api").expect
+    grid.set_viewport_size({"width": 1280, "height": 800})
+    payload = grid.evaluate("fetch('/api/session').then(r => r.json())")
+    burst_idx, burst = next(
+        (i, g) for i, g in enumerate(payload["groups"])
+        if g["size"] >= 4 and 0 < i < len(payload["groups"]) - 1
+    )
+    prev_group = payload["groups"][burst_idx - 1]
+    next_group = payload["groups"][burst_idx + 1]
+    ids = [str(p["id"]) for p in burst["photos"]]
+
+    grid.locator(f'.photo[data-photo="{ids[0]}"] .photo-open').click()
+    compare = grid.locator("#wb-compare-grid")
+    expect(compare).to_be_visible()
+    expect(compare.locator(".compare-slot").nth(0)).to_have_class("compare-slot is-focused")
+
+    # 顶行按 ArrowUp 保持不动（不误跨上一组）
+    grid.keyboard.press("ArrowUp")
+    expect(compare.locator(".compare-slot").nth(0)).to_have_class("compare-slot is-focused")
+    expect(grid.locator("#wb-img-b")).to_have_attribute("data-photo", ids[0])
+
+    # ArrowRight: 0 -> 1
+    grid.keyboard.press("ArrowRight")
+    expect(compare.locator(".compare-slot").nth(1)).to_have_class("compare-slot is-focused")
+
+    # ArrowDown: 1 -> 3（不误跨下一组）
+    grid.keyboard.press("ArrowDown")
+    expect(compare.locator(".compare-slot").nth(3)).to_have_class("compare-slot is-focused")
+    expect(grid.locator("#wb-img-b")).to_have_attribute("data-photo", ids[3])
+
+    # 底行再按 ArrowDown 保持不动
+    grid.keyboard.press("ArrowDown")
+    expect(compare.locator(".compare-slot").nth(3)).to_have_class("compare-slot is-focused")
+
+    # ArrowUp: 3 -> 1；ArrowLeft: 1 -> 0
+    grid.keyboard.press("ArrowUp")
+    expect(compare.locator(".compare-slot").nth(1)).to_have_class("compare-slot is-focused")
+    grid.keyboard.press("ArrowLeft")
+    expect(compare.locator(".compare-slot").nth(0)).to_have_class("compare-slot is-focused")
+
+    # 左列按 ArrowLeft 跨到上一组
+    grid.keyboard.press("ArrowLeft")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(prev_group["photos"][-1]["id"])
+    )
+
+    # 回到本组右列槽位 1，按 ArrowRight 跨到下一组
+    grid.locator(f'#wb-strip .strip-item[data-photo="{ids[1]}"]').click()
+    expect(compare.locator(".compare-slot").nth(1)).to_have_class("compare-slot is-focused")
+    grid.keyboard.press("ArrowRight")
+    expect(grid.locator("#wb-img-b")).to_have_attribute(
+        "data-photo", str(next_group["photos"][0]["id"])
+    )

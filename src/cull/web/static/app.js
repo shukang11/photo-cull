@@ -8,6 +8,9 @@ const GRID_SIZE = 160;
 const STAGE_SIZE = 1600;
 const STRIP_SIZE = 160;
 const STRIP_RADIUS = 6;
+const ZOOM_MIN = 1.0;
+const ZOOM_MAX = 6.0;
+const ZOOM_DEFAULT_ENTER = 2.5;
 const DAY_NAMES = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 const GROUP_FEEDBACK = { mismerge: "合错了", missed: "漏合了" };
 const CALIBRATE = document.body.dataset.calibrate === "1";
@@ -23,6 +26,7 @@ const LAUNCH_TRANSITION_STORAGE_KEY = "cull:launch-transition";
 const VISITED_LIBS_STORAGE_KEY = "cull:visited-libs.v1";
 const MEDIA_MUTED_STORAGE_KEY = "cull:media-muted";
 const GRID_VIDEO_PREVIEW_STORAGE_KEY = "cull:grid-video-preview";
+const COMPARE_SORT_STORAGE_KEY = "cull:compare-sort";
 const DEFAULT_LAUNCH_TRANSITION = "iris-relay"; // "iris-relay"（接力光圈破框） | "matrix"（纯点阵显影）
 const VIEW_TO_HASH = {
   overview: "#/overview",
@@ -39,7 +43,7 @@ const HASH_TO_VIEW = {
   "#/trash": "trash",
   "#/library": "library",
 };
-const DEFAULT_SHORTCUTS = { drop: "c", lock: "a", star: "s" };
+const DEFAULT_SHORTCUTS = { drop: "x", lock: "a", star: "s" };
 const RESERVED_SHORTCUT_KEYS = new Set([
   "arrowleft", "arrowright", "arrowup", "arrowdown",
   "enter", "escape", "tab", " ", "backspace", "delete",
@@ -50,6 +54,17 @@ function loadShortcuts() {
     const raw = window.localStorage.getItem(SHORTCUT_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SHORTCUTS };
     const parsed = JSON.parse(raw);
+    // 将旧版未修改过的默认键位（不要 C / 保护 A / 星标 S）平滑迁移到 X
+    if (
+      parsed &&
+      String(parsed.drop || "").toLowerCase() === "c" &&
+      String(parsed.lock || "").toLowerCase() === "a" &&
+      String(parsed.star || "").toLowerCase() === "s"
+    ) {
+      const migrated = { ...DEFAULT_SHORTCUTS };
+      saveShortcuts(migrated);
+      return migrated;
+    }
     const merged = { ...DEFAULT_SHORTCUTS };
     for (const kind of Object.keys(DEFAULT_SHORTCUTS)) {
       const value = typeof parsed[kind] === "string" ? parsed[kind].toLowerCase() : "";
@@ -107,6 +122,23 @@ function loadGridVideoPreviewMode() {
 function saveGridVideoPreviewMode(mode) {
   try {
     window.localStorage.setItem(GRID_VIDEO_PREVIEW_STORAGE_KEY, mode === "hover" ? "hover" : "viewport");
+  } catch {
+    // 隐私模式等禁用存储时静默回退到内存态
+  }
+}
+
+function loadCompareSort() {
+  try {
+    const stored = window.localStorage.getItem(COMPARE_SORT_STORAGE_KEY);
+    return stored === "sharpness" ? "sharpness" : "time";
+  } catch {
+    return "time";
+  }
+}
+
+function saveCompareSort(mode) {
+  try {
+    window.localStorage.setItem(COMPARE_SORT_STORAGE_KEY, mode === "sharpness" ? "sharpness" : "time");
   } catch {
     // 隐私模式等禁用存储时静默回退到内存态
   }
@@ -225,6 +257,18 @@ const state = {
   liveHoverTimer: null,
   liveHolding: false,
   liveHovering: false,
+  compareLayoutPref: "auto", // "auto" | 1 | 2 | 4
+  compareGroupLayout: null, // 当前组锁定的网格数（2 | 4），避免同组内突然 2x2 -> 1x2 跳变
+  compareSort: loadCompareSort(), // "time" | "sharpness"
+  compareGroupId: null,
+  compareSlots: [],
+  compareFocusedSlot: 0,
+  compareManualSwapId: null,
+  pendingComparePreferId: null,
+  zoomScale: 1.0,
+  zoomPan: { x: 0, y: 0 },
+  compareSlotOffsets: new Map(),
+  pickUndo: null,
   diagnostic: false,
   focus: null, // {groupId, index}
   stripInitialized: false,
@@ -306,6 +350,19 @@ function record(kind, data = {}) {
     payload: data.payload ?? {},
   });
   if (trace.queue.length >= 20) flushTrace();
+}
+
+function recordInteraction(type, fields = {}) {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  const inCompare = isCompareActive(group);
+  const mode = inCompare ? "compare" : "single";
+  const layout = inCompare ? effectiveCompareCount(group) : 1;
+  record("note", {
+    clusterId: group ? group.id : null,
+    photoId: photo ? photo.id : null,
+    payload: { type, mode, layout, ...fields },
+  });
 }
 
 async function flushTrace() {
@@ -681,8 +738,9 @@ function setActiveView(view, options = {}) {
     syncHashForView(view, Boolean(options.replaceHash));
   }
   if (view !== "review") {
-    state.zoom = false;
+    resetZoomState();
     stopDarkroomMedia();
+    stopCompareVideos();
   }
   if (view !== "grid") {
     pauseAllGridVideos();
@@ -2184,22 +2242,13 @@ function wasViewed(photoId) {
   return state.session?.review?.viewed?.includes(photoId) ?? false;
 }
 
-function recordDisplayedPhoto() {
-  const image = el("wb-img-b");
-  const video = el("wb-video");
-  const photo = focusedPhoto();
-  if (!photo || state.activeView !== "review" || document.hidden ||
-      wasViewed(photo.id) || pendingViews.has(photo.id)) return;
-  if (isVideoPhoto(photo)) {
-    if (!video || video.dataset.photo !== String(photo.id)) return;
-  } else {
-    if (image.dataset.photo !== String(photo.id) || image.currentSrc !== image.src ||
-        !image.complete || !image.naturalWidth) return;
-  }
-  pendingViews.add(photo.id);
+function markPhotoViewedById(photoId) {
+  if (!photoId || state.activeView !== "review" || document.hidden ||
+      wasViewed(photoId) || pendingViews.has(photoId)) return;
+  pendingViews.add(photoId);
   viewWrites = viewWrites.then(async () => {
     try {
-      const { review } = await api(`/api/photos/${photo.id}/viewed`, {
+      const { review } = await api(`/api/photos/${photoId}/viewed`, {
         method: "PUT", keepalive: true,
       });
       const currentGroup = focusedGroup();
@@ -2222,9 +2271,25 @@ function recordDisplayedPhoto() {
     } catch (error) {
       showRequestError(error);
     } finally {
-      pendingViews.delete(photo.id);
+      pendingViews.delete(photoId);
     }
   });
+}
+
+function recordDisplayedPhoto() {
+  if (isCompareActive()) return;
+  const image = el("wb-img-b");
+  const video = el("wb-video");
+  const photo = focusedPhoto();
+  if (!photo || state.activeView !== "review" || document.hidden ||
+      wasViewed(photo.id) || pendingViews.has(photo.id)) return;
+  if (isVideoPhoto(photo)) {
+    if (!video || video.dataset.photo !== String(photo.id)) return;
+  } else {
+    if (image.dataset.photo !== String(photo.id) || image.currentSrc !== image.src ||
+        !image.complete || !image.naturalWidth) return;
+  }
+  markPhotoViewedById(photo.id);
 }
 
 function reviewOf(groupId) {
@@ -2565,6 +2630,919 @@ function photoCard(group, photo, index) {
   return { card, box, corners };
 }
 
+// ------------------------------------------------------------------ M3 快速对比模式
+
+const predecodedUrls = new Set();
+
+function sortedGroupPhotos(group) {
+  if (!group || !Array.isArray(group.photos)) return [];
+  if (state.compareSort !== "sharpness") return [...group.photos];
+  return [...group.photos].sort((a, b) => {
+    const aValid = !isVideoPhoto(a) && typeof a.sharpness === "number" && Number.isFinite(a.sharpness);
+    const bValid = !isVideoPhoto(b) && typeof b.sharpness === "number" && Number.isFinite(b.sharpness);
+    if (aValid && bValid) return b.sharpness - a.sharpness;
+    if (aValid) return -1;
+    if (bValid) return 1;
+    return 0;
+  });
+}
+
+function activeGroupPhotos(group) {
+  return sortedGroupPhotos(group).filter((p) => p.decision !== "drop");
+}
+
+function effectiveCompareCount(group) {
+  if (!group || group.size <= 1) return 1;
+  const active = activeGroupPhotos(group);
+  if (active.length === 0) return 1;
+  if (state.compareLayoutPref === 1) return 1;
+  if (state.compareLayoutPref === 2) return 2;
+  if (state.compareLayoutPref === 4) return 4;
+  if (state.compareGroupId === group.id && state.compareGroupLayout !== null) {
+    return state.compareGroupLayout;
+  }
+  if (active.length <= 1) return 1;
+  return active.length >= 3 ? 4 : 2;
+}
+
+function isCompareActive(group = focusedGroup()) {
+  return state.activeView === "review" && Boolean(group) && effectiveCompareCount(group) > 1;
+}
+
+function stopCompareVideos() {
+  const grid = el("wb-compare-grid");
+  if (!grid) return;
+  for (const video of grid.querySelectorAll("video")) {
+    try {
+      video.pause();
+    } catch {
+      // 忽略暂停异常
+    }
+  }
+}
+
+function syncComparePool(group, { forceRebuild = false, preferPhotoId = null } = {}) {
+  if (!group) {
+    state.compareGroupId = null;
+    state.compareGroupLayout = null;
+    state.compareSlots = [];
+    state.compareFocusedSlot = 0;
+    return 1;
+  }
+  const active = activeGroupPhotos(group);
+  const activeIds = active.map((p) => p.id);
+  const activeSet = new Set(activeIds);
+  const groupChanged = state.compareGroupId !== group.id;
+  if (groupChanged) {
+    resetZoomState();
+    state.compareManualSwapId = null;
+    state.compareGroupLayout = activeIds.length >= 3 ? 4 : activeIds.length === 2 ? 2 : null;
+  }
+  const targetCount = effectiveCompareCount(group);
+  if (targetCount <= 1) {
+    state.compareGroupId = group.id;
+    state.compareSlots = [];
+    state.compareFocusedSlot = 0;
+    return 1;
+  }
+
+  if (groupChanged || forceRebuild || state.compareSlots.length === 0) {
+    const slots = activeIds.slice(0, targetCount);
+    while (slots.length < targetCount) slots.push(null);
+    if (preferPhotoId != null && activeSet.has(preferPhotoId)) {
+      const existing = slots.indexOf(preferPhotoId);
+      if (existing >= 0) {
+        state.compareFocusedSlot = existing;
+      } else {
+        const replaceIdx = Math.max(0, slots.findLastIndex((x) => x !== null));
+        slots[replaceIdx] = preferPhotoId;
+        state.compareFocusedSlot = replaceIdx;
+      }
+    } else {
+      state.compareFocusedSlot = Math.max(0, slots.findIndex((x) => x !== null));
+    }
+    state.compareSlots = slots;
+    state.compareGroupId = group.id;
+  } else {
+    const next = [...state.compareSlots];
+    // 保持槽位空间稳定：已淘汰槽位优先就地补入下一张未展示照片；无余图时置 null 保留暗色占位格
+    for (let i = 0; i < next.length; i++) {
+      const id = next[i];
+      if (id !== null && !activeSet.has(id) && id !== state.compareManualSwapId) {
+        const replacement = activeIds.find((cand) => !next.includes(cand));
+        next[i] = replacement !== undefined ? replacement : null;
+      }
+    }
+    // 补满已空槽位（例如撤回恢复或扩容时）
+    for (let i = 0; i < next.length; i++) {
+      if (next[i] === null) {
+        const extra = activeIds.find((cand) => !next.includes(cand));
+        if (extra !== undefined) next[i] = extra;
+      }
+    }
+    while (next.length < targetCount) {
+      const extra = activeIds.find((cand) => !next.includes(cand));
+      next.push(extra !== undefined ? extra : null);
+    }
+    let finalSlots = next;
+    if (finalSlots.length > targetCount) {
+      const focusedId = finalSlots[state.compareFocusedSlot];
+      const nonNull = finalSlots.filter((id) => id !== null);
+      finalSlots = nonNull.slice(0, targetCount);
+      if (focusedId != null && !finalSlots.includes(focusedId) && finalSlots.length > 0) {
+        finalSlots[finalSlots.length - 1] = focusedId;
+        state.compareFocusedSlot = finalSlots.length - 1;
+      }
+      while (finalSlots.length < targetCount) finalSlots.push(null);
+    }
+    state.compareSlots = finalSlots;
+    if (
+      state.compareFocusedSlot < 0 ||
+      state.compareFocusedSlot >= finalSlots.length ||
+      finalSlots[state.compareFocusedSlot] === null
+    ) {
+      const firstValid = finalSlots.findIndex((id) => id !== null);
+      state.compareFocusedSlot = firstValid >= 0 ? firstValid : 0;
+    }
+  }
+
+  const focusedId = state.compareSlots[state.compareFocusedSlot];
+  if (focusedId != null) {
+    const origIdx = group.photos.findIndex((p) => p.id === focusedId);
+    if (origIdx >= 0) {
+      state.focus = { groupId: group.id, index: origIdx };
+    }
+  }
+  return targetCount;
+}
+
+function resetZoomState() {
+  state.zoomScale = ZOOM_MIN;
+  state.zoom = false;
+  state.zoomPan = { x: 0, y: 0 };
+  state.compareSlotOffsets.clear();
+  const pill = el("wb-zoom-pill");
+  if (pill) pill.hidden = true;
+}
+
+function zoomMaxTranslate(container, img, scale) {
+  const s = Math.max(ZOOM_MIN, scale);
+  const baseW = (img && img.offsetWidth) || (container && container.clientWidth) || 1;
+  const baseH = (img && img.offsetHeight) || (container && container.clientHeight) || 1;
+  return {
+    maxTx: Math.max(0, (baseW * (s - 1)) / 2),
+    maxTy: Math.max(0, (baseH * (s - 1)) / 2),
+  };
+}
+
+function clampNum(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function applyZoomTransforms() {
+  const wasZoom = state.zoom;
+  const zoomed = state.zoomScale > 1.001;
+  state.zoom = zoomed;
+  if (!zoomed) {
+    state.zoomScale = ZOOM_MIN;
+    state.zoomPan = { x: 0, y: 0 };
+    state.compareSlotOffsets.clear();
+  }
+  const s = state.zoomScale;
+  const fitBtn = el("wb-fit");
+  const zoomBtn = el("wb-100");
+  if (fitBtn) fitBtn.setAttribute("aria-pressed", String(!zoomed));
+  if (zoomBtn) zoomBtn.setAttribute("aria-pressed", String(zoomed));
+
+  const inCompare = isCompareActive();
+  const pill = el("wb-zoom-pill");
+  if (pill) {
+    if (zoomed && state.activeView === "review") {
+      pill.textContent = inCompare
+        ? `${s.toFixed(1)}× · 拖动同步平移 · Shift 微调单格 · Esc 还原`
+        : `${s.toFixed(1)}× · 拖动平移 · Esc 还原`;
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+  }
+
+  if (inCompare) {
+    const grid = el("wb-compare-grid");
+    if (!grid || grid.hidden) return;
+    for (const slot of grid.querySelectorAll(".compare-slot")) {
+      const media = slot.querySelector(".compare-slot-media");
+      const img = slot.querySelector(".compare-slot-img");
+      if (!media || !img) continue;
+      const slotIdx = Number(media.dataset.slot || 0);
+      const photoId = slot.dataset.photo;
+      media.classList.toggle("is-zoomed", zoomed);
+      if (zoomed) {
+        if (photoId && img.dataset.fullLoaded !== "1") {
+          img.dataset.fullLoaded = "1";
+          img.src = `/full/${photoId}`;
+        }
+        const { maxTx, maxTy } = zoomMaxTranslate(media, img, s);
+        const offset = state.compareSlotOffsets.get(slotIdx) || { dx: 0, dy: 0 };
+        const tx = clampNum(state.zoomPan.x * maxTx + offset.dx, -maxTx, maxTx);
+        const ty = clampNum(state.zoomPan.y * maxTy + offset.dy, -maxTy, maxTy);
+        img.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${s.toFixed(4)})`;
+        img.dataset.scale = s.toFixed(2);
+        img.dataset.tx = tx.toFixed(1);
+        img.dataset.ty = ty.toFixed(1);
+      } else {
+        img.style.transform = "";
+        img.dataset.scale = "1.00";
+        img.dataset.tx = "0.0";
+        img.dataset.ty = "0.0";
+      }
+    }
+    return;
+  }
+
+  const image = el("wb-img-b");
+  const frame = el("wb-frame");
+  const photo = focusedPhoto();
+  if (!image || !frame || !photo || isVideoPhoto(photo)) return;
+  image.classList.toggle("is-zoomed", zoomed);
+  frame.classList.toggle("is-zoomed", zoomed);
+  if (zoomed) {
+    if (image.dataset.zoom !== "true") {
+      image.dataset.zoom = "true";
+      image.src = `/full/${photo.id}`;
+    }
+    const { maxTx, maxTy } = zoomMaxTranslate(frame, image, s);
+    const tx = clampNum(state.zoomPan.x * maxTx, -maxTx, maxTx);
+    const ty = clampNum(state.zoomPan.y * maxTy, -maxTy, maxTy);
+    image.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${s.toFixed(4)})`;
+    image.dataset.scale = s.toFixed(2);
+    image.dataset.tx = tx.toFixed(1);
+    image.dataset.ty = ty.toFixed(1);
+  } else {
+    image.style.transform = "";
+    image.dataset.scale = "1.00";
+    image.dataset.tx = "0.0";
+    image.dataset.ty = "0.0";
+    if (image.dataset.zoom === "true") {
+      image.dataset.zoom = "false";
+    }
+  }
+  if (wasZoom !== zoomed && photo.has_live) {
+    syncLivePhoto(photo, false);
+  }
+}
+
+function handleZoomWheel(event, container, img) {
+  if (state.activeView !== "review") return;
+  event.preventDefault();
+  const oldScale = state.zoomScale;
+  const sensitivity = event.ctrlKey ? 0.012 : 0.0025;
+  const delta = clampNum(event.deltaY, -180, 180);
+  const factor = Math.exp(-delta * sensitivity);
+  let nextScale = clampNum(oldScale * factor, ZOOM_MIN, ZOOM_MAX);
+  if (nextScale <= 1.02 && delta > 0) {
+    nextScale = ZOOM_MIN;
+  }
+  if (Math.abs(nextScale - oldScale) < 0.0005 && nextScale === oldScale) return;
+
+  if (nextScale <= 1.001) {
+    state.zoomScale = ZOOM_MIN;
+    state.zoomPan = { x: 0, y: 0 };
+    state.compareSlotOffsets.clear();
+    applyZoomTransforms();
+    return;
+  }
+
+  const rect = container.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const ox = event.clientX - cx;
+  const oy = event.clientY - cy;
+
+  const { maxTx: oldMaxTx, maxTy: oldMaxTy } = zoomMaxTranslate(container, img, oldScale);
+  const oldTx = state.zoomPan.x * oldMaxTx;
+  const oldTy = state.zoomPan.y * oldMaxTy;
+  const ix = (ox - oldTx) / oldScale;
+  const iy = (oy - oldTy) / oldScale;
+
+  const { maxTx: newMaxTx, maxTy: newMaxTy } = zoomMaxTranslate(container, img, nextScale);
+  const newTx = ox - ix * nextScale;
+  const newTy = oy - iy * nextScale;
+  state.zoomScale = nextScale;
+  state.zoomPan = {
+    x: newMaxTx > 0 ? clampNum(newTx / newMaxTx, -1, 1) : 0,
+    y: newMaxTy > 0 ? clampNum(newTy / newMaxTy, -1, 1) : 0,
+  };
+  if (oldScale <= 1.001 && nextScale > 1.001) {
+    recordInteraction("zoom", { source: event.ctrlKey ? "pinch" : "wheel" });
+  }
+  applyZoomTransforms();
+}
+
+function focusCompareSlot(slotIdx) {
+  const group = focusedGroup();
+  if (!group || !isCompareActive(group)) return;
+  if (slotIdx < 0 || slotIdx >= state.compareSlots.length) return;
+  const photoId = state.compareSlots[slotIdx];
+  if (photoId == null) return;
+  state.compareFocusedSlot = slotIdx;
+  const origIdx = group.photos.findIndex((p) => p.id === photoId);
+  if (origIdx >= 0) {
+    state.focus = { groupId: group.id, index: origIdx };
+  }
+  renderWorkbench();
+  updateFocusRing();
+  recordFocus();
+}
+
+function cycleCompareLayout() {
+  const group = focusedGroup();
+  if (!group || state.activeView !== "review") return;
+  const active = activeGroupPhotos(group);
+  if (active.length <= 1) {
+    state.compareLayoutPref = 1;
+    state.compareGroupLayout = null;
+    showHud("当前仅 1 张保留照片", "muted");
+    renderWorkbench();
+    return;
+  }
+  const current = effectiveCompareCount(group);
+  if (active.length === 2) {
+    state.compareLayoutPref = current === 2 ? 1 : 2;
+  } else {
+    state.compareLayoutPref = current === 4 ? 1 : current === 1 ? 2 : 4;
+  }
+  state.compareGroupLayout = state.compareLayoutPref === 1 ? null : state.compareLayoutPref;
+  const nextCount = effectiveCompareCount(group);
+  showHud(nextCount === 4 ? "4 格对比" : nextCount === 2 ? "2 格对比" : "单图视图", "lock");
+  renderWorkbench();
+}
+
+function toggleCompareSort() {
+  state.compareSort = state.compareSort === "sharpness" ? "time" : "sharpness";
+  saveCompareSort(state.compareSort);
+  const group = focusedGroup();
+  if (group) {
+    syncComparePool(group, { forceRebuild: true });
+  }
+  showHud(state.compareSort === "sharpness" ? "已切为清晰度优先" : "已切为拍摄时间顺序", "lock");
+  renderWorkbench();
+}
+
+function predecodeNextGroup(list, currentGroup) {
+  if (!Array.isArray(list) || !currentGroup) return;
+  const pos = list.findIndex((g) => g.id === currentGroup.id);
+  if (pos < 0 || pos + 1 >= list.length) return;
+  const nextGroup = list[pos + 1];
+  const candidates = activeGroupPhotos(nextGroup).filter((p) => !isVideoPhoto(p)).slice(0, 4);
+  for (const photo of candidates) {
+    const url = `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
+    if (predecodedUrls.has(url)) continue;
+    if (predecodedUrls.size >= 64) {
+      const first = predecodedUrls.values().next().value;
+      if (first) predecodedUrls.delete(first);
+    }
+    predecodedUrls.add(url);
+    const img = new Image();
+    img.src = url;
+    if (typeof img.decode === "function") {
+      img.decode().catch(() => {});
+    }
+  }
+}
+
+function renderCompareGrid(group) {
+  const grid = el("wb-compare-grid");
+  if (!grid) return;
+  const slots = state.compareSlots;
+  grid.classList.toggle("is-dual", slots.length === 2);
+  grid.classList.toggle("is-quad", slots.length >= 3);
+  grid.dataset.count = String(slots.length);
+  grid.textContent = "";
+
+  slots.forEach((photoId, slotIdx) => {
+    if (photoId == null) {
+      const emptySlot = document.createElement("div");
+      emptySlot.className = "compare-slot is-empty";
+      emptySlot.dataset.slot = String(slotIdx);
+      emptySlot.setAttribute("aria-hidden", "true");
+      grid.append(emptySlot);
+      return;
+    }
+    const photo = findPhoto(group, photoId);
+    if (!photo) return;
+    const isFocused = slotIdx === state.compareFocusedSlot;
+    const isVideo = isVideoPhoto(photo);
+    const isDrop = photo.decision === "drop";
+    const isStar = photo.marks.includes("star");
+    const isLock = photo.marks.includes("lock");
+
+    const slot = document.createElement("div");
+    slot.className = "compare-slot";
+    if (isFocused) slot.classList.add("is-focused");
+    if (isDrop) slot.classList.add("is-dropped");
+    slot.dataset.slot = String(slotIdx);
+    slot.dataset.photo = String(photo.id);
+    slot.setAttribute("aria-current", String(isFocused));
+
+    const media = document.createElement("div");
+    media.className = "compare-slot-media";
+    media.dataset.slot = String(slotIdx);
+    const zoomed = state.zoom && !isVideo;
+    media.classList.toggle("is-zoomed", zoomed);
+
+    if (isVideo) {
+      const vid = document.createElement("video");
+      vid.className = "compare-slot-video";
+      vid.muted = true;
+      vid.loop = true;
+      vid.playsInline = true;
+      vid.src = `/video/${photo.id}`;
+      vid.play().catch(() => {});
+      media.append(vid);
+      markPhotoViewedById(photo.id);
+    } else {
+      const img = document.createElement("img");
+      img.className = "compare-slot-img";
+      img.alt = shortName(photo.path);
+      img.draggable = false;
+      if (zoomed) {
+        img.dataset.fullLoaded = "1";
+        img.src = `/full/${photo.id}`;
+      } else {
+        img.dataset.fullLoaded = "0";
+        img.src = `/thumbs/${photo.id}?size=${STAGE_SIZE}`;
+      }
+      img.addEventListener("load", () => {
+        markPhotoViewedById(photo.id);
+        if (state.zoom) applyZoomTransforms();
+      });
+      if (img.complete && img.naturalWidth > 0) {
+        markPhotoViewedById(photo.id);
+      }
+      media.append(img);
+
+      // 无模式滚轮/双指缩放（60fps 直接更新 transform，不触发全量重渲染）
+      media.addEventListener("wheel", (event) => {
+        handleZoomWheel(event, media, img);
+      }, { passive: false });
+
+      if (photo.has_live && !zoomed) {
+        const liveVid = document.createElement("video");
+        liveVid.className = "compare-slot-live";
+        liveVid.muted = state.mediaMuted;
+        liveVid.playsInline = true;
+        liveVid.hidden = true;
+        liveVid.addEventListener("ended", () => {
+          liveVid.hidden = true;
+          img.hidden = false;
+        });
+        liveVid.addEventListener("error", () => {
+          liveVid.hidden = true;
+          img.hidden = false;
+        });
+        media.append(liveVid);
+
+        let slotHoverTimer = null;
+        const startSlotLive = () => {
+          if (state.zoom) return;
+          if (!liveVid.getAttribute("src")) liveVid.src = `/live/${photo.id}`;
+          liveVid.muted = state.mediaMuted;
+          liveVid.hidden = false;
+          img.hidden = true;
+          try { liveVid.currentTime = 0; } catch { /* ignore */ }
+          liveVid.play().catch(() => {
+            liveVid.hidden = true;
+            img.hidden = false;
+          });
+        };
+        const stopSlotLive = () => {
+          if (slotHoverTimer) {
+            window.clearTimeout(slotHoverTimer);
+            slotHoverTimer = null;
+          }
+          try { liveVid.pause(); } catch { /* ignore */ }
+          liveVid.hidden = true;
+          img.hidden = false;
+        };
+        media.addEventListener("pointerenter", (ev) => {
+          if (ev.pointerType !== "mouse" || state.zoom) return;
+          slotHoverTimer = window.setTimeout(startSlotLive, 250);
+        });
+        media.addEventListener("pointerleave", stopSlotLive);
+      }
+    }
+
+    // 直接拖拽平移（任意放大倍数生效：普通拖拽同步全部槽位；Shift+拖拽微调当前槽位偏移）
+    let suppressSlotClick = false;
+    if (!isVideo) {
+      const slotImg = media.querySelector(".compare-slot-img");
+      let dragging = false;
+      let moved = false;
+      let originX = 0;
+      let originY = 0;
+      let startTx = 0;
+      let startTy = 0;
+      let startDx = 0;
+      let startDy = 0;
+      media.addEventListener("pointerdown", (event) => {
+        if (!state.zoom || event.button !== 0) return;
+        event.stopPropagation();
+        dragging = true;
+        moved = false;
+        originX = event.clientX;
+        originY = event.clientY;
+        const { maxTx, maxTy } = zoomMaxTranslate(media, slotImg, state.zoomScale);
+        startTx = state.zoomPan.x * maxTx;
+        startTy = state.zoomPan.y * maxTy;
+        const curOff = state.compareSlotOffsets.get(slotIdx) || { dx: 0, dy: 0 };
+        startDx = curOff.dx;
+        startDy = curOff.dy;
+        media.setPointerCapture(event.pointerId);
+        media.classList.add("is-panning");
+      });
+      media.addEventListener("pointermove", (event) => {
+        if (!dragging) return;
+        const deltaX = event.clientX - originX;
+        const deltaY = event.clientY - originY;
+        if (Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3) moved = true;
+        const { maxTx, maxTy } = zoomMaxTranslate(media, slotImg, state.zoomScale);
+        if (event.shiftKey) {
+          state.compareSlotOffsets.set(slotIdx, {
+            dx: clampNum(startDx + deltaX, -maxTx * 2, maxTx * 2),
+            dy: clampNum(startDy + deltaY, -maxTy * 2, maxTy * 2),
+          });
+          applyZoomTransforms();
+          return;
+        }
+        state.zoomPan = {
+          x: maxTx > 0 ? clampNum((startTx + deltaX) / maxTx, -1, 1) : 0,
+          y: maxTy > 0 ? clampNum((startTy + deltaY) / maxTy, -1, 1) : 0,
+        };
+        applyZoomTransforms();
+      });
+      const endDrag = (event) => {
+        if (!dragging) return;
+        dragging = false;
+        if (moved) suppressSlotClick = true;
+        try { media.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+        media.classList.remove("is-panning");
+      };
+      media.addEventListener("pointerup", endDrag);
+      media.addEventListener("pointercancel", endDrag);
+    }
+
+    const head = document.createElement("div");
+    head.className = "compare-slot-head";
+    const leftBadges = document.createElement("div");
+    leftBadges.className = "compare-slot-badges";
+    const num = document.createElement("span");
+    num.className = "compare-slot-num";
+    num.textContent = String(slotIdx + 1);
+    leftBadges.append(num);
+
+    if (!isVideo && typeof photo.sharpness === "number" && Number.isFinite(photo.sharpness)) {
+      const sharp = document.createElement("span");
+      sharp.className = "compare-slot-sharpness";
+      sharp.title = `客观清晰度：${photo.sharpness.toFixed(1)}`;
+      sharp.textContent = `清晰度 ${Math.round(photo.sharpness)}`;
+      leftBadges.append(sharp);
+    }
+    if (photo.has_live) {
+      const livePill = document.createElement("button");
+      livePill.type = "button";
+      livePill.className = "compare-slot-pill is-live";
+      livePill.textContent = "LIVE";
+      livePill.title = "重播 Live Photo (V)";
+      livePill.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        focusCompareSlot(slotIdx);
+        replayCompareFocusedLive();
+      });
+      leftBadges.append(livePill);
+    }
+    if (isVideo) {
+      const vidPill = document.createElement("span");
+      vidPill.className = "compare-slot-pill is-video";
+      vidPill.textContent = formatDuration(photo.duration_ms) || "VIDEO";
+      leftBadges.append(vidPill);
+    }
+
+    const rightBadges = document.createElement("div");
+    rightBadges.className = "compare-slot-badges";
+    if (isStar) {
+      const p = document.createElement("span");
+      p.className = "compare-slot-pill is-star";
+      p.textContent = "★";
+      rightBadges.append(p);
+    }
+    if (isLock) {
+      const p = document.createElement("span");
+      p.className = "compare-slot-pill is-lock";
+      p.textContent = "保护";
+      rightBadges.append(p);
+    }
+    if (isDrop) {
+      const p = document.createElement("span");
+      p.className = "compare-slot-pill is-drop";
+      p.textContent = "不要";
+      rightBadges.append(p);
+    }
+    head.append(leftBadges, rightBadges);
+
+    const foot = document.createElement("div");
+    foot.className = "compare-slot-foot";
+    const nameEl = document.createElement("span");
+    nameEl.className = "compare-slot-name";
+    nameEl.textContent = shortName(photo.path);
+    const actions = document.createElement("div");
+    actions.className = "compare-slot-actions";
+
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = isStar ? "compare-slot-btn is-active" : "compare-slot-btn";
+    starBtn.textContent = isStar ? "★ 已星标" : "☆ 星标";
+    starBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      state.compareFocusedSlot = slotIdx;
+      const origIdx = group.photos.findIndex((p) => p.id === photo.id);
+      if (origIdx >= 0) state.focus = { groupId: group.id, index: origIdx };
+      recordInteraction("ui_click", { action: "slot_star" });
+      await toggleFocusedMark("star");
+    });
+
+    const lockBtn = document.createElement("button");
+    lockBtn.type = "button";
+    lockBtn.className = isLock ? "compare-slot-btn is-active" : "compare-slot-btn";
+    lockBtn.textContent = isLock ? "已保护" : "保护";
+    lockBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      state.compareFocusedSlot = slotIdx;
+      const origIdx = group.photos.findIndex((p) => p.id === photo.id);
+      if (origIdx >= 0) state.focus = { groupId: group.id, index: origIdx };
+      recordInteraction("ui_click", { action: "slot_lock" });
+      await toggleFocusedMark("lock");
+    });
+
+    const dropBtn = document.createElement("button");
+    dropBtn.type = "button";
+    dropBtn.className = "compare-slot-btn is-danger";
+    dropBtn.textContent = isDrop ? "恢复" : "不要";
+    dropBtn.disabled = !isDrop && isLock;
+    dropBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      state.compareFocusedSlot = slotIdx;
+      const origIdx = group.photos.findIndex((p) => p.id === photo.id);
+      if (origIdx >= 0) state.focus = { groupId: group.id, index: origIdx };
+      recordInteraction("ui_click", { action: "slot_drop" });
+      await toggleFocused();
+    });
+
+    actions.append(starBtn, lockBtn, dropBtn);
+    foot.append(nameEl, actions);
+
+    slot.append(media, head, foot);
+    slot.addEventListener("click", () => {
+      if (suppressSlotClick) {
+        suppressSlotClick = false;
+        return;
+      }
+      if (slotIdx !== state.compareFocusedSlot) {
+        recordInteraction("ui_click", { action: "slot_focus" });
+        focusCompareSlot(slotIdx);
+      }
+    });
+    grid.append(slot);
+  });
+
+  if (state.zoom) {
+    window.requestAnimationFrame(() => applyZoomTransforms());
+  } else {
+    const pill = el("wb-zoom-pill");
+    if (pill) pill.hidden = true;
+  }
+}
+
+function replayCompareFocusedLive() {
+  const grid = el("wb-compare-grid");
+  if (!grid || grid.hidden) return;
+  const focused = grid.querySelector(`.compare-slot[data-slot="${state.compareFocusedSlot}"]`);
+  if (!focused) return;
+  const liveVid = focused.querySelector(".compare-slot-live");
+  const img = focused.querySelector(".compare-slot-img");
+  if (!liveVid || !img) return;
+  const photoId = focused.dataset.photo;
+  if (!liveVid.getAttribute("src")) liveVid.src = `/live/${photoId}`;
+  liveVid.muted = state.mediaMuted;
+  liveVid.hidden = false;
+  img.hidden = true;
+  try { liveVid.currentTime = 0; } catch { /* ignore */ }
+  liveVid.play().catch(() => {
+    liveVid.hidden = true;
+    img.hidden = false;
+  });
+}
+
+function hidePickUndoBar() {
+  if (state.pickUndo && state.pickUndo.timerId) {
+    window.clearTimeout(state.pickUndo.timerId);
+  }
+  state.pickUndo = null;
+  const bar = el("pick-undo-bar");
+  if (bar) bar.hidden = true;
+}
+
+function showPickUndoBar(info) {
+  hidePickUndoBar();
+  const bar = el("pick-undo-bar");
+  const text = el("pick-undo-text");
+  if (!bar || !text) return;
+  text.textContent = info.message || `已淘汰 ${info.droppedCount} 张 · 撤回 (Z)`;
+  bar.hidden = false;
+  const timerId = window.setTimeout(() => {
+    hidePickUndoBar();
+  }, 5000);
+  state.pickUndo = { ...info, timerId };
+}
+
+async function pickAndDropRest() {
+  const group = focusedGroup();
+  const photo = focusedPhoto();
+  if (!group || !photo || state.activeView !== "review") return;
+  const allActive = group.photos.filter((p) => p.decision !== "drop");
+  const inCompare = isCompareActive(group);
+  // 所见即所得：对比模式下仅作用于当前屏幕展示的槽位，绝不误删组内尚未看过的照片
+  const displayedIds = inCompare
+    ? state.compareSlots.filter((id) => id != null)
+    : allActive.map((p) => p.id);
+  const displayedSet = new Set(displayedIds);
+  const scopeActive = allActive.filter((p) => displayedSet.has(p.id));
+  if (scopeActive.length < 2) {
+    showHud("本屏已无可淘汰的其余照片", "muted");
+    return;
+  }
+  const keepIds = new Set();
+  for (const p of scopeActive) {
+    if (p.marks.includes("lock")) keepIds.add(p.id);
+  }
+  const starred = scopeActive.filter((p) => p.marks.includes("star"));
+  if (starred.length > 0) {
+    for (const p of starred) keepIds.add(p.id);
+  } else {
+    keepIds.add(photo.id);
+  }
+  const dropIds = scopeActive.filter((p) => !keepIds.has(p.id)).map((p) => p.id);
+  if (dropIds.length === 0) {
+    showHud("本屏其余照片均受保护或已星标", "lock");
+    return;
+  }
+
+  const unseenActive = allActive.filter((p) => !displayedSet.has(p.id));
+  const shouldAdvance = unseenActive.length === 0;
+
+  const prevFocusIndex = state.focus ? state.focus.index : 0;
+  const listBefore = reviewGroups();
+  const posBefore = listBefore.findIndex((g) => g.id === group.id);
+  const nextGroupBefore = posBefore >= 0 && posBefore + 1 < listBefore.length ? listBefore[posBefore + 1] : null;
+
+  try {
+    const response = await api("/api/decisions/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photo_ids: dropIds }),
+    });
+    if (shouldAdvance) {
+      await api(`/api/groups/${group.id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "done" }),
+      });
+    }
+    const applied = response.batch ? response.batch.applied : dropIds.length;
+    const batchId = response.batch ? response.batch.id : null;
+
+    if (shouldAdvance && nextGroupBefore) {
+      state.focus = { groupId: nextGroupBefore.id, index: 0 };
+      state.pendingNav = { dir: 1, crossedGroup: true };
+      state.compareGroupId = null;
+      resetZoomState();
+    }
+    await refresh();
+    if (batchId !== null && applied > 0) {
+      const message = unseenActive.length > 0
+        ? `已淘汰 ${applied} 张 · 补进本组剩余 ${unseenActive.length} 张`
+        : `已淘汰 ${applied} 张 · 已切下一组`;
+      showPickUndoBar({
+        undoKind: "batch",
+        batchId,
+        groupId: group.id,
+        prevFocusIndex,
+        droppedCount: applied,
+        advancedGroup: shouldAdvance,
+        message,
+      });
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
+async function dropScreenInCompare() {
+  const group = focusedGroup();
+  if (!group || state.activeView !== "review" || !isCompareActive(group)) return;
+  const allActive = group.photos.filter((p) => p.decision !== "drop");
+  const displayedIds = state.compareSlots.filter((id) => id != null);
+  const displayedSet = new Set(displayedIds);
+  const dropIds = allActive
+    .filter((p) => displayedSet.has(p.id) && !p.marks.includes("lock"))
+    .map((p) => p.id);
+  if (dropIds.length === 0) {
+    showHud("本屏无可淘汰照片（均已保护）", "lock");
+    return;
+  }
+
+  const unseenActive = allActive.filter((p) => !displayedSet.has(p.id));
+  const remainingAfterDrop = allActive.length - dropIds.length;
+  const shouldAdvance = remainingAfterDrop === 0;
+
+  const prevFocusIndex = state.focus ? state.focus.index : 0;
+  const listBefore = reviewGroups();
+  const posBefore = listBefore.findIndex((g) => g.id === group.id);
+  const nextGroupBefore = posBefore >= 0 && posBefore + 1 < listBefore.length ? listBefore[posBefore + 1] : null;
+
+  try {
+    const response = await api("/api/decisions/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photo_ids: dropIds }),
+    });
+    if (shouldAdvance) {
+      await api(`/api/groups/${group.id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "done" }),
+      });
+    }
+    const applied = response.batch ? response.batch.applied : dropIds.length;
+    const batchId = response.batch ? response.batch.id : null;
+
+    if (shouldAdvance && nextGroupBefore) {
+      state.focus = { groupId: nextGroupBefore.id, index: 0 };
+      state.pendingNav = { dir: 1, crossedGroup: true };
+      state.compareGroupId = null;
+      resetZoomState();
+    }
+    await refresh();
+    if (batchId !== null && applied > 0) {
+      const message = shouldAdvance
+        ? `已淘汰本屏 ${applied} 张 · 已切下一组`
+        : unseenActive.length > 0
+          ? `已淘汰本屏 ${applied} 张 · 补进本组剩余 ${unseenActive.length} 张`
+          : `已淘汰本屏 ${applied} 张`;
+      showPickUndoBar({
+        undoKind: "batch",
+        batchId,
+        groupId: group.id,
+        prevFocusIndex,
+        droppedCount: applied,
+        advancedGroup: shouldAdvance,
+        message,
+      });
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
+async function undoPickAndDropRest() {
+  if (!state.pickUndo) return;
+  const { undoKind, batchId, photoId, groupId, prevFocusIndex, advancedGroup } = state.pickUndo;
+  hidePickUndoBar();
+  try {
+    if (undoKind === "single" && photoId != null) {
+      await api(`/api/decisions/${photoId}`, { method: "DELETE" });
+    } else if (batchId != null) {
+      await api(`/api/decisions/batch/${batchId}`, { method: "DELETE" });
+    }
+    if (advancedGroup) {
+      try {
+        await api(`/api/groups/${groupId}/review`, { method: "DELETE" });
+      } catch {
+        // 忽略撤销组复核状态失败
+      }
+      state.focus = { groupId, index: prevFocusIndex };
+      state.compareGroupId = null;
+      resetZoomState();
+    }
+    await refresh();
+    if (state.activeView === "review") {
+      showHud("已撤回本屏淘汰", "lock");
+    }
+  } catch (error) {
+    showRequestError(error);
+  }
+}
+
 // ------------------------------------------------------------------ 看片暗房
 
 function openWorkbench(group, index) {
@@ -2572,8 +3550,12 @@ function openWorkbench(group, index) {
       && !state.wbSessionSeenGroupIds.has(group.id)) {
     state.wbFilter = "all";
   }
-  state.focus = { groupId: group.id, index: Math.max(0, index) };
-  state.zoom = false;
+  const safeIndex = Math.max(0, index);
+  const chosen = group.photos[safeIndex];
+  state.pendingComparePreferId = chosen ? chosen.id : null;
+  state.compareGroupId = null;
+  state.focus = { groupId: group.id, index: safeIndex };
+  resetZoomState();
   const image = el("wb-img-b");
   if (image.complete && !image.naturalWidth) delete image.dataset.photo;
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -2604,15 +3586,22 @@ function renderWorkbench() {
   renderWorkbenchFilterBar();
   const list = reviewGroups();
   const group = focusedGroup();
-  const photo = focusedPhoto();
+  let photo = focusedPhoto();
   const hasContent = Boolean(group && photo && list.some((entry) => entry.id === group.id));
   el("wb-empty").hidden = hasContent;
-  el("wb-slot").hidden = !hasContent;
   el("wb-strip").hidden = !hasContent;
   const stripWrap = el("wb-strip-wrap");
   if (stripWrap) stripWrap.hidden = !hasContent;
   document.querySelector("#workbench .wb-foot").hidden = !hasContent;
   if (!hasContent) {
+    el("wb-slot").hidden = true;
+    if (el("wb-compare-grid")) {
+      stopCompareVideos();
+      el("wb-compare-grid").hidden = true;
+    }
+    if (el("wb-compare-layout")) el("wb-compare-layout").hidden = true;
+    if (el("wb-compare-sort")) el("wb-compare-sort").hidden = true;
+    if (el("wb-pick-rest")) el("wb-pick-rest").hidden = true;
     el("wb-queue").hidden = true;
     el("wb-info-panel").hidden = true;
     const allCount = groups().length;
@@ -2625,6 +3614,32 @@ function renderWorkbench() {
     el("wb-show-all").hidden = allCount === 0;
     el("wb-continue").hidden = true;
     return;
+  }
+
+  const preferId = state.pendingComparePreferId ?? (state.compareGroupId !== group.id ? photo.id : null);
+  state.pendingComparePreferId = null;
+  const compareCount = syncComparePool(group, { preferPhotoId: preferId });
+  const inCompare = compareCount > 1;
+  photo = focusedPhoto() || photo;
+
+  const activeCount = activeGroupPhotos(group).length;
+  const layoutBtn = el("wb-compare-layout");
+  const layoutLabel = el("wb-compare-layout-label");
+  if (layoutBtn && layoutLabel) {
+    layoutBtn.hidden = group.size <= 1 || activeCount <= 1;
+    layoutLabel.textContent = compareCount >= 3 ? "4 格" : compareCount === 2 ? "2 格" : "单图";
+  }
+  const sortBtn = el("wb-compare-sort");
+  const sortLabel = el("wb-compare-sort-label");
+  if (sortBtn && sortLabel) {
+    sortBtn.hidden = group.size <= 1;
+    const isSharp = state.compareSort === "sharpness";
+    sortBtn.setAttribute("aria-pressed", String(isSharp));
+    sortLabel.textContent = isSharp ? "清晰度优先" : "拍摄时间";
+  }
+  const pickRestBtn = el("wb-pick-rest");
+  if (pickRestBtn) {
+    pickRestBtn.hidden = activeCount < 2;
   }
 
   const index = group.photos.findIndex((p) => p.id === photo.id);
@@ -2649,7 +3664,31 @@ function renderWorkbench() {
   state.pendingNav = null;
 
   renderQueue(list, group);
-  paintStage(photo, nav);
+  const compareGrid = el("wb-compare-grid");
+  if (inCompare && compareGrid) {
+    stopDarkroomMedia();
+    el("wb-slot").hidden = true;
+    compareGrid.hidden = false;
+    el("wb-img-b").dataset.photo = String(photo.id);
+    const hasPhotoSlot = state.compareSlots.some((id) => {
+      const p = findPhoto(group, id);
+      return p && !isVideoPhoto(p);
+    });
+    el("wb-100").disabled = !hasPhotoSlot;
+    if (!hasPhotoSlot && state.zoom) {
+      state.zoom = false;
+      el("wb-fit").setAttribute("aria-pressed", "true");
+      el("wb-100").setAttribute("aria-pressed", "false");
+    }
+    renderCompareGrid(group);
+  } else {
+    if (compareGrid) {
+      stopCompareVideos();
+      compareGrid.hidden = true;
+    }
+    el("wb-slot").hidden = false;
+    paintStage(photo, nav);
+  }
   renderGroupDots(group, photo);
   el("wb-cap-b").textContent = shortName(photo.path);
   renderStrip(list, group, photo);
@@ -2658,6 +3697,7 @@ function renderWorkbench() {
   }
   renderWorkbenchCounts(group);
   renderInfoPanel(photo);
+  predecodeNextGroup(list, group);
   el("wb-skip").disabled = position < 0 || position === list.length - 1;
   el("wb-prev-photo").disabled = position <= 0 && index === 0;
   el("wb-next-photo").disabled = position === list.length - 1 && index === group.size - 1;
@@ -2938,7 +3978,7 @@ function paintStage(photo, nav = null) {
 
   el("wb-100").disabled = isVideo;
   if (isVideo && state.zoom) {
-    state.zoom = false;
+    resetZoomState();
     el("wb-fit").setAttribute("aria-pressed", "true");
     el("wb-100").setAttribute("aria-pressed", "false");
   }
@@ -2950,9 +3990,11 @@ function paintStage(photo, nav = null) {
     stopLiveVideo();
     image.dataset.photo = String(photo.id);
     image.dataset.zoom = "false";
+    image.style.transform = "";
     image.hidden = true;
     image.classList.remove("is-zoomed", "is-nav-next", "is-nav-prev");
-    frame.scrollTo(0, 0);
+    const pill = el("wb-zoom-pill");
+    if (pill) pill.hidden = true;
 
     const controls = el("wb-video-controls");
     const badge = el("wb-video-badge");
@@ -3012,12 +4054,10 @@ function paintStage(photo, nav = null) {
   }
   image.alt = photo.path;
   image.classList.toggle("is-zoomed", state.zoom);
-  if (state.zoom) {
-    if (image.complete) centerFrame(frame);
-    else image.addEventListener("load", () => centerFrame(frame), { once: true });
-  } else {
-    frame.scrollTo(0, 0);
+  if (photoChanged) {
+    state.zoomPan = { x: 0, y: 0 };
   }
+  applyZoomTransforms();
   syncLivePhoto(photo, photoChanged);
   recordDisplayedPhoto();
 }
@@ -3384,11 +4424,21 @@ function renderStrip(visible, currentGroup, photo) {
           let dir = 0;
           if (!crossedGroup) {
             dir = index > prevIndex ? 1 : index < prevIndex ? -1 : 0;
+            if (isCompareActive(group) && state.compareSlots.length > 0) {
+              const existingSlot = state.compareSlots.indexOf(entry.id);
+              if (existingSlot >= 0) {
+                state.compareFocusedSlot = existingSlot;
+              } else {
+                state.compareSlots[state.compareFocusedSlot] = entry.id;
+                state.compareManualSwapId = entry.id;
+              }
+            }
           } else {
             const listNow = reviewGroups();
             const fromPos = listNow.findIndex((g) => g.id === prevGroupId);
             const toPos = listNow.findIndex((g) => g.id === group.id);
             dir = toPos >= fromPos ? 1 : -1;
+            state.pendingComparePreferId = entry.id;
           }
           state.pendingNav = { dir, crossedGroup };
           state.focus = { groupId: group.id, index };
@@ -3859,7 +4909,7 @@ async function setPhotoDrop(group, photo, drop) {
     ref.counter.textContent = `已标 ${group.decided}/${group.size}`;
   }
   if (state.activeView === "review") {
-    const dropKey = (state.shortcuts.drop || "c").toUpperCase();
+    const dropKey = (state.shortcuts.drop || "x").toUpperCase();
     showHud(drop ? `已标不要 · ${dropKey}` : "已恢复保留", drop ? "drop" : "done");
   }
   renderProgress();
@@ -3986,10 +5036,47 @@ async function toggleFocused() {
     if (state.activeView === "review") showHud("已保护，无法标不要", "lock");
     return;
   }
+  const wasComparing = isCompareActive(group);
+  const prevFocusIndex = state.focus ? state.focus.index : 0;
+  const listBefore = reviewGroups();
+  const posBefore = listBefore.findIndex((g) => g.id === group.id);
+  const nextGroupBefore = posBefore >= 0 && posBefore + 1 < listBefore.length ? listBefore[posBefore + 1] : null;
+
   const ok = await setPhotoDrop(group, photo, drop);
-  if (ok && drop && state.activeView === "review") {
-    moveFocus(1, { silentBoundary: true });
+  if (!ok || !drop || state.activeView !== "review") return;
+
+  if (wasComparing) {
+    const remainingActive = group.photos.filter((p) => p.decision !== "drop").length;
+    if (remainingActive === 0) {
+      try {
+        await api(`/api/groups/${group.id}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "done" }),
+        });
+      } catch {
+        // 忽略组复核写入失败，仍继续前进
+      }
+      if (nextGroupBefore) {
+        state.focus = { groupId: nextGroupBefore.id, index: 0 };
+        state.pendingNav = { dir: 1, crossedGroup: true };
+        state.compareGroupId = null;
+        resetZoomState();
+      }
+      await refresh();
+      showPickUndoBar({
+        undoKind: "single",
+        photoId: photo.id,
+        groupId: group.id,
+        prevFocusIndex,
+        droppedCount: 1,
+        advancedGroup: true,
+        message: "已淘汰本组最后 1 张",
+      });
+    }
+    return;
   }
+  moveFocus(1, { silentBoundary: true });
 }
 
 function findPhoto(group, photoId) {
@@ -4039,10 +5126,107 @@ function updateFocusRing(ensureVisible = false) {
   }
 }
 
+function crossCompareGroup(step, { silentBoundary = false } = {}) {
+  const group = focusedGroup();
+  if (!group) return false;
+  const dir = step > 0 ? 1 : -1;
+  const list = activeList();
+  const position = list.findIndex((entry) => entry.id === group.id);
+  const target = position < 0 ? null : list[position + dir];
+  if (!target || !target.photos.length) {
+    if (!silentBoundary) showHud(dir < 0 ? "已是第一张" : "已是最后一张", "muted");
+    return false;
+  }
+  const targetIdx = dir > 0 ? 0 : target.photos.length - 1;
+  state.pendingComparePreferId = target.photos[targetIdx].id;
+  state.focus = { groupId: target.id, index: targetIdx };
+  state.pendingNav = { dir, crossedGroup: true };
+  renderWorkbench();
+  recordFocus();
+  return true;
+}
+
+function navigateCompareVertical(step) {
+  const group = focusedGroup();
+  if (!group || state.activeView !== "review" || !isCompareActive(group)) {
+    return moveCluster(step);
+  }
+  const slots = state.compareSlots;
+  const isQuad = slots.length >= 3;
+  if (!isQuad) {
+    return moveCluster(step);
+  }
+  const cur = state.compareFocusedSlot;
+  if (step > 0) {
+    // ArrowDown: 顶行 (0/1) -> 正下方 (2/3)，正下方空则落到另一底行非空槽；已在底行或底行全空则不动
+    if (cur < 2) {
+      const below = cur + 2;
+      if (slots[below] != null) {
+        focusCompareSlot(below);
+        return true;
+      }
+      const otherBottom = below === 2 ? 3 : 2;
+      if (slots[otherBottom] != null) {
+        focusCompareSlot(otherBottom);
+        return true;
+      }
+    }
+    return false;
+  }
+  // ArrowUp: 底行 (2/3) -> 正上方 (0/1)，正上方空则落到另一顶行非空槽；已在顶行或顶行全空则不动
+  if (cur >= 2) {
+    const above = cur - 2;
+    if (slots[above] != null) {
+      focusCompareSlot(above);
+      return true;
+    }
+    const otherTop = above === 0 ? 1 : 0;
+    if (slots[otherTop] != null) {
+      focusCompareSlot(otherTop);
+      return true;
+    }
+  }
+  return false;
+}
+
 function moveFocus(step, { silentBoundary = false } = {}) {
   const group = focusedGroup();
   if (!group) return false;
   const dir = step > 0 ? 1 : -1;
+  if (state.activeView === "review" && isCompareActive(group) && state.compareSlots.length > 0) {
+    const slots = state.compareSlots;
+    const cur = state.compareFocusedSlot;
+    const isQuad = slots.length >= 3;
+    if (isQuad) {
+      if (dir < 0) {
+        // ArrowLeft: 右列 (1/3) 且左槽非空 -> 左槽；否则跨到上一组
+        if (cur % 2 === 1 && slots[cur - 1] != null) {
+          focusCompareSlot(cur - 1);
+          return true;
+        }
+        return crossCompareGroup(-1, { silentBoundary });
+      }
+      // ArrowRight: 左列 (0/2) 且右槽非空 -> 右槽；否则跨到下一组
+      if (cur % 2 === 0 && slots[cur + 1] != null) {
+        focusCompareSlot(cur + 1);
+        return true;
+      }
+      return crossCompareGroup(1, { silentBoundary });
+    }
+    // 1x2 双图对比模式
+    if (dir < 0) {
+      if (cur === 1 && slots[0] != null) {
+        focusCompareSlot(0);
+        return true;
+      }
+      return crossCompareGroup(-1, { silentBoundary });
+    }
+    if (cur === 0 && slots[1] != null) {
+      focusCompareSlot(1);
+      return true;
+    }
+    return crossCompareGroup(1, { silentBoundary });
+  }
   const next = state.focus.index + step;
   if (next >= 0 && next < group.photos.length) {
     state.focus.index = next;
@@ -4175,6 +5359,7 @@ document.addEventListener("keydown", async (event) => {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (event.key === "?") {
     event.preventDefault();
+    if (state.activeView === "review") recordInteraction("shortcut", { key: "?", action: "help" });
     toggleShortcutModal(true);
     return;
   }
@@ -4182,30 +5367,35 @@ document.addEventListener("keydown", async (event) => {
     if (event.key === "ArrowRight") {
       event.preventDefault();
       if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
+      recordInteraction("shortcut", { key: "ArrowRight", action: "nav_photo" });
       moveFocus(1);
       return;
     }
     if (event.key === "ArrowLeft") {
       event.preventDefault();
       if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
+      recordInteraction("shortcut", { key: "ArrowLeft", action: "nav_photo" });
       moveFocus(-1);
       return;
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
-      moveCluster(1);
+      recordInteraction("shortcut", { key: "ArrowDown", action: "nav_group" });
+      navigateCompareVertical(1);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       if (document.activeElement && document.activeElement.tagName === "VIDEO") document.activeElement.blur();
-      moveCluster(-1);
+      recordInteraction("shortcut", { key: "ArrowUp", action: "nav_group" });
+      navigateCompareVertical(-1);
       return;
     }
   }
   if (event.key === "Escape") {
     if (state.zoom) {
+      recordInteraction("shortcut", { key: "Escape", action: "zoom_esc" });
       setZoom(false);
       return;
     }
@@ -4216,7 +5406,20 @@ document.addEventListener("keydown", async (event) => {
     if (tag === "BUTTON") return;
     event.preventDefault();
     if (state.activeView === "review") {
-      if (!isVideoPhoto(focusedPhoto())) setZoom(!state.zoom);
+      if (isCompareActive()) {
+        const grp = focusedGroup();
+        const hasPhotoSlot = grp && state.compareSlots.some((id) => {
+          const p = findPhoto(grp, id);
+          return p && !isVideoPhoto(p);
+        });
+        if (hasPhotoSlot) {
+          recordInteraction("shortcut", { key: "Enter", action: "zoom_enter" });
+          setZoom(!state.zoom);
+        }
+      } else if (!isVideoPhoto(focusedPhoto())) {
+        recordInteraction("shortcut", { key: "Enter", action: "zoom_enter" });
+        setZoom(!state.zoom);
+      }
     } else {
       const group = focusedGroup();
       if (group) openWorkbench(group, state.focus.index);
@@ -4225,54 +5428,112 @@ document.addEventListener("keydown", async (event) => {
   }
   if (state.activeView !== "review") return;
   if (event.key === " ") {
-    if (isVideoPhoto(focusedPhoto())) {
+    if (isCompareActive()) {
       event.preventDefault();
+      recordInteraction("shortcut", { key: "Space", action: "pick_rest" });
+      await pickAndDropRest();
+    } else if (isVideoPhoto(focusedPhoto())) {
+      event.preventDefault();
+      recordInteraction("shortcut", { key: "Space", action: "video_play" });
       toggleDarkroomVideoPlay();
     }
     return;
   }
   if (event.key === "Backspace" || event.key === "Delete") {
     event.preventDefault();
+    recordInteraction("shortcut", { key: event.key, action: "drop" });
     await toggleFocused();
     return;
   }
   const key = event.key.toLowerCase();
-  if (key === state.shortcuts.drop) await toggleFocused();
-  else if (key === state.shortcuts.lock) await toggleFocusedMark("lock");
-  else if (key === state.shortcuts.star) await toggleFocusedMark("star");
-  else if (key === "q") {
+  if (event.shiftKey && key === state.shortcuts.drop && isCompareActive()) {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: `Shift+${key.toUpperCase()}`, action: "drop_screen" });
+    await dropScreenInCompare();
+    return;
+  }
+  if (key === state.shortcuts.drop) {
+    recordInteraction("shortcut", { key: key.toUpperCase(), action: "drop" });
+    await toggleFocused();
+  } else if (key === state.shortcuts.lock) {
+    recordInteraction("shortcut", { key: key.toUpperCase(), action: "lock" });
+    await toggleFocusedMark("lock");
+  } else if (key === state.shortcuts.star) {
+    recordInteraction("shortcut", { key: key.toUpperCase(), action: "star" });
+    await toggleFocusedMark("star");
+  } else if (key === "q") {
+    recordInteraction("shortcut", { key: "Q", action: "queue" });
     state.queueOpen = !state.queueOpen;
     renderWorkbench();
   } else if (key === "i") {
+    recordInteraction("shortcut", { key: "I", action: "info" });
     state.info = !state.info;
     renderWorkbench();
+  } else if (key === "d") {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: "D", action: "layout" });
+    cycleCompareLayout();
+  } else if ((key === "k" || (key === "e" && isCompareActive())) && !event.shiftKey) {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: key.toUpperCase(), action: "pick_rest" });
+    await pickAndDropRest();
+  } else if (key === "z" && state.pickUndo) {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: "Z", action: "undo_pick" });
+    await undoPickAndDropRest();
+  } else if (["1", "2", "3", "4"].includes(key) && isCompareActive()) {
+    const slotIdx = Number(key) - 1;
+    if (slotIdx < state.compareSlots.length && state.compareSlots[slotIdx] != null) {
+      event.preventDefault();
+      recordInteraction("shortcut", { key, action: "slot_focus" });
+      focusCompareSlot(slotIdx);
+    }
   } else if (key === "v") {
-    replayLivePhoto();
+    recordInteraction("shortcut", { key: "V", action: "live_replay" });
+    if (isCompareActive()) replayCompareFocusedLive();
+    else replayLivePhoto();
   } else if (key === "m") {
     const current = focusedPhoto();
     if (isVideoPhoto(current) || current?.has_live) {
       event.preventDefault();
+      recordInteraction("shortcut", { key: "M", action: "mute" });
       toggleMediaMute();
     }
   }
 });
 
-function setZoom(zoom) {
+function setZoom(zoom, scale = ZOOM_DEFAULT_ENTER) {
   const changed = state.zoom !== zoom;
-  state.zoom = zoom;
-  renderWorkbench();
+  if (zoom) {
+    state.zoomScale = clampNum(scale, 1.1, ZOOM_MAX);
+  } else {
+    state.zoomScale = ZOOM_MIN;
+    state.zoomPan = { x: 0, y: 0 };
+    state.compareSlotOffsets.clear();
+  }
+  applyZoomTransforms();
   if (changed && state.activeView === "review") {
-    showHud(zoom ? "100% 原图像素" : "适屏显示", zoom ? "lock" : "muted");
+    showHud(zoom ? `${state.zoomScale.toFixed(1)}× 放大` : "适屏显示", zoom ? "lock" : "muted");
   }
 }
 
-el("wb-fit").addEventListener("click", () => setZoom(false));
-el("wb-100").addEventListener("click", () => setZoom(true));
+el("wb-fit").addEventListener("click", (event) => {
+  event.currentTarget.blur();
+  recordInteraction("ui_click", { action: "zoom_fit" });
+  setZoom(false);
+});
+el("wb-100").addEventListener("click", (event) => {
+  event.currentTarget.blur();
+  recordInteraction("ui_click", { action: "zoom_enter" });
+  setZoom(true);
+});
 el("wb-info-toggle").addEventListener("click", () => {
+  recordInteraction("ui_click", { action: "info" });
   state.info = !state.info;
   renderWorkbench();
 });
 el("wb-queue-toggle").addEventListener("click", () => {
+  recordInteraction("ui_click", { action: "queue" });
   state.queueOpen = !state.queueOpen;
   renderWorkbench();
 });
@@ -4391,34 +5652,49 @@ el("purge-modal-cancel").addEventListener("click", () => {
 });
 el("purge-modal-confirm").addEventListener("click", () => confirmPurge());
 
-// 100% 时拖动平移
+// 单图暗房：滚轮/双指无模式缩放 + 放大时直接拖拽平移
 {
-  const frame = el("wb-img-b").parentElement;
+  const image = el("wb-img-b");
+  const frame = image.parentElement;
+  frame.addEventListener("wheel", (event) => {
+    const photo = focusedPhoto();
+    if (!photo || isVideoPhoto(photo) || isCompareActive()) return;
+    handleZoomWheel(event, frame, image);
+  }, { passive: false });
+
   let dragging = false;
   let originX = 0;
   let originY = 0;
-  let startLeft = 0;
-  let startTop = 0;
+  let startTx = 0;
+  let startTy = 0;
   frame.addEventListener("pointerdown", (event) => {
-    if (!state.zoom) return;
+    if (!state.zoom || event.button !== 0 || isCompareActive()) return;
     dragging = true;
     originX = event.clientX;
     originY = event.clientY;
-    startLeft = frame.scrollLeft;
-    startTop = frame.scrollTop;
+    const { maxTx, maxTy } = zoomMaxTranslate(frame, image, state.zoomScale);
+    startTx = state.zoomPan.x * maxTx;
+    startTy = state.zoomPan.y * maxTy;
     frame.setPointerCapture(event.pointerId);
     frame.classList.add("is-panning");
   });
   frame.addEventListener("pointermove", (event) => {
     if (!dragging) return;
-    frame.scrollLeft = startLeft - (event.clientX - originX);
-    frame.scrollTop = startTop - (event.clientY - originY);
+    const { maxTx, maxTy } = zoomMaxTranslate(frame, image, state.zoomScale);
+    state.zoomPan = {
+      x: maxTx > 0 ? clampNum((startTx + (event.clientX - originX)) / maxTx, -1, 1) : 0,
+      y: maxTy > 0 ? clampNum((startTy + (event.clientY - originY)) / maxTy, -1, 1) : 0,
+    };
+    applyZoomTransforms();
   });
-  frame.addEventListener("pointerup", (event) => {
+  const endPan = (event) => {
+    if (!dragging) return;
     dragging = false;
-    frame.releasePointerCapture(event.pointerId);
+    try { frame.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
     frame.classList.remove("is-panning");
-  });
+  };
+  frame.addEventListener("pointerup", endPan);
+  frame.addEventListener("pointercancel", endPan);
 }
 
 function applyGridFilterChange() {
@@ -4537,6 +5813,26 @@ el("wb-empty-grid").addEventListener("click", () => setActiveView("grid"));
 el("wb-prev-photo").addEventListener("click", () => moveFocus(-1));
 el("wb-next-photo").addEventListener("click", () => moveFocus(1));
 el("wb-drop").addEventListener("click", toggleFocused);
+el("wb-pick-rest")?.addEventListener("click", (event) => {
+  event.currentTarget.blur();
+  recordInteraction("ui_click", { action: "pick_rest" });
+  pickAndDropRest();
+});
+el("wb-compare-layout")?.addEventListener("click", (event) => {
+  event.currentTarget.blur();
+  recordInteraction("ui_click", { action: "layout" });
+  cycleCompareLayout();
+});
+el("wb-compare-sort")?.addEventListener("click", (event) => {
+  event.currentTarget.blur();
+  recordInteraction("ui_click", { action: "sort" });
+  toggleCompareSort();
+});
+el("pick-undo-btn")?.addEventListener("click", () => {
+  recordInteraction("ui_click", { action: "undo_pick" });
+  undoPickAndDropRest();
+});
+el("pick-undo-dismiss")?.addEventListener("click", () => hidePickUndoBar());
 el("wb-star").addEventListener("click", () => toggleFocusedMark("star"));
 el("wb-lock").addEventListener("click", () => toggleFocusedMark("lock"));
 el("wb-skip").addEventListener("click", () => moveCluster(1));
@@ -4555,7 +5851,7 @@ el("shortcut-reset").addEventListener("click", () => {
   state.listeningShortcut = null;
   syncShortcutUI();
   el("shortcut-note").hidden = false;
-  el("shortcut-note").textContent = "已恢复默认快捷键（不要 C · 保护 A · 星标 S）";
+  el("shortcut-note").textContent = "已恢复默认快捷键（不要 X · 保护 A · 星标 S）";
 });
 
 el("btn-rebuild-group").addEventListener("click", applyGroupSettings);

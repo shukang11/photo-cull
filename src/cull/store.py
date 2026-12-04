@@ -788,6 +788,7 @@ class PhotoEntry:
     companions: tuple[tuple[str, str], ...] = ()
     media_kind: MediaKind = "photo"
     duration_ms: int | None = None
+    sharpness: float | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -811,6 +812,7 @@ class PhotoEntry:
             ],
             "media_kind": self.media_kind,
             "duration_ms": self.duration_ms,
+            "sharpness": self.sharpness,
         }
 
 
@@ -1398,10 +1400,11 @@ SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
        (SELECT d.id FROM decision d
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
-       p.media_kind, p.duration_ms
+       p.media_kind, p.duration_ms, s.value
 FROM group_member m
 JOIN photo_group g ON g.id = m.group_id
 JOIN photo p ON p.id = m.photo_id
+LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'
 """
 
 
@@ -1505,6 +1508,7 @@ def _photo_entry(
         companions=briefs,
         media_kind="video" if str(row[14]) == "video" else "photo",
         duration_ms=_opt_int(row[15]),
+        sharpness=None if str(row[14]) == "video" else _opt_float(row[16]),
     )
 
 
@@ -1553,6 +1557,12 @@ def _opt_str(value: object) -> str | None:
 
 def _opt_int(value: object) -> int | None:
     return value if isinstance(value, int) else None
+
+
+def _opt_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def _require_int(value: object) -> int:

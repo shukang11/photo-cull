@@ -72,6 +72,11 @@
           <button type="button" id="batch-undo">撤销这一批</button>
           <button type="button" id="batch-dismiss" class="icon-close" aria-label="关闭">×</button>
         </div>
+        <div id="pick-undo-bar" class="batch-bar is-pick-undo" role="status" hidden>
+          <span id="pick-undo-text"></span>
+          <button type="button" id="pick-undo-btn" class="primary">撤回 <kbd class="keycap">Z</kbd></button>
+          <button type="button" id="pick-undo-dismiss" class="icon-close" aria-label="关闭">×</button>
+        </div>
         <div id="done-bar" class="batch-bar is-done" role="status" hidden>
           <span id="done-text"></span>
           <button type="button" id="done-review" class="primary">查看待删清单</button>
@@ -193,7 +198,7 @@
           <div class="launch-keys" aria-label="常用快捷键预告">
             <span><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片</span>
             <span class="launch-keys-sep" aria-hidden="true">·</span>
-            <span><kbd class="keycap" data-keycap="drop">C</kbd> 标不要</span>
+            <span><kbd class="keycap" data-keycap="drop">X</kbd> 标不要</span>
             <span class="launch-keys-sep" aria-hidden="true">·</span>
             <span><kbd class="keycap" data-keycap="lock">A</kbd> 保护</span>
             <span class="launch-keys-sep" aria-hidden="true">·</span>
@@ -363,6 +368,13 @@
               <button type="button" id="wb-filter-all" aria-pressed="true">全部 <span id="wb-all-count" class="seg-count"></span></button>
             </div>
             <button type="button" id="wb-continue" class="ghost-btn" hidden>继续未看</button>
+            <button type="button" id="wb-compare-layout" class="ghost-btn wb-head-btn" title="切换对比视图 1 / 2 / 4 格 (D)" hidden>
+              <span id="wb-compare-layout-label">4 格</span>
+              <kbd class="keycap">D</kbd>
+            </button>
+            <button type="button" id="wb-compare-sort" class="ghost-btn wb-head-btn" aria-pressed="false" title="切换组内排序：拍摄时间 / 清晰度优先" hidden>
+              <span id="wb-compare-sort-label">拍摄时间</span>
+            </button>
             <div class="segmented" role="group" aria-label="缩放">
               <button type="button" id="wb-fit" aria-pressed="true">适屏</button>
               <button type="button" id="wb-100" aria-pressed="false" title="原图像素 (Enter)">100%</button>
@@ -392,6 +404,8 @@
           </div>
           <!-- 750ms 跨组轻锚点提示 -->
           <div id="wb-group-anchor" class="group-anchor-overlay" role="status" aria-live="polite" aria-atomic="true"></div>
+          <!-- 缩放状态轻提示胶囊（zoomScale > 1 时自动浮现） -->
+          <div id="wb-zoom-pill" class="wb-zoom-pill" role="status" aria-live="polite" hidden></div>
 
           <div id="wb-empty" class="wb-empty" hidden>
             <p id="wb-empty-title" class="wb-empty-title">待看收件箱已清空</p>
@@ -401,6 +415,8 @@
               <button type="button" id="wb-empty-grid" class="ghost-btn">去相册</button>
             </div>
           </div>
+
+          <div id="wb-compare-grid" class="wb-compare-grid" role="group" aria-label="快速对比" hidden></div>
 
           <figure class="wb-slot" id="wb-slot">
             <div class="wb-frame" id="wb-frame">
@@ -459,10 +475,14 @@
               <span>保护</span>
               <kbd class="keycap" data-keycap="lock">A</kbd>
             </button>
-            <button type="button" id="wb-drop" class="action-pill is-danger-action" title="标为不要 (C)">
+            <button type="button" id="wb-drop" class="action-pill is-danger-action" title="标为不要 (X)">
               <svg aria-hidden="true"><use href="#icon-trash"/></svg>
               <span id="wb-drop-label">不要</span>
-              <kbd class="keycap" data-keycap="drop">C</kbd>
+              <kbd class="keycap" data-keycap="drop">X</kbd>
+            </button>
+            <button type="button" id="wb-pick-rest" class="action-pill is-pick-action" title="仅留本屏已选，淘汰本屏其余 (E / Space / K)" hidden>
+              <span>本屏晋级</span>
+              <kbd class="keycap">E</kbd>
             </button>
             <span class="dock-sep" aria-hidden="true"></span>
             <button type="button" id="wb-next-photo" class="nav-pill" aria-label="下一张" title="下一张 (→)">
@@ -723,7 +743,7 @@
             <div class="shortcut-grid" id="shortcut-list">
               <div class="shortcut-row">
                 <span>不要 / 恢复保留（兼 Delete）</span>
-                <button type="button" class="shortcut-key" data-shortcut="drop">C</button>
+                <button type="button" class="shortcut-key" data-shortcut="drop">X</button>
               </div>
               <div class="shortcut-row">
                 <span>保护 / 取消保护</span>
@@ -734,7 +754,7 @@
                 <button type="button" class="shortcut-key" data-shortcut="star">S</button>
               </div>
             </div>
-            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">Space</kbd> 视频播放/暂停 · <kbd class="keycap">M</kbd> 静音 · <kbd class="keycap">V</kbd> 重播 Live · <kbd class="keycap">Enter</kbd> 100% · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
+            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">D</kbd> 1/2/4 格对比 · <kbd class="keycap">1</kbd>-<kbd class="keycap">4</kbd> 选槽 · <kbd class="keycap">E</kbd>/<kbd class="keycap">Space</kbd>/<kbd class="keycap">K</kbd> 本屏晋级 · <kbd class="keycap">Shift</kbd>+<kbd class="keycap" data-keycap="drop">X</kbd> 本屏全不要 · <kbd class="keycap">Z</kbd> 撤回 · <kbd class="keycap">M</kbd> 静音 · <kbd class="keycap">V</kbd> 重播 Live · <kbd class="keycap">Enter</kbd> 缩放 · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
             <p id="shortcut-note" class="note" role="status" hidden></p>
           </div>
           <div class="lib-card" id="calibrate-card" hidden>
@@ -756,7 +776,7 @@
             <div class="shortcut-modal-group">
               <h3>挑片标记</h3>
               <ul>
-                <li><span>不要 / 恢复保留</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="drop">C</kbd> <kbd class="keycap">Delete</kbd></span></li>
+                <li><span>不要 / 恢复保留</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="drop">X</kbd> <kbd class="keycap">Delete</kbd></span></li>
                 <li><span>保护不删 / 取消保护</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="lock">A</kbd></span></li>
                 <li><span>喜欢 / 星标</span><span class="shortcut-modal-keys"><kbd class="keycap" data-keycap="star">S</kbd></span></li>
               </ul>
@@ -764,8 +784,8 @@
             <div class="shortcut-modal-group">
               <h3>导航与缩放</h3>
               <ul>
-                <li><span>上一张 / 下一张</span><span class="shortcut-modal-keys"><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd></span></li>
-                <li><span>上一组 / 下一组</span><span class="shortcut-modal-keys"><kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd></span></li>
+                <li><span>上一张 / 下一张（2×2 越界跨组）</span><span class="shortcut-modal-keys"><kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd></span></li>
+                <li><span>上一组 / 下一组（2×2 上下行切换）</span><span class="shortcut-modal-keys"><kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd></span></li>
                 <li><span>切换 100% 原图像素</span><span class="shortcut-modal-keys"><kbd class="keycap">Enter</kbd></span></li>
                 <li><span>退出缩放 / 返回相册</span><span class="shortcut-modal-keys"><kbd class="keycap">Esc</kbd></span></li>
               </ul>
@@ -775,7 +795,12 @@
               <ul>
                 <li><span>展开 / 收起组列表</span><span class="shortcut-modal-keys"><kbd class="keycap">Q</kbd></span></li>
                 <li><span>展开 / 收起照片详情</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd></span></li>
-                <li><span>视频播放 / 暂停</span><span class="shortcut-modal-keys"><kbd class="keycap">Space</kbd></span></li>
+                <li><span>切换 1 / 2 / 4 格对比</span><span class="shortcut-modal-keys"><kbd class="keycap">D</kbd></span></li>
+                <li><span>聚焦对比槽位</span><span class="shortcut-modal-keys"><kbd class="keycap">1</kbd>–<kbd class="keycap">4</kbd></span></li>
+                <li><span>本屏晋级（留选汰余）</span><span class="shortcut-modal-keys"><kbd class="keycap">E</kbd> <kbd class="keycap">Space</kbd> <kbd class="keycap">K</kbd></span></li>
+                <li><span>本屏全不要</span><span class="shortcut-modal-keys"><kbd class="keycap">Shift</kbd>+<kbd class="keycap" data-keycap="drop">X</kbd></span></li>
+                <li><span>撤回本屏 / 组淘汰</span><span class="shortcut-modal-keys"><kbd class="keycap">Z</kbd></span></li>
+                <li><span>单图视频播放 / 暂停</span><span class="shortcut-modal-keys"><kbd class="keycap">Space</kbd></span></li>
                 <li><span>视频 / Live 切换静音</span><span class="shortcut-modal-keys"><kbd class="keycap">M</kbd></span></li>
                 <li><span>重播 Live Photo</span><span class="shortcut-modal-keys"><kbd class="keycap">V</kbd></span></li>
                 <li><span>打开 / 关闭本速查表</span><span class="shortcut-modal-keys"><kbd class="keycap">?</kbd></span></li>
