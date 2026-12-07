@@ -178,3 +178,76 @@ def test_agents_md_carries_no_volatile_numbers(pattern: re.Pattern[str], what: s
     hit = pattern.search(_prose(AGENTS))
 
     assert hit is None, f"AGENTS.md 里出现易腐数字（{what}）：{hit.group(0)!r}；改由测试或命令产出"
+
+
+# ------------------------------------- `.agents/` 不入 git：这件事必须写在明处
+
+
+def test_agents_md_discloses_that_the_spec_is_not_in_version_control() -> None:
+    """作者 2026-11-16 决定 `.agents/` 不入 git，于是"唯一真源"在 clone 里根本不存在。
+
+    2026-12-07 的消融实验里，三个臂各有一份工作副本没有 `.agents/notes`，全部报告"规格缺失"。
+    那是设计，不是意外 —— 但读文档的人必须先被告知，否则他会以为自己是照着真源在做。
+    反过来：哪天把 notes 纳入版本控制，这条断言会红，提醒把这句披露删掉。
+    """
+
+    ignored = any(
+        line.strip() in {".agents/", ".agents", "/.agents/"}
+        for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        # 只认未取反的规则行
+        if line.strip() and not line.strip().startswith("#") and not line.startswith("!")
+    )
+    disclosed = "不入 git" in _text(AGENTS)
+
+    assert ignored == disclosed, (
+        f".gitignore 是否忽略 .agents/ = {ignored}，"
+        f"AGENTS.md 是否披露 = {disclosed}；两者必须同时为真或同时为假"
+    )
+
+
+# ------------------------------------------------ 双语 README 不许单边走
+
+
+def test_bilingual_readmes_keep_the_same_shape() -> None:
+    """历史上有过 `docs: bilingual docs sync` 这种补丁 —— 说明漂移真的发生过。
+
+    中英两份都面向人，改一份忘一份是最常见的文档退化。这里只钉形状（章节数、
+    代码块数、同一组仓库内链接），不钉译文措辞：钉措辞会逼人做假同步。
+    """
+
+    en = ROOT / "README.md"
+    zh = ROOT / "README.zh-CN.md"
+
+    for pattern, what in (
+        (re.compile(r"(?m)^## "), "二级标题"),
+        (re.compile(r"(?m)^```"), "围栏代码标记"),
+    ):
+        assert len(pattern.findall(_text(en))) == len(pattern.findall(_text(zh))), (
+            f"README 两份的{what}数量不一致：改了一份忘了另一份"
+        )
+
+    # 顶部的语言切换链接天然互为对方，不算漂移
+    toggle = {"README.md", "README.zh-CN.md"}
+    assert sorted(set(_local_targets(en)) - toggle) == sorted(set(_local_targets(zh)) - toggle), (
+        "两份 README 的仓库内链接不一致"
+    )
+
+
+# ---------------------------------------------- 系统提示词要有预算，不能只靠自觉
+
+
+# 预算来自 2026-12-07 的消融实验：6425 B 的 A 臂与 296 B 的 C 臂在 6 次任务里
+# 分不出差别（两条任务上区间都重叠），而 1132 B 的领域臂在约束型任务上比两者都高
+# 且三次重复不重叠。所以上限按"领域规则 + 一处指针"设在 3000 B，超了就得先证明
+# 多出来的那几句买到了什么。见 .agents/notes/proposed/2026-12-07-agent-text-audit.md
+AGENTS_BUDGET = 3000
+
+
+def test_agents_md_stays_within_its_context_budget() -> None:
+    size = AGENTS.stat().st_size
+
+    assert size <= AGENTS_BUDGET, (
+        f"AGENTS.md 现在 {size} B，超过 {AGENTS_BUDGET} B 的预算。"
+        "它是每次会话都注入的系统提示词：要么把它变成一条测试/类型/"
+        "脚本 --help，要么先改这条预算并在审计记录里补证据。"
+    )
