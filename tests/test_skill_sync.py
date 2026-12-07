@@ -234,3 +234,50 @@ def test_committed_lock_is_portable_and_matches_disk() -> None:
         b"\xef\xbb\xbf"
     ), "锁必须是无 BOM 的 UTF-8"
     assert verify(REPO_ROOT).ok
+
+
+def test_sync_refuses_a_mass_delete_while_the_source_is_mid_restructure(
+    project: Path, source: Path
+) -> None:
+    """源库重构中途 `--sync` 会削掉镜像的一半 —— 2026-12-07 实测过这个形状。
+
+    源库 `skills/` 从 59 个降到 22 个，其中 `mode/`（AGENTS.md 声明的入口）与 `judgment/`
+    整个消失。一条镜像同步就能把这个仓库的入口点删掉，而 AGENTS.md 恰恰教人"漂移时用 --sync"。
+    """
+
+    for index in range(20):
+        legacy = project / ".agents" / "skills" / "engineering" / f"legacy-{index}" / "SKILL.md"
+        write_file(legacy, "x\n")
+
+    with pytest.raises(RuntimeError, match="会删掉 20/20 个技能"):
+        sync(project, str(source))
+
+    assert len(discover_skills(project / ".agents" / "skills")) == 20, "拒绝之后不许动任何东西"
+
+
+def test_sync_force_allows_a_mass_delete(project: Path, source: Path) -> None:
+    """确认过就直接放行：保护是问一句，不是拦住。"""
+
+    for index in range(20):
+        legacy = project / ".agents" / "skills" / "engineering" / f"legacy-{index}" / "SKILL.md"
+        write_file(legacy, "x\n")
+
+    report = sync(project, str(source), force=True)
+
+    assert len(report.dropped_skills) == 20
+    assert discover_skills(project / ".agents" / "skills") == [
+        "engineering/alpha",
+        "judgment/principle-beta",
+    ]
+    assert verify(project).ok
+
+
+def test_a_small_delete_still_needs_no_force(project: Path, source: Path) -> None:
+    """上游真的删了一个技能是日常情形，不该被这道门拦住。"""
+
+    sync(project, str(source))
+    write_file(project / ".agents" / "skills" / "productivity" / "gamma" / "SKILL.md", "old\n")
+
+    report = sync(project, str(source))
+
+    assert report.dropped_skills == ["productivity/gamma"]

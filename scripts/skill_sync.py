@@ -290,10 +290,37 @@ class SyncReport:
     lock_files: int = 0
 
 
+# 镜像同步会**删除**源库没有的技能。源库正在重构时（文件被移动、技能被暂存删除），
+# 一条 `--sync` 就能把本地镜像削掉一半 —— 2026-12-07 实测：源库重构中途，`skills/` 从
+# 59 个降到 22 个，其中 `mode/`（本仓 AGENTS.md 声明的入口）与 `judgment/` 整个消失。
+# 所以少量删除照常（上游真的删了一个技能），大幅删除必须先 --force。
+MASS_DELETE_RATIO = 10
+
+
+def _refuse_mass_delete(existing: Sequence[str], dropped: Sequence[str], force: bool) -> None:
+    """删除量超过本地技能的 1/MASS_DELETE_RATIO 且没 --force，就停下来问一句。
+
+    为什么按比例而不是按"删到只剩零"：原有的"源库空 ⇒ 拒绝"只挡住最粗暴的一种，
+    半途而废的重构恰好从这道缝里过去。比例挡的正是"上游还没弄完"这种形状。
+    """
+
+    limit = max(1, len(existing) // MASS_DELETE_RATIO)
+    if force or len(dropped) <= limit:
+        return
+    preview = "\n  - ".join(dropped[:12])
+    more = f"\n  … 另有 {len(dropped) - 12} 个" if len(dropped) > 12 else ""
+    raise RuntimeError(
+        f"这次同步会删掉 {len(dropped)}/{len(existing)} 个技能"
+        f"（超过 {limit} 个的上限）：\n  - {preview}{more}\n"
+        "源库大概正在重构，或者 --source 指错了目录。确认无误再加 --force。"
+    )
+
+
 def sync(
     root: Path,
     source: str | None = None,
     env: Mapping[str, str] | None = None,
+    force: bool = False,
 ) -> SyncReport:
     """以源库为准镜像 `.agents/skills`，最后重建锁。返回动了什么。"""
 
@@ -309,10 +336,13 @@ def sync(
     report = SyncReport(source=ref.path, skills=wanted)
     report.revision, report.dirty = source_revision(ref.path)
 
-    for stale_skill in discover_skills(base):
-        if stale_skill not in wanted:
-            shutil.rmtree(base / stale_skill)
-            report.dropped_skills.append(stale_skill)
+    existing = discover_skills(base)
+    dropped = [skill for skill in existing if skill not in wanted]
+    _refuse_mass_delete(existing, dropped, force)
+
+    for stale_skill in dropped:
+        shutil.rmtree(base / stale_skill)
+        report.dropped_skills.append(stale_skill)
 
     for skill in wanted:
         src_dir = ref.path / skill
@@ -389,13 +419,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true", help="校验漂移（默认动作）")
     action.add_argument("--sync", action="store_true", help="以源库为准镜像并重建锁")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=f"允许单次删掉超过本地 1/{MASS_DELETE_RATIO} 的技能（源库重构中途会触发保护）",
+    )
     action.add_argument("--lock", action="store_true", help="只按盘上内容重建锁")
     args = parser.parse_args(argv)
 
     root = Path(args.root).expanduser().resolve()
     try:
         if args.sync:
-            print(render_sync(sync(root, args.source)))
+            print(render_sync(sync(root, args.source, force=args.force)))
             return 0
         if args.lock:
             lock = read_lock(root)
