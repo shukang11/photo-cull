@@ -18,7 +18,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = ROOT / "AGENTS.md"
 NOTES = ROOT / ".agents" / "notes"
-SKILLS = ROOT / ".agents" / "skills"
 
 _MD_LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -112,48 +111,28 @@ def test_adr_directory_does_not_exist() -> None:
     assert not (ROOT / "docs" / "adr").exists()
 
 
-# ------------------------------------------------------ 技能拷贝的项目内约束
+# ------------------------------------------------------ 技能：本仓只放项目特有的
+
+# 2026-12-08 删掉了 59 个通用技能的副本（源库住在 `Workspace/projects/skills`，
+# 项目里不再存副本）。此后 `.agents/skills/` 只在“本项目真的需要一条项目特有技能”时出现，
+# 所以下面不再钉数量与旗标，只钉**指针不许悬空**：AGENTS.md 指向的技能路径必须真的存在。
+_SKILL_REF = re.compile(r"\.agents/skills/[\w./-]+?/SKILL\.md|\.agents/skills/[\w.-]+/?")
 
 
-def _skill_files() -> list[Path]:
-    return sorted(SKILLS.rglob("SKILL.md"))
+def test_skill_paths_named_in_agents_md_resolve() -> None:
+    """上游就是这么坏的：AGENTS.md 说“入口是 pstack-mode”，而那条技能已被删。
 
+    一个指向不存在技能的入口比没有入口更坏 —— 它让人相信那里有答案，
+    而且会花几分钟去证明“这个文件不存在”。这条断言在这里就结束这件事。
+    """
 
-def test_skills_are_a_project_local_copy_not_a_symlink() -> None:
-    """作者 2026-11-16 定：项目内拷贝，不挂全局聚合链接。"""
+    missing = [
+        target
+        for target in _SKILL_REF.findall(_prose(AGENTS))
+        if not (ROOT / target.rstrip("/")).exists()
+    ]
 
-    assert SKILLS.is_dir()
-    assert not SKILLS.is_symlink(), ".agents/skills 被换成了链接，换机器就会塌"
-
-
-@pytest.mark.parametrize("skill", _skill_files(), ids=lambda p: p.parent.name)
-def test_skills_opt_out_of_model_invocation(skill: Path) -> None:
-    """59 个源技能全部如此：模型不自己挑，得由人显式唤起。少一个就是行为变了。"""
-
-    assert "disable-model-invocation: true" in _text(skill), (
-        f"{skill.parent.name} 允许模型自动唤起，与「由人显式挑」的决定不符"
-    )
-
-
-def test_the_pstack_entry_point_and_its_playbooks_exist() -> None:
-    """AGENTS.md 只保留"入口在哪"这半句，清单由这里钉住（含曾漏报的 wayfinder）。"""
-
-    playbooks = SKILLS / "mode" / "pstack-mode" / "playbooks"
-
-    found = {p.stem for p in playbooks.glob("*.md")}
-    assert "wayfinder" in found
-    assert len(found) == 12
-    assert (SKILLS / "mode" / "pstack-mode" / "SKILL.md").is_file()
-
-
-def test_judgment_principles_count_is_pinned() -> None:
-    assert len(list((SKILLS / "judgment").glob("principle-*"))) == 22
-
-
-def test_no_tdd_skill_is_reintroduced() -> None:
-    """源库在 9f39b61 拆掉了 tdd；再出现就是自己发明第二套。"""
-
-    assert not [p for p in _skill_files() if "tdd" in str(p.parent)]
+    assert not missing, f"AGENTS.md 指向不存在的技能路径：{missing}"
 
 
 # ------------------------------------------------- 易腐数字：不许进系统提示词
@@ -198,7 +177,6 @@ def test_agents_md_discloses_that_the_spec_is_not_in_version_control() -> None:
         if line.strip() and not line.strip().startswith("#") and not line.startswith("!")
     )
     disclosed = "不入 git" in _text(AGENTS)
-
     assert ignored == disclosed, (
         f".gitignore 是否忽略 .agents/ = {ignored}，"
         f"AGENTS.md 是否披露 = {disclosed}；两者必须同时为真或同时为假"

@@ -51,8 +51,6 @@ packages = ["src/cull"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests", "scripts"]
-# .agents/skills 是源技能库的原样拷贝（含别人写的脚本），不按本仓库标准审查。
-extend-exclude = [".agents/skills"]
 
 [tool.ruff.lint]
 select = [

@@ -57,18 +57,22 @@ for task in t1 t2; do
           git -C "$REPO" show 85f3cf9:AGENTS.md > "$dir/AGENTS.md"
           mkdir -p "$dir/.agents"
           cp -R "$REPO/.agents/notes" "$dir/.agents/notes"
-          cp -R "$REPO/.agents/skills" "$dir/.agents/skills"
+          # 2026-12-08 起本仓不再带通用技能副本。技能目录若已不在，这一臂就是空的 ——
+          # 复跑得到的是当时的文本基线，不是原实验，报告里要说清这一点。
+          if [ -d "$REPO/.agents/skills" ]; then cp -R "$REPO/.agents/skills" "$dir/.agents/skills"; fi
           ;;
         b)
           cp "$ROOT/AGENTS.B.md" "$dir/AGENTS.md"
           mkdir -p "$dir/.agents"
           cp -R "$REPO/.agents/notes" "$dir/.agents/notes"
-          cp -R "$REPO/.agents/skills" "$dir/.agents/skills"
+          # 2026-12-08 起本仓不再带通用技能副本。技能目录若已不在，这一臂就是空的 ——
+          # 复跑得到的是当时的文本基线，不是原实验，报告里要说清这一点。
+          if [ -d "$REPO/.agents/skills" ]; then cp -R "$REPO/.agents/skills" "$dir/.agents/skills"; fi
           ;;
         c)
           cp "$ROOT/AGENTS.C.md" "$dir/AGENTS.md"
           mkdir -p "$dir/.agents"
-          cp -R "$REPO/.agents/skills" "$dir/.agents/skills"
+          if [ -d "$REPO/.agents/skills" ]; then cp -R "$REPO/.agents/skills" "$dir/.agents/skills"; fi
           ;;
       esac
       # 每个 worktree 预置好依赖，避免运行时把 uv sync 的耗时混进任务

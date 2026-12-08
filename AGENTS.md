@@ -40,12 +40,12 @@ uv run python scripts/verify.py
 
 ## 技能
 
-`.agents/skills/` 是源库的项目内拷贝，入口 `.agents/skills/mode/pstack-mode`。全部技能带
-`disable-model-invocation: true`，模型不会自己挑，必须由人显式唤起（`/pstack-mode` 起手，
-或 `/skill:<技能名>` 直点）。编号、入口与旗标由 `tests/test_agent_docs.py` 钉住。
+通用技能不在本仓：源库住在 `Workspace/projects/skills`，按需在用户级安装后由人显式唤起
+（`/skill:<技能名>`），模型不自己挑。本仓只在真的需要一条**只属于这个项目**的技能时才建
+`.agents/skills/`，不要把那 59 个再拷回来。
 
 ## 文档落点
 
 - 规格与决策记录：`.agents/notes/`（文件名 `YYYY-MM-DD-<slug>.md`，接受后标 `Status: accepted`）
-- **`.agents/` 不入 git**（作者 2026-11-16）：clone 出来的仓库里没有规格，也没有技能库。
+- **`.agents/` 不入 git**（作者 2026-11-16）：clone 出来的仓库里没有规格，也没有项目技能。
 - 不要另建 `docs/adr/`；本项目未采用 spec-anchor 契约
