@@ -37,9 +37,12 @@ Move rejected photos into `_cull_trash` in batches and restore any batch or indi
 ## Features
 
 - **Non-destructive by default** — Everything stays kept until you explicitly confirm quarantine. Cull never permanently deletes files and never modifies macOS `.photoslibrary` packages directly.
+- **Smart burst grouping & objective darkroom sorting** — Splits accidental scene changes inside time windows using local visual embeddings (`dinov2-small`), and lets you toggle compare views and the bottom filmstrip between chronological order and an objective technical-priority order (no defect flags first, then descending sharpness—no aesthetic scores).
+- **Offline semantic search & place tags** — Search photos and videos in Chinese or English with local SigLIP2 embeddings (`siglip2-b16-224`), jump directly to the best-matching second (`@mm:ss`) of a video in the darkroom, and filter by offline GPS/folder/manual place tags.
 - **Apple companion file awareness** — Moves and restores matching `.MOV` (Live Photo), `.AAE`, `IMG_O*.AAE`, and `IMG_E*` edited photo/video companions together so no orphan files are left behind.
-- **HEIC, Live Photo & standalone videos** — Native support for HEIC/HEIF, JPEG, and standalone `.mov` / `.mp4` / `.m4v` clips. Live Photos support auto-play on entry, `V` replay, `M` sound toggle, and hover/press-and-hold playback. Ordinary videos auto-play muted in the darkroom and album grid (switchable between viewport auto-play and hover-only), with automatic on-demand H.264 compatibility transcoding (`?compat=1`) when the optional `video` extra is installed.
-- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. Runs on CPU with 5 core runtime packages, and supports optional local DINOv2 visual clustering (`vision` extra) and video poster/compat transcoding (`video` extra).
+- **HEIC, Live Photo & standalone videos** — Native support for HEIC/HEIF, JPEG, and standalone `.mov` / `.mp4` / `.m4v` clips. Live Photos support auto-play on entry, `V` replay, `M` sound toggle, and hover/press-and-hold playback. Ordinary videos auto-play muted in the darkroom and album grid (switchable between viewport auto-play and hover-only), with built-in poster extraction and automatic on-demand H.264 compatibility transcoding (`?compat=1`).
+- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. `uv sync` includes the ONNX runtime (`onnxruntime` / `numpy` / `tokenizers`) and video tooling (`imageio-ffmpeg`) out of the box, with model weights downloaded only on demand.
+- **Read-only CLI for scripts & agents** — Query places, search photos/videos with file paths and video match offsets, and inspect single-item details via `cull places`, `cull search`, `cull show`, and `cull report` using `--folder <dir> --format json`.
 - **Incremental scanning & transparent cache** — Stores metadata, thumbnails, and on-demand video compat caches under `<folder>/.cull/` (`cull.sqlite`, `thumbs/`, `video_cache/`), detects external changes on rescan, automatically skips `.cull` and `_cull_trash`, and exposes local cache size and folder reveal in **Library** settings.
 
 ## Quick Start
@@ -72,18 +75,12 @@ By default, the web interface listens on `http://127.0.0.1:8765`.
 - `--no-browser` — Start the server without opening a browser tab
 - `--calibrate` — Show calibration controls for group and signal feedback
 
-### Optional: Visual Clustering & Video Support
+### Local Visual Model Weights & Video Support
 
-To enable local DINOv2 visual similarity clustering alongside time-based grouping:
-
-```bash
-uv sync --extra vision
-```
-
-To enable video poster frame extraction, metadata probing, and on-demand H.264 compatibility transcoding for HEVC / 10-bit HDR videos & Live Photos:
+Visual clustering runtime (`onnxruntime` / `numpy`) and video support (`imageio-ffmpeg`) are included by default via `uv sync`. To pull the local DINOv2-small weights on demand for visual similarity clustering and scene-change splitting:
 
 ```bash
-uv sync --extra video
+uv run cull model pull
 ```
 
 <details>
@@ -110,8 +107,11 @@ uv run cull purge --db ./cull.sqlite --apply
 uv run cull restore --db ./cull.sqlite --batch 1
 uv run cull restore --db ./cull.sqlite --photo 42
 
-# 7. Print a read-only summary report
-uv run cull report --db ./cull.sqlite
+# 7. Print a read-only summary report, list places, search, or inspect one item
+uv run cull report --folder /path/to/photos --format json
+uv run cull places --folder /path/to/photos --format json
+uv run cull search "beach" --folder /path/to/photos --format json
+uv run cull show 42 --folder /path/to/photos --format json
 ```
 
 </details>

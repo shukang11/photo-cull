@@ -1204,14 +1204,14 @@ def test_video_routes_stream_range_compat_poster_overview_and_setup(
         monkeypatch.setattr(
             cull_config,
             "install_video_extra",
-            lambda: (False, "未检测到 uv，请手动安装：uv sync --extra video"),
+            lambda: (False, "未检测到 uv，请手动安装：uv sync"),
         )
         setup_fail = tc_u.post("/api/video/setup")
         assert setup_fail.status_code == 503
         fail_body = setup_fail.json()
         assert fail_body["ok"] is False
-        assert fail_body["command"] == "uv sync --extra video"
-        assert "uv sync --extra video" in fail_body["error"]
+        assert fail_body["command"] == "uv sync"
+        assert "uv sync" in fail_body["error"]
 
         # 无视频库时 overview 不含 video facet
         empty_folder = tmp_path / "photos-only"
@@ -1315,4 +1315,168 @@ def test_session_exposes_sharpness_for_rated_photos_and_none_for_unrated_or_vide
         photo_item = next(p for p in after_items if p["media_kind"] == "photo")
         video_item = next(p for p in after_items if p["media_kind"] == "video")
         assert isinstance(photo_item["sharpness"], float)
+        assert isinstance(photo_item["highlight_clip"], float)
+        assert isinstance(photo_item["shadow_clip"], float)
         assert video_item["sharpness"] is None
+        assert video_item["highlight_clip"] is None
+        assert video_item["shadow_clip"] is None
+
+
+def test_semantic_search_place_and_index_routes_and_cli(
+    library: LibraryManifest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import struct
+    from collections.abc import Sequence
+
+    from PIL import Image
+
+    from cli_harness import json_payload, run_cull
+    from cull import semantic
+    from test_video import FakeVideoBackend
+
+    class _FakeEncoder:
+        kind = semantic.SIGLIP2_KIND
+        dim = 4
+
+        def __init__(self, *, available: bool = True) -> None:
+            self._available = available
+
+        def is_available(self) -> bool:
+            return self._available
+
+        def encode_images(self, images: Sequence[Image.Image]) -> list[bytes]:
+            out: list[bytes] = []
+            for img in images:
+                r = float(img.getpixel((0, 0))[0])  # type: ignore[index]
+                vec = (1.0, 0.0, 0.0, 0.0) if r > 128 else (0.0, 1.0, 0.0, 0.0)
+                out.append(struct.pack("<4f", *vec))
+            return out
+
+        def encode_text(self, text: str) -> list[float]:
+            if "早饭" in text:
+                return [1.0, 0.0, 0.0, 0.0]
+            return [0.0, 1.0, 0.0, 0.0]
+
+    class _FakeKeyframeBackend(FakeVideoBackend):
+        def extract_keyframes(
+            self, path: Path, *, duration_ms: int | None, max_frames: int = 40
+        ) -> list[tuple[int, Image.Image]]:
+            return [
+                (0, Image.new("RGB", (8, 8), (10, 10, 10))),
+                (4000, Image.new("RGB", (8, 8), (240, 240, 240))),
+            ]
+
+    folder = tmp_path / "library"
+    sub = folder / "2026_三亚"
+    sub.mkdir(parents=True)
+    img_path = sub / "IMG_0001.JPG"
+    img_path.write_bytes(library.by_group("scene-01")[0].path.read_bytes())
+    vid_path = sub / "VID_0001.MOV"
+    vid_path.write_bytes(b"fake-video-bytes")
+
+    db = folder / ".cull" / "cull.sqlite"
+    backend = _FakeKeyframeBackend(available=True)
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+
+    with TestClient(
+        create_app(
+            db,
+            tmp_path / "t1",
+            video_backend=backend,
+            semantic_encoder=_FakeEncoder(available=False),
+        )
+    ) as tc_unavail:
+        # 1. 无权重时 /api/search/index 不 500、仍能回填目录地点
+        idx_res = tc_unavail.post("/api/search/index")
+        assert idx_res.status_code == 200
+        idx_body = idx_res.json()
+        assert idx_body["places_updated"] == 2
+        assert idx_body["semantic"]["available"] is False
+
+        # 2. 纯地点查询无权重仍可工作
+        place_only = tc_unavail.get("/api/search", params={"q": "三亚"})
+        assert place_only.status_code == 200
+        place_body = place_only.json()
+        assert place_body["encoder_available"] is False
+        assert place_body["parsed"] == {
+            "place_filter": "三亚",
+            "media_filter": None,
+            "semantic_query": "",
+        }
+        assert place_body["known_places"] == ["三亚"]
+        assert len(place_body["items"]) == 2
+
+        # 3. 语义词在无权重时优雅降级
+        sem_unavail = tc_unavail.get("/api/search", params={"q": "三亚 吃早饭"})
+        assert sem_unavail.status_code == 200
+        assert sem_unavail.json()["encoder_available"] is False
+        assert sem_unavail.json()["items"] == []
+
+        # 4. 手工标注场地 + 清空 + 404
+        all_photos = [
+            p for g in tc_unavail.get("/api/session").json()["groups"] for p in g["photos"]
+        ]
+        photo_id = next(p["id"] for p in all_photos if p["media_kind"] == "photo")
+        vid_id = next(p["id"] for p in all_photos if p["media_kind"] == "video")
+
+        set_place = tc_unavail.post(f"/api/photos/{photo_id}/place", json={"place_name": "亚龙湾"})
+        assert set_place.status_code == 200
+        assert set_place.json()["photo_id"] == photo_id
+        assert set_place.json()["place"]["place_name"] == "亚龙湾"
+        assert set_place.json()["place"]["source"] == "manual"
+
+        clear_place = tc_unavail.post(f"/api/photos/{photo_id}/place", json={"place_name": ""})
+        assert clear_place.status_code == 200
+        assert clear_place.json() == {"photo_id": photo_id, "place": None}
+
+        not_found = tc_unavail.post("/api/photos/99999/place", json={"place_name": "三亚"})
+        assert not_found.status_code == 404
+
+        # 恢复 photo_id 地点便于后续搜索验证
+        tc_unavail.post(f"/api/photos/{photo_id}/place", json={"place_name": "三亚"})
+
+    # 5. 注入 FakeSemanticEncoder：索引 + 视频 best_offset_ms 搜索
+    encoder = _FakeEncoder(available=True)
+    with TestClient(
+        create_app(db, tmp_path / "t2", video_backend=backend, semantic_encoder=encoder)
+    ) as tc:
+        idx_ok = tc.post("/api/search/index")
+        assert idx_ok.status_code == 200
+        assert idx_ok.json()["semantic"]["available"] is True
+        assert idx_ok.json()["semantic"]["photos_computed"] == 1
+        assert idx_ok.json()["semantic"]["video_frames_written"] == 2
+
+        search_res = tc.get("/api/search", params={"q": "三亚 吃早饭的视频"})
+        assert search_res.status_code == 200
+        body = search_res.json()
+        assert body["encoder_available"] is True
+        assert body["indexed_photos"] == 1
+        assert body["indexed_video_frames"] == 2
+        assert body["parsed"] == {
+            "place_filter": "三亚",
+            "media_filter": "video",
+            "semantic_query": "吃早饭",
+        }
+        assert len(body["items"]) == 1
+        assert body["items"][0]["photo_id"] == vid_id
+        assert body["items"][0]["media_kind"] == "video"
+        assert body["items"][0]["best_offset_ms"] == 4000
+        assert body["items"][0]["place"] == {"place_name": "三亚", "source": "folder"}
+
+    # 6. CLI search / index-search JSON 契约（无权重环境）
+    monkeypatch.setenv("CULL_MODEL_DIR", str(tmp_path / "empty-models"))
+    search_cli = run_cull(["search", "三亚", "--db", str(db), "--format", "json"], capsys)
+    assert search_cli.exit_code == 0
+    search_payload = json_payload(search_cli)
+    assert search_payload["command"] == "search"
+    assert search_payload["data"]["total"] == 2
+
+    idx_cli = run_cull(["index-search", "--db", str(db), "--format", "json"], capsys)
+    assert idx_cli.exit_code == 0
+    idx_payload = json_payload(idx_cli)
+    assert idx_payload["command"] == "index-search"
+    assert idx_payload["data"]["semantic"]["available"] is False

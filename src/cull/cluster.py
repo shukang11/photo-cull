@@ -23,6 +23,8 @@ ClusterReason = Literal["time-window", "no-time", "near-duplicate", "visual-simi
 DEFAULT_PHASH_THRESHOLD = 8
 DEFAULT_VISUAL_THRESHOLD = 0.82
 DEFAULT_MAX_GROUP_SIZE = 24
+DEFAULT_TIME_SPLIT_THRESHOLD = 0.45
+DEFAULT_TIME_SPLIT_CROSS_MARGIN = 0.10
 
 # 设备键是 ``Make|Model|LensModel[|Serial]`` 的字符串：M1 不拆开比较，
 # 只要求"不同设备/不同镜头绝不相等"。原样保留空段（缺镜头就是空段），
@@ -157,6 +159,8 @@ class GroupConfig:
     phash_threshold: int = DEFAULT_PHASH_THRESHOLD
     visual_threshold: float = DEFAULT_VISUAL_THRESHOLD
     max_group_size: int = DEFAULT_MAX_GROUP_SIZE
+    time_split_threshold: float | None = DEFAULT_TIME_SPLIT_THRESHOLD
+    time_split_cross_margin: float = DEFAULT_TIME_SPLIT_CROSS_MARGIN
 
 
 def hamming_distance_64(a: int, b: int) -> int:
@@ -191,7 +195,17 @@ def group_photos_hybrid(
             fact_list, window_s=config.window_s, max_span_s=config.max_span_s
         ):
             if len(cluster.members) >= 2:
-                fixed_clusters.append(cluster)
+                sub_clusters = _split_time_cluster(
+                    cluster,
+                    embeddings or {},
+                    threshold=config.time_split_threshold,
+                    cross_margin=config.time_split_cross_margin,
+                )
+                for sub in sub_clusters:
+                    if len(sub.members) >= 2:
+                        fixed_clusters.append(sub)
+                    else:
+                        pool.extend(sub.members)
             else:
                 pool.extend(cluster.members)
     else:
@@ -220,6 +234,78 @@ def group_photos_hybrid(
 
     result = [*fixed_clusters, *dup_clusters, *vis_clusters, *singles]
     result.sort(key=_cluster_sort_key)
+    return result
+
+
+def _split_time_cluster(
+    cluster: Cluster,
+    embeddings: Mapping[int, Sequence[float]],
+    *,
+    threshold: float | None,
+    cross_margin: float,
+) -> list[Cluster]:
+    """按视觉余弦断链拆分时间窗组（L0 换场景防错合）。
+
+    仅在有视觉向量且 ``threshold`` 非 ``None`` 时生效：对时间序相邻照片满足
+    ``adj < threshold`` 且左右子段跨段最大余弦 ``< threshold + cross_margin`` 处断链。
+    混合组被拆分时，独立视频拆出为单元素簇；无向量或未触发断链时原样返回。
+    """
+    if threshold is None or not embeddings or len(cluster.members) < 2:
+        return [cluster]
+
+    photos = [m for m in cluster.members if m.media_kind == "photo"]
+    videos = [m for m in cluster.members if m.media_kind == "video"]
+    if len(photos) < 2:
+        return [cluster]
+
+    vecs: list[tuple[float, ...] | None] = []
+    dim: int | None = None
+    valid_count = 0
+    for photo in photos:
+        raw = embeddings.get(photo.id)
+        vec = None if raw is None else _normalize_vec(raw)
+        if vec is not None:
+            if dim is None:
+                dim = len(vec)
+            if len(vec) != dim:
+                vec = None
+            else:
+                valid_count += 1
+        vecs.append(vec)
+
+    if valid_count < 2:
+        return [cluster]
+
+    cross_limit = threshold + cross_margin
+    split_points: list[int] = []
+    for k in range(1, len(photos)):
+        left_v = vecs[k - 1]
+        right_v = vecs[k]
+        if left_v is None or right_v is None:
+            continue
+        if _dot(left_v, right_v) >= threshold:
+            continue
+        cross_max = max(
+            _dot(lv, rv)
+            for lv in vecs[:k]
+            if lv is not None
+            for rv in vecs[k:]
+            if rv is not None
+        )
+        if cross_max < cross_limit:
+            split_points.append(k)
+
+    if not split_points:
+        return [cluster]
+
+    starts = [0, *split_points]
+    ends = [*split_points, len(photos)]
+    result = [
+        Cluster(reason="time-window", members=tuple(photos[s:e]))
+        for s, e in zip(starts, ends, strict=True)
+    ]
+    for video_fact in videos:
+        result.append(Cluster(reason="time-window", members=(video_fact,)))
     return result
 
 
@@ -325,7 +411,7 @@ def _pairwise_visual_edges(
     edges: list[tuple[float, int, int]] = []
     n = len(ids)
     try:
-        import numpy as np  # type: ignore[import-not-found]
+        import numpy as np
     except ImportError:
         for i in range(n):
             vi = vecs[i]

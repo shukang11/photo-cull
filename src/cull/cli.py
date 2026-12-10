@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -32,10 +33,13 @@ from cull import (
     group_review,
     index,
     marks,
+    places,
     quarantine,
     report,
     scores,
+    semantic,
     signals,
+    store,
 )
 
 OutputFormat = Literal["text", "json"]
@@ -578,8 +582,25 @@ def _run_rate(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     return report.exit_code
 
 
+def _resolve_db_path(args: argparse.Namespace) -> Path:
+    """解析数据库路径，优先级：``--db`` > ``--folder`` > ``CULL_DB`` > ``CULL_FOLDER``。"""
+    raw_db = getattr(args, "db", None)
+    if isinstance(raw_db, str) and raw_db.strip():
+        return Path(raw_db.strip()).expanduser()
+    raw_folder = getattr(args, "folder", None)
+    if isinstance(raw_folder, str) and raw_folder.strip():
+        return Path(raw_folder.strip()).expanduser().resolve() / ".cull" / "cull.sqlite"
+    env_db = os.environ.get("CULL_DB", "").strip()
+    if env_db:
+        return Path(env_db).expanduser()
+    env_folder = os.environ.get("CULL_FOLDER", "").strip()
+    if env_folder:
+        return Path(env_folder).expanduser().resolve() / ".cull" / "cull.sqlite"
+    raise _UsageError("请提供 --db 或 --folder，或设置环境变量 CULL_DB / CULL_FOLDER")
+
+
 def _run_report(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
-    db_path = Path(args.db)
+    db_path = _resolve_db_path(args)
     _progress(f"report: 读 {db_path}")
     built = report.build(db_path)
     _emit(fmt, "report", built.as_payload(), "\n".join(built.summary_lines()), started)
@@ -620,6 +641,105 @@ def _run_restore(args: argparse.Namespace, fmt: OutputFormat, started: float) ->
     return result.exit_code
 
 
+def _run_search(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = _resolve_db_path(args)
+    _progress(f"search: 检索 {args.query!r}（db {db_path}）")
+    result = semantic.search_library(
+        db_path,
+        query=args.query,
+        media=args.media,
+        place=args.place,
+        limit=args.limit,
+    )
+    summary = (
+        f"search: 命中 {len(result.hits)}/{result.total} 条"
+        f"（地点={result.place or '-'}，媒体={result.media}，"
+        f"语义词={result.parsed.semantic_query or '-'}）"
+    )
+    _emit(fmt, "search", result.as_payload(), summary, started)
+    return int(ExitCode.OK)
+
+
+def _run_places(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = _resolve_db_path(args)
+    _progress(f"places: 统计场地（db {db_path}）")
+    with store.connect(db_path.resolve()) as db:
+        rows = store.place_counts(db)
+    payload: dict[str, object] = {
+        "places": [row.as_payload() for row in rows],
+        "total_places": len(rows),
+    }
+    if rows:
+        lines = [
+            f"places: 共 {len(rows)} 个场地",
+            *(
+                f"  {row.place_name}: {row.total}（照片 {row.photos} / 视频 {row.videos}）"
+                for row in rows
+            ),
+        ]
+        summary = "\n".join(lines)
+    else:
+        summary = "places: 暂无场地标注"
+    _emit(fmt, "places", payload, summary, started)
+    return int(ExitCode.OK)
+
+
+def _run_show(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = _resolve_db_path(args)
+    photo_id = int(args.photo_id)
+    _progress(f"show: 读取素材 #{photo_id}（db {db_path}）")
+    with store.connect(db_path.resolve()) as db:
+        detail = store.photo_detail(db, photo_id)
+    if detail is None:
+        return _fail(
+            fmt,
+            "show",
+            "not_found",
+            f"库里没有 id={photo_id} 的素材",
+            ExitCode.ERROR,
+            started,
+        )
+    place_label = detail.photo.place_name or "-"
+    summary = (
+        f"show #{detail.photo.id}: {detail.photo.path}"
+        f"（{detail.photo.media_kind}，地点={place_label}，"
+        f"分组={detail.group_id or '-'}，同组 {len(detail.group_members)} 条）"
+    )
+    _emit(fmt, "show", detail.as_payload(), summary, started)
+    return int(ExitCode.OK)
+
+
+def _run_index_search(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = Path(args.db)
+    _progress(f"index-search: 回填场地与计算语义索引（db {db_path}）")
+    with store.connect(db_path.resolve()) as db:
+        places_updated = places.backfill_places(db)
+        db.commit()
+    bar = _progress_bar("语义索引", fmt)
+    try:
+        report_obj = semantic.index_semantic(db_path, on_progress=bar)
+    finally:
+        if bar is not None:
+            bar.close()
+    payload: dict[str, object] = {
+        "places_updated": places_updated,
+        "semantic": report_obj.as_payload(),
+    }
+    if not report_obj.available:
+        summary = (
+            f"index-search: 场地补全 {places_updated} 条；"
+            f"语义索引未就绪（{report_obj.reason or '缺少模型权重'}）"
+        )
+    else:
+        summary = (
+            f"index-search: 场地补全 {places_updated} 条，"
+            f"照片新算 {report_obj.photos_computed} / 复用 {report_obj.photos_reused}，"
+            f"视频新算 {report_obj.videos_computed}（{report_obj.video_frames_written} 帧）"
+        )
+    _emit(fmt, "index-search", payload, summary, started)
+    return int(ExitCode.PARTIAL if report_obj.unreadable else ExitCode.OK)
+
+
 _HANDLERS: dict[str, _Handler] = {
     "open": _run_open,
     "config": _run_config,
@@ -633,6 +753,10 @@ _HANDLERS: dict[str, _Handler] = {
     "decide": _run_decide,
     "purge": _run_purge,
     "restore": _run_restore,
+    "search": _run_search,
+    "places": _run_places,
+    "show": _run_show,
+    "index-search": _run_index_search,
 }
 
 
@@ -647,6 +771,7 @@ _HELP_EPILOG = """\
 
 高级 / 脚本命令（均支持 --format json，用 cull <子命令> --help 查看详情）：
   scan / group / embed / model / rate / review / report / decide / purge / restore
+  search / places / show / index-search
 """
 
 
@@ -860,14 +985,14 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="over_clip",
         type=float,
         default=defaults.highlight_clip,
-        help=f"三通道全 ≥250 的像素占比不低于此值判过曝（默认 {defaults.highlight_clip}%）",
+        help=f"三通道全 ≥250 的像素占比不低于此值判过曝（默认 {defaults.highlight_clip}%%）",
     )
     rate.add_argument(
         "--under-clip",
         dest="under_clip",
         type=float,
         default=defaults.shadow_clip,
-        help=f"三通道全 ≤5 的像素占比不低于此值判欠曝（默认 {defaults.shadow_clip}%）",
+        help=f"三通道全 ≤5 的像素占比不低于此值判欠曝（默认 {defaults.shadow_clip}%%）",
     )
 
     report_command = commands.add_parser(
@@ -875,7 +1000,11 @@ def _build_parser() -> argparse.ArgumentParser:
         parents=[common],
         description="只读地报告：簇数、测量条件与试用轨迹（不重建、不写业务表）",
     )
-    report_command.add_argument("--db", required=True, help="SQLite 数据库路径")
+    report_command.add_argument("--db", default=None, help="SQLite 数据库路径")
+    report_command.add_argument(        "--folder",
+        default=None,
+        help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
 
     decide = commands.add_parser(
         "decide",
@@ -905,6 +1034,56 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_command.add_argument("--db", required=True, help="SQLite 数据库路径")
     restore_command.add_argument("--batch", type=int, help="按隔离批次 id 整批放回")
     restore_command.add_argument("--photo", type=int, help="按照片 id 单张放回")
+
+    search_command = commands.add_parser(
+        "search",
+        parents=[common],
+        description="按自然语言或地点/媒体筛选照片与视频（纯本地离线，只读）",
+    )
+    search_command.add_argument("query", nargs="?", default="", help="查询词（如「三亚 吃早饭」）")
+    search_command.add_argument("--db", default=None, help="SQLite 数据库路径")
+    search_command.add_argument(        "--folder",
+        default=None,
+        help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
+    search_command.add_argument(
+        "--media",
+        choices=("all", "photo", "video"),
+        default="all",
+        help="媒体类型筛选（默认 all）",
+    )
+    search_command.add_argument("--place", default=None, help="显式地点过滤")
+    search_command.add_argument("--limit", type=int, default=60, help="最多返回条数（默认 60）")
+
+    places_command = commands.add_parser(
+        "places",
+        parents=[common],
+        description="列出库内所有已知场地及照片/视频计数（只读）",
+    )
+    places_command.add_argument("--db", default=None, help="SQLite 数据库路径")
+    places_command.add_argument(        "--folder",
+        default=None,
+        help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
+
+    show_command = commands.add_parser(
+        "show",
+        parents=[common],
+        description="查看单条素材的完整只读事实（路径、EXIF、信号、场地、同组连拍与伴生）",
+    )
+    show_command.add_argument("photo_id", type=int, help="素材 photo_id")
+    show_command.add_argument("--db", default=None, help="SQLite 数据库路径")
+    show_command.add_argument(        "--folder",
+        default=None,
+        help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
+
+    index_search_command = commands.add_parser(
+        "index-search",
+        parents=[common],
+        description="回填离线场地标注并增量计算本地语义索引（照片 + 视频关键帧）",
+    )
+    index_search_command.add_argument("--db", required=True, help="SQLite 数据库路径")
 
     return parser
 

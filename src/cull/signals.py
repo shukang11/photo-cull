@@ -42,7 +42,7 @@ _PHASH_LOW: Final = 8
 class Cutoffs:
     """切点。默认值是展示默认值，非标定（M5），只住在 ``rate_run.cutoffs``。"""
 
-    sharpness: float = 8.0
+    sharpness: float = 40.0
     highlight_clip: float = 2.0
     shadow_clip: float = 5.0
 

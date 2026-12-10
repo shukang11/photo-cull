@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Protocol
+
+from PIL import Image
 
 from cull.cluster import TakenAt
 
@@ -30,7 +33,9 @@ VIDEO_MIME_TYPES: Final[dict[str, str]] = {
     ".m4v": "video/mp4",
 }
 LONG_VIDEO_THRESHOLD_MS: Final = 60_000
-INSTALL_VIDEO_CMD: Final = "uv sync --extra video"
+DEFAULT_MAX_KEYFRAMES: Final = 40
+_KEYFRAME_MAX_EDGE: Final = 384
+INSTALL_VIDEO_CMD: Final = "uv sync"
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([a-zA-Z0-9_+-]+)(.*)")
@@ -78,6 +83,14 @@ class VideoBackend(Protocol):
 
     def extract_poster(self, path: Path, size: int) -> bytes: ...
 
+    def extract_keyframes(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        max_frames: int = DEFAULT_MAX_KEYFRAMES,
+    ) -> list[tuple[int, Image.Image]]: ...
+
     def transcode_h264(
         self,
         source: Path,
@@ -96,7 +109,7 @@ def media_type_for(path: Path) -> str:
 
 def _ffmpeg_executable() -> str:
     try:
-        import imageio_ffmpeg  # type: ignore[import-not-found]
+        import imageio_ffmpeg
     except ImportError as exc:
         msg = f"未安装视频扩展，请运行：{INSTALL_VIDEO_CMD}"
         raise VideoUnavailableError(msg) from exc
@@ -205,6 +218,102 @@ def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
     )
 
 
+def plan_keyframe_offsets_ms(
+    duration_ms: int | None,
+    *,
+    max_frames: int = DEFAULT_MAX_KEYFRAMES,
+) -> list[int]:
+    """按视频时长规划动态间隔关键帧偏移（毫秒）。
+
+    分段策略（v0.3 规格 §3.3）：
+    * ``< 15s``：每 2s
+    * ``15–60s``：每 5s
+    * ``1–3min``：每 10s
+    * ``3–10min``：每 15s
+    * ``> 10min``：每 30s
+    单条视频上限 ``max_frames`` 帧（超长视频均匀采样），且至少包含 ``[0]``。
+    """
+    cap = max(1, max_frames)
+    if duration_ms is None or duration_ms <= 0 or cap == 1:
+        return [0]
+
+    if duration_ms < 15_000:
+        step_ms = 2_000
+    elif duration_ms <= 60_000:
+        step_ms = 5_000
+    elif duration_ms <= 180_000:
+        step_ms = 10_000
+    elif duration_ms <= 600_000:
+        step_ms = 15_000
+    else:
+        step_ms = 30_000
+
+    offsets = list(range(0, duration_ms, step_ms))
+    if not offsets:
+        return [0]
+    if len(offsets) <= cap:
+        return offsets
+    return [int(i * duration_ms / cap) for i in range(cap)]
+
+
+def _split_jpeg_stream(stream: bytes) -> list[bytes]:
+    """从 ffmpeg ``image2pipe -vcodec mjpeg`` 输出流切分出单帧 JPEG 字节块。"""
+    frames: list[bytes] = []
+    pos = 0
+    total = len(stream)
+    while pos < total:
+        start = stream.find(b"\xff\xd8", pos)
+        if start < 0:
+            break
+        end = stream.find(b"\xff\xd9", start + 2)
+        if end < 0:
+            break
+        frames.append(stream[start : end + 2])
+        pos = end + 2
+    return frames
+
+
+def _build_keyframe_ffmpeg_cmd(
+    exe: str,
+    path: Path,
+    offsets: Sequence[int],
+    *,
+    skip_non_key: bool = True,
+) -> list[str]:
+    """构造单进程关键帧抽取命令；``skip_non_key`` 将 ``-skip_frame nokey`` 置于 ``-i`` 前。"""
+    edge = _KEYFRAME_MAX_EDGE
+    scale_vf = f"scale='if(gt(iw,ih),min(iw,{edge}),-2)':'if(gt(iw,ih),-2,min(ih,{edge}))'"
+    if len(offsets) <= 1:
+        vf = scale_vf
+        frame_count = 1
+    else:
+        step_s = max(0.25, (offsets[1] - offsets[0]) / 1000.0)
+        vf = f"fps=1/{step_s:.6f},{scale_vf}"
+        frame_count = len(offsets)
+
+    cmd = [exe, "-hide_banner", "-loglevel", "error"]
+    if skip_non_key:
+        cmd.extend(["-skip_frame", "nokey"])
+    cmd.extend(
+        [
+            "-i",
+            str(path),
+            "-vf",
+            vf,
+            "-frames:v",
+            str(frame_count),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "3",
+            "pipe:1",
+        ]
+    )
+    return cmd
+
+
 def _scale_filter_for_transcode(duration_ms: int | None) -> str:
     """超过 60 秒的长视频短边上限 720p；短视频保持原分辨率并确保偶数宽高。"""
     if duration_ms is not None and duration_ms > LONG_VIDEO_THRESHOLD_MS:
@@ -271,6 +380,63 @@ class FfmpegVideoBackend:
             if completed.returncode == 0 and completed.stdout.startswith(b"\xff\xd8"):
                 return completed.stdout
         raise UnreadableVideoError("corrupt-video", "无法抽取视频封面帧")
+
+    def extract_keyframes(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        max_frames: int = DEFAULT_MAX_KEYFRAMES,
+    ) -> list[tuple[int, Image.Image]]:
+        exe = _ffmpeg_executable()
+        offsets = plan_keyframe_offsets_ms(duration_ms, max_frames=max_frames)
+        timeout_s = 240 if (duration_ms is not None and duration_ms > 180_000) else 120
+
+        # 优先仅解码 I-frame 关键帧，避免超长 4K HEVC 全帧软解超时
+        cmd = _build_keyframe_ffmpeg_cmd(exe, path, offsets, skip_non_key=True)
+        try:
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                check=False,
+                timeout=timeout_s,
+            )
+            raw_frames = _split_jpeg_stream(completed.stdout)
+        except (OSError, subprocess.SubprocessError):
+            raw_frames = []
+            completed = None
+
+        # 若仅关键帧解码返回 0 帧或超时，回退到不带 -skip_frame 的单帧首帧提取
+        if not raw_frames:
+            fallback_cmd = _build_keyframe_ffmpeg_cmd(exe, path, [0], skip_non_key=False)
+            try:
+                fallback = subprocess.run(
+                    fallback_cmd,
+                    capture_output=True,
+                    check=False,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise UnreadableVideoError("corrupt-video", str(exc)) from exc
+            raw_frames = _split_jpeg_stream(fallback.stdout)
+            if not raw_frames:
+                err_source = fallback if fallback.returncode != 0 else completed
+                err = (
+                    err_source.stderr.decode("utf-8", errors="replace").strip()
+                    if err_source is not None
+                    else ""
+                )
+                raise UnreadableVideoError("corrupt-video", err or "无法抽取视频关键帧")
+            offsets = [0]
+
+        results: list[tuple[int, Image.Image]] = []
+        for offset_ms, frame_bytes in zip(offsets, raw_frames, strict=False):
+            try:
+                with Image.open(io.BytesIO(frame_bytes)) as opened:
+                    results.append((offset_ms, opened.convert("RGB")))
+            except OSError:
+                continue
+        return results
 
     def transcode_h264(
         self,
@@ -467,3 +633,17 @@ def render_poster(
         return active.extract_poster(path, size)
     except (VideoUnavailableError, UnreadableVideoError, OSError):
         return None
+
+
+def extract_keyframes(
+    path: Path,
+    *,
+    duration_ms: int | None,
+    max_frames: int = DEFAULT_MAX_KEYFRAMES,
+    backend: VideoBackend | None = None,
+) -> list[tuple[int, Image.Image]]:
+    """按动态间隔抽取视频关键帧；未安装扩展返回空列表。"""
+    active = _DEFAULT_BACKEND if backend is None else backend
+    if not active.is_available():
+        return []
+    return active.extract_keyframes(path, duration_ms=duration_ms, max_frames=max_frames)

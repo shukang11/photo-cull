@@ -105,7 +105,7 @@ def test_review_exposes_exactly_thirty_three_routes() -> None:
         and decorator.func.value.id == "app"
     ]
 
-    assert len(routes) == 38, (
+    assert len(routes) == 41, (
         "19 条阶段一审查路由 + 4 条阶段二隔离/放回路由 + 5 条工作区路由"
         "（含移除最近打开与打开缓存目录）"
         " + 2 条视觉成簇与嵌入路由（group/rebuild、embed）"
@@ -116,6 +116,8 @@ def test_review_exposes_exactly_thirty_three_routes() -> None:
         " + 1 条总览统计路由（GET /api/overview）"
         " + 1 条独立视频单段 Range 与兼容转码路由（GET /video/{photo_id}）"
         " + 1 条视频支持一键启用路由（POST /api/video/setup）"
+        " + 3 条 v0.3 语义检索与场地路由"
+        "（/api/search、/api/photos/{id}/place、/api/search/index）"
     )
 
 

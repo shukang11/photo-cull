@@ -372,8 +372,9 @@
               <span id="wb-compare-layout-label">4 格</span>
               <kbd class="keycap">D</kbd>
             </button>
-            <button type="button" id="wb-compare-sort" class="ghost-btn wb-head-btn" aria-pressed="false" title="切换组内排序：拍摄时间 / 清晰度优先" hidden>
-              <span id="wb-compare-sort-label">拍摄时间</span>
+            <button type="button" id="wb-compare-sort" class="wb-head-btn wb-sort-btn" aria-pressed="false" title="切换组内排序：时间序 ↔ 技术优先（无瑕疵 · 高清晰）" hidden>
+              <svg aria-hidden="true"><use href="#icon-sort"/></svg>
+              <span id="wb-compare-sort-label">时间序</span>
             </button>
             <div class="segmented" role="group" aria-label="缩放">
               <button type="button" id="wb-fit" aria-pressed="true">适屏</button>
@@ -528,6 +529,20 @@
             <span id="progress" class="progress-text">正在读库…</span>
           </div>
           <div class="view-filters" role="group" aria-label="筛选">
+            <form id="album-search-form" class="album-search-form" role="search">
+              <svg class="album-search-icon" aria-hidden="true"><use href="#icon-search"/></svg>
+              <input
+                type="search"
+                id="album-search-input"
+                class="album-search-input"
+                placeholder="搜索画面或地点，如：三亚 吃早饭"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="搜索画面或地点"
+              >
+              <button type="button" id="album-search-clear" class="album-search-clear" aria-label="清空搜索" title="清空搜索" hidden>×</button>
+            </form>
+            <div id="album-search-badges" class="album-search-badges" hidden></div>
             <div id="album-active-filters" class="album-active-filters" hidden></div>
             <label class="filter-chip"><input type="checkbox" id="only-unviewed"> <span>只看未看</span></label>
             <label class="filter-chip"><input type="checkbox" id="only-undone"> <span>只看未处理</span></label>
@@ -541,6 +556,7 @@
               </select>
             </label>
           </div>
+          <p id="album-search-note" class="album-search-note" role="status" hidden></p>
         </header>
         <div class="grid-body">
           <nav class="day-nav" aria-labelledby="dates-heading">
@@ -863,6 +879,8 @@
     <symbol id="icon-volume-2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
     <symbol id="icon-volume-x" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></symbol>
     <symbol id="icon-film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></symbol>
+    <symbol id="icon-sort" viewBox="0 0 24 24"><path d="M3 7h12"/><path d="M3 12h9"/><path d="M3 17h6"/><path d="m17 14 3 3 3-3"/><path d="M20 7v10"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
   </svg>
 
   <script src="/static/app.js"></script>

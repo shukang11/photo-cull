@@ -17,9 +17,16 @@ from cull.cluster import (
 )
 
 
-def _fact(pid: int, *, sec: int | None = None, device: str = "cam-a") -> PhotoFact:
+def _fact(
+    pid: int,
+    *,
+    sec: int | None = None,
+    device: str = "cam-a",
+    media_kind: str = "photo",
+) -> PhotoFact:
     taken = None if sec is None else TakenAt(local=datetime(2026, 11, 1, 12, 0, sec))
-    return PhotoFact(id=pid, device_key=device, taken=taken)
+    kind = "video" if media_kind == "video" else "photo"
+    return PhotoFact(id=pid, device_key=device, taken=taken, media_kind=kind)
 
 
 def _unit(angle_deg: float) -> tuple[float, float]:
@@ -165,3 +172,116 @@ def test_group_rebuild_reads_phash_and_embedding_from_sqlite_and_preserves_decis
             " FROM group_run ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert run_row == ("auto", 8, 0.82, 24, "dinov2-small/1")
+
+
+def test_time_window_splits_on_scene_change_with_embeddings() -> None:
+    """10s 时间窗内换场景（adj < 0.45 且跨段最大余弦 < 0.55）自动断链拆分。"""
+    facts = [_fact(1, sec=0), _fact(2, sec=2), _fact(3, sec=5), _fact(4, sec=7)]
+    embeddings = {
+        1: (1.0, 0.0),
+        2: (0.99, 0.14),
+        3: (0.0, 1.0),
+        4: (0.14, 0.99),
+    }
+
+    clusters = group_photos_hybrid(
+        facts, config=GroupConfig(mode="auto"), embeddings=embeddings
+    )
+
+    assert [(c.reason, [m.id for m in c.members]) for c in clusters] == [
+        ("time-window", [1, 2]),
+        ("time-window", [3, 4]),
+    ]
+
+
+def test_time_window_cross_margin_prevents_false_split_on_single_blink_frame() -> None:
+    """中间夹一张遮挡/离群帧，但前后子段跨段余弦 >= threshold + cross_margin 时不断链。"""
+    facts = [_fact(1, sec=0), _fact(2, sec=2), _fact(3, sec=4), _fact(4, sec=6)]
+    embeddings = {
+        1: (1.0, 0.0),
+        2: (0.99, 0.14),
+        3: (0.0, 1.0),  # 离群帧，与 2/4 均正交
+        4: (0.98, 0.20),  # 与 1/2 跨段余弦 > 0.98 >= 0.55
+    }
+
+    clusters = group_photos_hybrid(
+        facts, config=GroupConfig(mode="auto"), embeddings=embeddings
+    )
+
+    assert [(c.reason, [m.id for m in c.members]) for c in clusters] == [
+        ("time-window", [1, 2, 3, 4]),
+    ]
+
+
+def test_time_window_does_not_split_without_embeddings_or_when_disabled() -> None:
+    facts = [_fact(1, sec=0), _fact(2, sec=2), _fact(3, sec=4)]
+    embeddings = {1: (1.0, 0.0), 2: (0.0, 1.0), 3: (0.0, 1.0)}
+
+    no_emb = group_photos_hybrid(facts, config=GroupConfig(mode="auto"), embeddings=None)
+    assert [(c.reason, [m.id for m in c.members]) for c in no_emb] == [
+        ("time-window", [1, 2, 3]),
+    ]
+
+    disabled = group_photos_hybrid(
+        facts,
+        config=GroupConfig(mode="auto", time_split_threshold=None),
+        embeddings=embeddings,
+    )
+    assert [(c.reason, [m.id for m in c.members]) for c in disabled] == [
+        ("time-window", [1, 2, 3]),
+    ]
+
+
+def test_split_single_photo_rejoins_pool_and_mixed_video_becomes_singleton() -> None:
+    """拆出的单张照片回流 pool 参与视觉重聚；混合组拆分时视频拆出为单元素簇。"""
+    # 1(景A), 2(景B), 3(景B), 4(视频) 在同一 10s 时间窗；5(景A) 在 40s 后
+    facts = [
+        _fact(1, sec=0),
+        _fact(2, sec=2),
+        _fact(3, sec=4),
+        _fact(4, sec=6, media_kind="video"),
+        _fact(5, sec=45),
+    ]
+    embeddings = {
+        1: (1.0, 0.0),
+        2: (0.0, 1.0),
+        3: (0.05, 0.998),
+        5: (0.995, 0.10),
+    }
+
+    clusters = group_photos_hybrid(
+        facts, config=GroupConfig(mode="auto", visual_threshold=0.82), embeddings=embeddings
+    )
+    by_members = {(c.reason, tuple(m.id for m in c.members)) for c in clusters}
+    assert ("time-window", (2, 3)) in by_members
+    assert ("time-window", (4,)) in by_members
+    assert ("visual-similar", (1, 5)) in by_members
+
+
+def test_group_rebuild_splits_time_window_scene_change_in_sqlite(tmp_path: Path) -> None:
+    db_path = tmp_path / "split.sqlite"
+    with store.connect(db_path) as db:
+        for pid, sec in ((1, 0), (2, 2), (3, 5), (4, 7)):
+            db.execute(
+                "INSERT INTO photo (id, path, size, mtime_ns, content_hash, indexed_at,"
+                " device_key, taken_local, metadata_extracted)"
+                " VALUES (?, ?, 100, 1, ?, '2026-11-24T00:00:00+00:00', 'cam-a', ?, 1)",
+                (pid, f"p{pid}.jpg", f"h{pid}", f"2026-11-01T12:00:0{sec}"),
+            )
+        vec_a = struct.pack("<2f", 1.0, 0.0)
+        vec_b = struct.pack("<2f", 0.0, 1.0)
+        for pid, vec in ((1, vec_a), (2, vec_a), (3, vec_b), (4, vec_b)):
+            db.execute(
+                "INSERT INTO embedding VALUES (?, 'dinov2-small/1', 2, ?,"
+                " '2026-11-24T00:00:00+00:00')",
+                (pid, vec),
+            )
+        db.commit()
+
+    report = group.rebuild(db_path, mode="auto")
+    assert report.clusters == 2
+    state = store.session_state(db_path)
+    assert [(g.summary.reason, [p.id for p in g.photos]) for g in state.groups] == [
+        ("time-window", [1, 2]),
+        ("time-window", [3, 4]),
+    ]

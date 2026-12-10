@@ -101,7 +101,7 @@ def test_text_mode_says_the_cutoffs_are_display_defaults(
     assert run.exit_code == 0
     assert run.stdout.startswith("rate:")
     assert "展示默认值" in run.stdout
-    assert "8.0" in run.stdout and "2.0" in run.stdout and "5.0" in run.stdout
+    assert "40.0" in run.stdout and "2.0" in run.stdout and "5.0" in run.stdout
 
 
 def test_an_unreadable_photo_makes_rate_partial(

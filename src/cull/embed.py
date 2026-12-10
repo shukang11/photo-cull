@@ -15,6 +15,7 @@ import math
 import os
 import sqlite3
 import struct
+import sys
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ OK: Final = 0
 PARTIAL: Final = 1
 
 _MODEL_DIR_ENV = "CULL_MODEL_DIR"
+_ORT_PROVIDERS_ENV: Final = "CULL_ORT_PROVIDERS"
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -189,7 +191,7 @@ def list_models(model_dir: Path | None = None) -> list[ModelStatus]:
         present = path.is_file() and path.stat().st_size > 0
         reason: str | None = None
         if not installed:
-            reason = "尚未安装画面识别组件，请运行：uv sync --extra vision"
+            reason = "尚未安装画面识别组件，请运行：uv sync"
         elif not present:
             reason = "尚未下载本地模型，请运行：uv run cull model pull"
         statuses.append(
@@ -219,7 +221,7 @@ def model_status(
     present = path.is_file() and path.stat().st_size > 0
     reason: str | None = None
     if not installed:
-        reason = "尚未安装画面识别组件，请运行：uv sync --extra vision"
+        reason = "尚未安装画面识别组件，请运行：uv sync"
     elif not present:
         reason = "尚未下载本地模型，请运行：uv run cull model pull"
     return ModelStatus(
@@ -273,8 +275,41 @@ def pull_model(
     )
 
 
+def _select_ort_providers(
+    available: Sequence[str],
+    *,
+    kind: str = DEFAULT_MODEL_KIND,
+    platform: str | None = None,
+    env_override: str | None = None,
+) -> list[str]:
+    """选择 ONNX Runtime 执行后端。
+
+    macOS 上 DINOv2-small 走 CoreML 会触发 86 分区碎片退化（实测慢 4.1×、RSS 8.3GB），
+    因此默认优先 CPUExecutionProvider；如需强制指定可通过 ``CULL_ORT_PROVIDERS`` 覆盖。
+    """
+    avail_set = set(available)
+    raw_override = os.environ.get(_ORT_PROVIDERS_ENV) if env_override is None else env_override
+    if raw_override is not None and raw_override.strip():
+        requested = [item.strip() for item in raw_override.split(",") if item.strip()]
+        matched = [p for p in requested if p in avail_set]
+        if matched:
+            return matched
+
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin" and kind.startswith("dinov2-small"):
+        preferred: tuple[str, ...] = ("CPUExecutionProvider",)
+    else:
+        preferred = (
+            "CoreMLExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        )
+    providers = [p for p in preferred if p in avail_set]
+    return providers or ["CPUExecutionProvider"]
+
+
 class OnnxDinov2Embedder:
-    """基于 ONNX Runtime 的本地 DINOv2-small 视觉编码器（纯离线，支持 CoreML/CUDA/CPU）。"""
+    """基于 ONNX Runtime 的本地 DINOv2-small 视觉编码器（纯离线，支持 CPU/CUDA/CoreML）。"""
 
     def __init__(self, weights_path: Path, *, spec: ModelSpec | None = None) -> None:
         resolved_spec = get_model_spec(DEFAULT_MODEL_KIND) if spec is None else spec
@@ -283,24 +318,17 @@ class OnnxDinov2Embedder:
         self._input_size = resolved_spec.input_size
 
         try:
-            import numpy as np  # type: ignore[import-not-found]
-            import onnxruntime as ort  # type: ignore[import-not-found]
+            import numpy as np
+            import onnxruntime as ort
         except ImportError as exc:
-            msg = "未安装视觉扩展，请运行：uv sync --extra vision"
+            msg = "未安装视觉扩展，请运行：uv sync"
             raise ModelNotReadyError(msg) from exc
 
         if not weights_path.is_file():
             msg = f"未找到模型权重：{weights_path}（请先运行 uv run cull model pull）"
             raise ModelNotReadyError(msg)
 
-        available = set(ort.get_available_providers())
-        providers = [
-            p
-            for p in ("CoreMLExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
-            if p in available
-        ]
-        if not providers:
-            providers = ["CPUExecutionProvider"]
+        providers = _select_ort_providers(ort.get_available_providers(), kind=self.kind)
 
         self._np = np
         self._session = ort.InferenceSession(str(weights_path), providers=providers)

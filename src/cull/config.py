@@ -150,32 +150,32 @@ def is_interactive(stdin: TextIO | None = None, stdout: TextIO | None = None) ->
 
 
 def install_vision_extra() -> tuple[bool, str]:
-    """尝试通过 uv 安装 vision 可选依赖（onnxruntime + numpy）。"""
+    """尝试通过 uv 同步本地依赖（含 onnxruntime + numpy）。"""
     uv_bin = shutil.which("uv")
     if uv_bin is None:
-        return False, "未检测到 uv，请手动安装：uv sync --extra vision"
+        return False, "未检测到 uv，请手动安装：uv sync"
     completed = subprocess.run(
-        [uv_bin, "sync", "--extra", "vision"],
+        [uv_bin, "sync"],
         check=False,
     )
     importlib.invalidate_caches()
     if completed.returncode != 0:
-        return False, "自动安装未成功，可稍后手动运行：uv sync --extra vision"
+        return False, "自动安装未成功，可稍后手动运行：uv sync"
     return True, "本地视觉推理引擎安装完成"
 
 
 def install_video_extra() -> tuple[bool, str]:
-    """尝试通过 uv 安装 video 可选依赖（imageio-ffmpeg）。"""
+    """尝试通过 uv 同步本地依赖（含 imageio-ffmpeg）。"""
     uv_bin = shutil.which("uv")
     if uv_bin is None:
-        return False, "未检测到 uv，请手动安装：uv sync --extra video"
+        return False, "未检测到 uv，请手动安装：uv sync"
     completed = subprocess.run(
-        [uv_bin, "sync", "--extra", "video"],
+        [uv_bin, "sync"],
         check=False,
     )
     importlib.invalidate_caches()
     if completed.returncode != 0:
-        return False, "自动安装未成功，可稍后手动运行：uv sync --extra video"
+        return False, "自动安装未成功，可稍后手动运行：uv sync"
     return True, "视频支持组件安装完成"
 
 

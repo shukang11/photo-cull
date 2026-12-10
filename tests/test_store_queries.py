@@ -152,3 +152,105 @@ def test_session_carries_every_cluster_member_in_time_order(
     payload = burst.as_payload()
     assert payload["id"] == burst.summary.id
     assert payload["size"] == len(payload["photos"]) == 5
+
+
+def test_session_and_group_detail_expose_clip_scores_for_photos(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    from cull import scores
+
+    db = tmp_path / "cull.sqlite"
+    _prepared(db, library.library_root / "scene-01")
+
+    # 评分前三个数值均为 None
+    before = store.session_state(db)
+    first_before = before.groups[0].photos[0]
+    assert first_before.sharpness is None
+    assert first_before.highlight_clip is None
+    assert first_before.shadow_clip is None
+
+    scores.run(db)
+    after = store.session_state(db)
+    first_after = after.groups[0].photos[0]
+    assert first_after.sharpness is not None
+    assert first_after.highlight_clip is not None
+    assert first_after.shadow_clip is not None
+
+    payload = first_after.as_payload()
+    assert payload["sharpness"] == first_after.sharpness
+    assert payload["highlight_clip"] == first_after.highlight_clip
+    assert payload["shadow_clip"] == first_after.shadow_clip
+
+    detail = store.group_detail(db, after.groups[0].summary.id)
+    assert detail is not None
+    assert detail.photos[0].highlight_clip == first_after.highlight_clip
+    assert detail.photos[0].shadow_clip == first_after.shadow_clip
+
+
+def test_place_exposure_known_places_and_semantic_index_stats(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "cull.sqlite"
+    _prepared(db_path, library.library_root / "scene-01")
+
+    state = store.session_state(db_path)
+    photos = state.groups[0].photos
+    p0, p1, p2 = photos[0].id, photos[1].id, photos[2].id
+    assert photos[0].place_name is None
+    assert photos[0].place_source is None
+
+    with store.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO photo_place VALUES (?, 18.25, 109.51, '三亚', 'gps', 'now')", (p0,)
+        )
+        db.execute(
+            "INSERT INTO photo_place VALUES (?, NULL, NULL, '三亚', 'folder', 'now')", (p1,)
+        )
+        db.execute(
+            "INSERT INTO photo_place VALUES (?, NULL, NULL, '杭州', 'manual', 'now')", (p2,)
+        )
+        # 插入一条活跃视频及其 2 帧语义向量 + 1 张照片语义向量
+        db.execute(
+            "INSERT INTO photo (path, size, mtime_ns, content_hash, indexed_at,"
+            " metadata_extracted, media_kind, duration_ms)"
+            " VALUES ('/tmp/clip.mov', 100, 1, 'hv1', 'now', 1, 'video', 6000)"
+        )
+        vid_id = int(
+            db.execute("SELECT id FROM photo WHERE path = '/tmp/clip.mov'").fetchone()[0]
+        )
+        db.execute(
+            "INSERT INTO embedding VALUES (?, 'siglip2-b16-224/1', 2, ?, 'now')",
+            (p0, b"\x00" * 8),
+        )
+        db.execute(
+            "INSERT INTO video_frame_embedding VALUES (?, 0, 'siglip2-b16-224/1', 2, ?, 'now')",
+            (vid_id, b"\x00" * 4),
+        )
+        db.execute(
+            "INSERT INTO video_frame_embedding VALUES (?, 2000, 'siglip2-b16-224/1', 2, ?, 'now')",
+            (vid_id, b"\x00" * 4),
+        )
+        db.commit()
+
+        assert store.list_known_places(db) == ["三亚", "杭州"]
+        stats = store.semantic_index_stats(db, "siglip2-b16-224/1")
+        assert stats.as_payload() == {
+            "kind": "siglip2-b16-224/1",
+            "indexed_photos": 1,
+            "indexed_videos": 1,
+            "video_frames": 2,
+            "places": 3,
+        }
+
+    updated = store.session_state(db_path)
+    by_id = {p.id: p for p in updated.groups[0].photos}
+    assert (by_id[p0].place_name, by_id[p0].place_source) == ("三亚", "gps")
+    assert (by_id[p2].place_name, by_id[p2].place_source) == ("杭州", "manual")
+    assert by_id[p0].as_payload()["place_name"] == "三亚"
+    assert by_id[p0].as_payload()["place_source"] == "gps"
+
+    detail = store.group_detail(db_path, updated.groups[0].summary.id)
+    assert detail is not None
+    detail_by_id = {p.id: p for p in detail.photos}
+    assert detail_by_id[p2].place_name == "杭州"
+    assert detail_by_id[p2].place_source == "manual"

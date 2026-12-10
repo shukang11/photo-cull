@@ -1,0 +1,412 @@
+"""v0.3 语义检索、动态关键帧计划、float16 编解码与无权重优雅降级单测（零真权重/ffmpeg）。"""
+
+from __future__ import annotations
+
+import io
+import threading
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from cull import index, semantic, store, video
+from cull.cluster import TakenAt
+
+_FAKE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+
+def _solid_image(rgb: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> Image.Image:
+    return Image.new("RGB", size, rgb)
+
+
+def _write_jpeg(path: Path, rgb: tuple[int, int, int]) -> None:
+    buf = io.BytesIO()
+    _solid_image(rgb).save(buf, format="JPEG", quality=95)
+    path.write_bytes(buf.getvalue())
+
+
+class FakeVideoBackend:
+    """离线假视频后端：支持 probe 与按帧自定义 RGB 颜色的 extract_keyframes。"""
+
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        durations_by_name: dict[str, int] | None = None,
+        frames_by_name: dict[str, list[tuple[int, tuple[int, int, int]]]] | None = None,
+    ) -> None:
+        self.available = available
+        self.durations_by_name = durations_by_name or {}
+        self.frames_by_name = frames_by_name or {}
+        self.keyframe_calls: list[tuple[str, int | None, int]] = []
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def probe(self, path: Path) -> video.VideoMeta:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        duration = self.durations_by_name.get(path.name, 10_000)
+        return video.VideoMeta(
+            width=1920,
+            height=1080,
+            duration_ms=duration,
+            codec="h264",
+            device="Apple|iPhone 15 Pro|",
+            taken=TakenAt(local=datetime(2026, 3, 3, 9, 15, 0), offset="+08:00"),
+        )
+
+    def extract_poster(self, path: Path, size: int) -> bytes:
+        return _FAKE_JPEG
+
+    def extract_keyframes(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        max_frames: int = video.DEFAULT_MAX_KEYFRAMES,
+    ) -> list[tuple[int, Image.Image]]:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        self.keyframe_calls.append((path.name, duration_ms, max_frames))
+        custom = self.frames_by_name.get(path.name)
+        if custom is not None:
+            return [(offset_ms, _solid_image(rgb)) for offset_ms, rgb in custom]
+        offsets = video.plan_keyframe_offsets_ms(duration_ms, max_frames=max_frames)
+        return [(offset_ms, _solid_image((20, 20, 220))) for offset_ms in offsets]
+
+    def transcode_h264(
+        self,
+        source: Path,
+        dest: Path,
+        *,
+        duration_ms: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"fake-mp4")
+
+
+class FakeSemanticEncoder:
+    """离线假语义编码器：按图像平均 RGB 通道映射 4 维向量，文本按关键词映射。"""
+
+    def __init__(self, *, available: bool = True, dim: int = 4) -> None:
+        self.kind = semantic.SIGLIP2_KIND
+        self.dim = dim
+        self._available = available
+        self.image_calls = 0
+        self.text_calls: list[str] = []
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def encode_images(self, images: Sequence[Image.Image]) -> list[bytes]:
+        if not self._available:
+            raise semantic.SemanticUnavailableError("fake encoder unavailable")
+        self.image_calls += len(images)
+        out: list[bytes] = []
+        for img in images:
+            r, g, b = img.convert("RGB").getpixel((0, 0))  # type: ignore[misc]
+            vec = [float(r) / 255.0, float(g) / 255.0, float(b) / 255.0, 0.01]
+            vec = vec[: self.dim] + [0.0] * max(0, self.dim - len(vec))
+            out.append(semantic.pack_f32(semantic._l2_normalize(vec)))
+        return out
+
+    def encode_text(self, text: str) -> list[float]:
+        if not self._available:
+            raise semantic.SemanticUnavailableError("fake encoder unavailable")
+        self.text_calls.append(text)
+        if "吃早饭" in text or "红" in text:
+            vec = [1.0, 0.0, 0.0, 0.0]
+        elif "沙滩" in text or "绿" in text:
+            vec = [0.0, 1.0, 0.0, 0.0]
+        elif "海" in text or "蓝" in text:
+            vec = [0.0, 0.0, 1.0, 0.0]
+        else:
+            vec = [0.5, 0.5, 0.5, 0.5]
+        return semantic._l2_normalize(vec[: self.dim])
+
+
+def test_plan_keyframe_offsets_ms_dynamic_intervals_and_cap() -> None:
+    assert video.plan_keyframe_offsets_ms(None) == [0]
+    assert video.plan_keyframe_offsets_ms(0) == [0]
+    assert video.plan_keyframe_offsets_ms(-500) == [0]
+
+    # < 15s -> 2s
+    assert video.plan_keyframe_offsets_ms(10_000) == [0, 2_000, 4_000, 6_000, 8_000]
+    # 15-60s -> 5s
+    assert video.plan_keyframe_offsets_ms(30_000) == [0, 5_000, 10_000, 15_000, 20_000, 25_000]
+    assert len(video.plan_keyframe_offsets_ms(60_000)) == 12
+    # 1-3m -> 10s
+    assert video.plan_keyframe_offsets_ms(120_000) == list(range(0, 120_000, 10_000))
+    # 3-10m -> 15s
+    assert video.plan_keyframe_offsets_ms(300_000) == list(range(0, 300_000, 15_000))
+    # > 10m -> 30s (within 40 frames)
+    assert video.plan_keyframe_offsets_ms(900_000) == list(range(0, 900_000, 30_000))
+
+    # 超长视频（30 分钟）均匀采样硬上限 40 帧
+    long_offsets = video.plan_keyframe_offsets_ms(1_800_000, max_frames=40)
+    assert len(long_offsets) == 40
+    assert long_offsets[0] == 0
+    assert long_offsets == sorted(long_offsets)
+    assert all(0 <= ms < 1_800_000 for ms in long_offsets)
+    assert len(set(long_offsets)) == 40
+
+
+def test_split_jpeg_stream_parses_multiple_frames() -> None:
+    buf1 = io.BytesIO()
+    _solid_image((255, 0, 0), (8, 8)).save(buf1, format="JPEG")
+    buf2 = io.BytesIO()
+    _solid_image((0, 255, 0), (8, 8)).save(buf2, format="JPEG")
+
+    stream = b"noise" + buf1.getvalue() + buf2.getvalue() + b"\xff\xd8truncated"
+    frames = video._split_jpeg_stream(stream)
+    assert len(frames) == 2
+    assert frames[0].startswith(b"\xff\xd8") and frames[0].endswith(b"\xff\xd9")
+    assert frames[1].startswith(b"\xff\xd8") and frames[1].endswith(b"\xff\xd9")
+
+
+def test_build_keyframe_ffmpeg_cmd_places_skip_frame_nokey_before_input() -> None:
+    offsets = video.plan_keyframe_offsets_ms(1_500_000, max_frames=40)
+    cmd = video._build_keyframe_ffmpeg_cmd("ffmpeg", Path("/tmp/long.mov"), offsets)
+    assert "-skip_frame" in cmd
+    skip_idx = cmd.index("-skip_frame")
+    input_idx = cmd.index("-i")
+    assert cmd[skip_idx + 1] == "nokey"
+    assert skip_idx < input_idx, "-skip_frame nokey 必须置于 -i 之前以跳过非关键帧软解"
+    assert cmd[cmd.index("-frames:v") + 1] == "40"
+
+    fallback = video._build_keyframe_ffmpeg_cmd(
+        "ffmpeg", Path("/tmp/long.mov"), [0], skip_non_key=False
+    )
+    assert "-skip_frame" not in fallback
+    assert fallback[fallback.index("-frames:v") + 1] == "1"
+
+
+def test_pack_and_unpack_f16_roundtrip_and_validation() -> None:
+    vec = [0.0, 1.0, -0.5, 0.25, 0.70703125]
+    blob = semantic.pack_f16(vec)
+    assert len(blob) == len(vec) * 2
+    restored = semantic.unpack_f16(blob)
+    assert len(restored) == len(vec)
+    for expected, actual in zip(vec, restored, strict=True):
+        assert actual == pytest.approx(expected, abs=1e-3)
+
+    assert semantic.pack_f16([]) == b""
+    assert semantic.unpack_f16(b"") == []
+    with pytest.raises(ValueError, match="偶数"):
+        semantic.unpack_f16(b"\x00\x01\x02")
+
+
+def test_parse_query_splits_place_media_and_semantic_terms() -> None:
+    known = ["三亚", "三亚亚龙湾", "北京", "Tokyo"]
+
+    p1 = semantic.parse_query("三亚 吃早饭的视频", known)
+    assert p1.place_filter == "三亚"
+    assert p1.media_filter == "video"
+    assert p1.semantic_query == "吃早饭"
+
+    # 最长匹配优先「三亚亚龙湾」而非「三亚」
+    p2 = semantic.parse_query("在三亚亚龙湾拍的沙滩照片", known)
+    assert p2.place_filter == "三亚亚龙湾"
+    assert p2.media_filter == "photo"
+    assert p2.semantic_query == "拍的沙滩"
+
+    p3 = semantic.parse_query("在三亚里吃早饭的视频", known)
+    assert p3.place_filter == "三亚"
+    assert p3.media_filter == "video"
+    assert p3.semantic_query == "吃早饭"
+
+    p4 = semantic.parse_query("Tokyo sunset video", known)
+    assert p4.place_filter == "Tokyo"
+    assert p4.media_filter == "video"
+    assert p4.semantic_query == "sunset"
+
+    p5 = semantic.parse_query("三亚", known)
+    assert p5.place_filter == "三亚"
+    assert p5.media_filter is None
+    assert p5.semantic_query == ""
+
+    p6 = semantic.parse_query("海边日落", known)
+    assert p6.place_filter is None
+    assert p6.media_filter is None
+    assert p6.semantic_query == "海边日落"
+
+
+def test_index_semantic_incremental_reuse_and_video_best_offset_search(tmp_path: Path) -> None:
+    folder = tmp_path / "trip"
+    folder.mkdir()
+    _write_jpeg(folder / "breakfast.jpg", (240, 10, 10))  # 红色 -> 匹配「吃早饭」
+    _write_jpeg(folder / "beach.jpg", (10, 240, 10))      # 绿色 -> 匹配「沙滩」
+    (folder / "vlog.mov").write_bytes(b"fake-video-1")
+    (folder / "other.mov").write_bytes(b"fake-video-2")
+
+    video_backend = FakeVideoBackend(
+        durations_by_name={"vlog.mov": 25_000, "other.mov": 12_000},
+        frames_by_name={
+            # vlog.mov 在 15_000ms 处最匹配「吃早饭」(红色)
+            "vlog.mov": [
+                (0, (10, 20, 230)),
+                (5_000, (10, 220, 20)),
+                (15_000, (250, 10, 10)),
+                (20_000, (20, 20, 200)),
+            ],
+            # other.mov 全是蓝色（海）
+            "other.mov": [
+                (0, (10, 20, 240)),
+                (2_000, (10, 30, 235)),
+            ],
+        },
+    )
+    db_path = tmp_path / "cull.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=video_backend)
+    assert len(scan.photos) == 4
+
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    with store.connect(db_path) as db:
+        db.executemany(
+            "INSERT INTO photo_place (photo_id, lat, lon, place_name, source, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (by_name["breakfast.jpg"], 18.25, 109.51, "三亚", "gps", "2026-03-03T10:00:00Z"),
+                (by_name["vlog.mov"], 18.25, 109.51, "三亚", "gps", "2026-03-03T10:00:00Z"),
+                (by_name["beach.jpg"], 39.90, 116.40, "北京", "manual", "2026-03-03T10:00:00Z"),
+                (by_name["other.mov"], 18.25, 109.51, "三亚", "folder", "2026-03-03T10:00:00Z"),
+            ],
+        )
+        db.commit()
+
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    progress: list[tuple[int, int]] = []
+    first = semantic.index_semantic(
+        db_path,
+        encoder=encoder,
+        video_backend=video_backend,
+        on_progress=lambda d, t: progress.append((d, t)),
+    )
+    assert first.available is True
+    assert first.photos_total == 2
+    assert first.photos_computed == 2
+    assert first.photos_reused == 0
+    assert first.videos_total == 2
+    assert first.videos_computed == 2
+    assert first.videos_reused == 0
+    assert first.video_frames_written == 6
+    assert progress[-1] == (4, 4)
+
+    # 验证落库格式：embedding 为 float32 (dim*4)，video_frame_embedding 为 float16 (dim*2)
+    with store.connect(db_path) as db:
+        photo_blob_lens = [
+            len(row[0])
+            for row in db.execute(
+                "SELECT vec FROM embedding WHERE kind = ?", (semantic.SIGLIP2_KIND,)
+            ).fetchall()
+        ]
+        frame_blob_lens = [
+            len(row[0])
+            for row in db.execute(
+                "SELECT vec FROM video_frame_embedding WHERE kind = ?", (semantic.SIGLIP2_KIND,)
+            ).fetchall()
+        ]
+    assert photo_blob_lens == [16, 16]
+    assert frame_blob_lens == [8] * 6
+
+    # 二次增量索引：零重新编码、零重新抽帧
+    encoder.image_calls = 0
+    video_backend.keyframe_calls.clear()
+    second = semantic.index_semantic(db_path, encoder=encoder, video_backend=video_backend)
+    assert second.photos_computed == 0
+    assert second.photos_reused == 2
+    assert second.videos_computed == 0
+    assert second.videos_reused == 2
+    assert encoder.image_calls == 0
+    assert video_backend.keyframe_calls == []
+
+    # 联合检索：「三亚 吃早饭的视频」-> 仅视频 + 仅三亚 + vlog.mov 排第一且命中 15_000ms
+    video_search = semantic.search_library(db_path, query="三亚 吃早饭的视频", encoder=encoder)
+    assert video_search.semantic_available is True
+    assert video_search.parsed.place_filter == "三亚"
+    assert video_search.parsed.media_filter == "video"
+    assert video_search.parsed.semantic_query == "吃早饭"
+    assert video_search.media == "video"
+    assert video_search.place == "三亚"
+    assert len(video_search.hits) == 2
+    top = video_search.hits[0]
+    assert top.photo_id == by_name["vlog.mov"]
+    assert top.media_kind == "video"
+    assert top.best_offset_ms == 15_000
+    assert top.score is not None and top.score > 0.95
+    assert top.place is not None and top.place.place_name == "三亚"
+
+    # 混合照片与视频检索：照片 best_offset_ms 为 None，视频为非负毫秒
+    mixed_search = semantic.search_library(db_path, query="三亚 吃早饭", encoder=encoder)
+    assert len(mixed_search.hits) == 3
+    by_hit_id = {h.photo_id: h for h in mixed_search.hits}
+    assert by_hit_id[by_name["breakfast.jpg"]].best_offset_ms is None
+    assert by_hit_id[by_name["vlog.mov"]].best_offset_ms == 15_000
+    scores_desc = [h.score or 0.0 for h in mixed_search.hits]
+    assert scores_desc == sorted(scores_desc, reverse=True)
+
+
+def test_unavailable_encoder_degrades_gracefully_and_allows_place_and_media_queries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "offline"
+    folder.mkdir()
+    _write_jpeg(folder / "sanya.jpg", (200, 100, 50))
+    _write_jpeg(folder / "beijing.jpg", (50, 100, 200))
+    (folder / "clip.mov").write_bytes(b"fake-video")
+
+    db_path = tmp_path / "cull.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    with store.connect(db_path) as db:
+        db.executemany(
+            "INSERT INTO photo_place (photo_id, lat, lon, place_name, source, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (by_name["sanya.jpg"], 18.25, 109.51, "三亚", "gps", "2026-03-03T10:00:00Z"),
+                (by_name["clip.mov"], 18.25, 109.51, "三亚", "manual", "2026-03-03T10:00:00Z"),
+                (by_name["beijing.jpg"], 39.90, 116.40, "北京", "folder", "2026-03-03T10:00:00Z"),
+            ],
+        )
+        db.commit()
+
+    # 空模型目录：OnnxSiglip2Encoder 报告不可用但不联网不崩溃
+    monkeypatch.setenv("CULL_MODEL_DIR", str(tmp_path / "empty-models"))
+    real_enc = semantic.OnnxSiglip2Encoder()
+    assert real_enc.is_available() is False
+    status = semantic.siglip2_status()
+    assert status.available is False
+    assert set(status.missing_files) == {
+        semantic.SIGLIP2_VISION_FILE,
+        semantic.SIGLIP2_TEXT_FILE,
+        semantic.SIGLIP2_TOKENIZER_FILE,
+    }
+
+    idx_report = semantic.index_semantic(db_path, encoder=real_enc)
+    assert idx_report.available is False
+    assert idx_report.reason is not None
+
+    # 纯地点查询在无权重时依然可用
+    place_only = semantic.search_library(db_path, query="三亚", encoder=real_enc)
+    assert place_only.semantic_available is False
+    assert place_only.reason is None
+    assert place_only.place == "三亚"
+    assert {h.photo_id for h in place_only.hits} == {by_name["sanya.jpg"], by_name["clip.mov"]}
+    assert all(h.score is None and h.best_offset_ms is None for h in place_only.hits)
+
+    # 纯地点 + 媒体过滤在无权重时依然可用
+    place_video = semantic.search_library(db_path, query="三亚的视频", encoder=real_enc)
+    assert [h.photo_id for h in place_video.hits] == [by_name["clip.mov"]]
+
+    # 含语义词查询在无权重时优雅降级并给出原因
+    semantic_needed = semantic.search_library(db_path, query="三亚 吃早饭", encoder=real_enc)
+    assert semantic_needed.semantic_available is False
+    assert semantic_needed.hits == ()
+    assert semantic_needed.reason is not None

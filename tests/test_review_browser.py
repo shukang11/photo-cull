@@ -1026,11 +1026,18 @@ def test_workbench_live_photo_badge_fallback_and_zoom(tmp_path: Path) -> None:
         browser.close()
 
 
-def test_video_overview_facet_album_filter_grid_preview_and_darkroom(tmp_path: Path) -> None:
+def test_video_overview_facet_album_filter_grid_preview_and_darkroom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """独立视频：总览入口、相册筛选、网格预览开关、暗房播放与兼容回退。"""
     playwright = pytest.importorskip("playwright.sync_api")
     expect = playwright.expect
     from PIL import Image
+
+    from cull import video
+
+    # 本用例写入假 .mp4 字节流以验证占位符与兼容回退，禁用真实 ffmpeg（P0）
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: False)
 
     photos = tmp_path / "mixed-album"
     photos.mkdir()
@@ -1790,3 +1797,301 @@ def test_m3_compare_2d_spatial_arrow_navigation(grid: Any) -> None:
     expect(grid.locator("#wb-img-b")).to_have_attribute(
         "data-photo", str(next_group["photos"][0]["id"])
     )
+
+
+def test_m3_compare_tech_priority_lexicographic_sort_and_strip_sync(tmp_path: Path) -> None:
+    """技术优先词典序（无瑕疵优先、同级按 sharpness 降序），同步对比格、胶片条与单图步进。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    import piexif
+    from PIL import Image
+
+    def _exif(sec: int) -> bytes:
+        return piexif.dump({
+            "0th": {piexif.ImageIFD.Model: b"TestCam"},
+            "Exif": {piexif.ExifIFD.DateTimeOriginal: f"2026:06:03 12:00:0{sec}".encode()},
+        })
+
+    def _checker(c1: tuple[int, int, int], c2: tuple[int, int, int], step: int) -> Image.Image:
+        img = Image.new("RGB", (256, 256), c1)
+        px = img.load()
+        assert px is not None
+        for y in range(256):
+            for x in range(256):
+                if ((x // step) + (y // step)) % 2 == 0:
+                    px[x, y] = c2
+        return img
+
+    folder = tmp_path / "tech-sort-burst"
+    folder.mkdir()
+    # A: 极高清晰度但触发高光/暗部裁切瑕疵（0/255 棋盘格）
+    _checker((0, 0, 0), (255, 255, 255), 4).save(
+        folder / "A_flagged_sharp.jpg", "JPEG", exif=_exif(1),
+    )
+    # B: 无瑕疵、中等清晰度（80/160 粗棋盘格）
+    _checker((80, 80, 80), (160, 160, 160), 8).save(
+        folder / "B_clean_mid.jpg", "JPEG", exif=_exif(2),
+    )
+    # C: 纯色模糊图（触发 sharpness 瑕疵且清晰度最低）
+    Image.new("RGB", (256, 256), (120, 120, 120)).save(
+        folder / "C_flagged_blur.jpg", "JPEG", exif=_exif(3),
+    )
+    # D: 无瑕疵、较高清晰度（50/200 细棋盘格）
+    _checker((50, 50, 50), (200, 200, 200), 4).save(
+        folder / "D_clean_high.jpg", "JPEG", exif=_exif(4),
+    )
+
+    db = tmp_path / "tech-sort.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db)
+    scores.run(db)
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/review")
+
+        # 确认后端信号前提：B/D 无瑕疵且 D 更清晰；A/C 有瑕疵且 A 更清晰
+        session = page.evaluate("fetch('/api/session').then(r => r.json())")
+        photos_by_name = {Path(item["path"]).name: item for item in session["groups"][0]["photos"]}
+        assert photos_by_name["B_clean_mid.jpg"]["signals"] == []
+        assert photos_by_name["D_clean_high.jpg"]["signals"] == []
+        assert len(photos_by_name["A_flagged_sharp.jpg"]["signals"]) > 0
+        assert len(photos_by_name["C_flagged_blur.jpg"]["signals"]) > 0
+        assert (
+            photos_by_name["D_clean_high.jpg"]["sharpness"]
+            > photos_by_name["B_clean_mid.jpg"]["sharpness"]
+        )
+        assert (
+            photos_by_name["A_flagged_sharp.jpg"]["sharpness"]
+            > photos_by_name["B_clean_mid.jpg"]["sharpness"]
+        )
+
+        compare = page.locator("#wb-compare-grid")
+        sort_btn = page.locator("#wb-compare-sort")
+        sort_label = page.locator("#wb-compare-sort-label")
+        strip_items = page.locator("#wb-strip .strip-group.is-current-group .strip-item")
+
+        time_order = [
+            "A_flagged_sharp.jpg",
+            "B_clean_mid.jpg",
+            "C_flagged_blur.jpg",
+            "D_clean_high.jpg",
+        ]
+        tech_order = [
+            "D_clean_high.jpg",
+            "B_clean_mid.jpg",
+            "A_flagged_sharp.jpg",
+            "C_flagged_blur.jpg",
+        ]
+
+        # 默认时间序：按钮未激活、对比格与胶片条均为拍摄时间顺序
+        expect(compare).to_be_visible()
+        expect(sort_btn).to_have_attribute("aria-pressed", "false")
+        expect(sort_label).to_have_text("时间序")
+        expect(compare.locator(".compare-slot-name")).to_have_text(time_order)
+        strip_labels_js = "els => els.map(e => e.getAttribute('aria-label'))"
+        assert strip_items.evaluate_all(strip_labels_js) == time_order
+
+        # 切到技术优先：无瑕疵优先于有瑕疵、同级按 sharpness 降序，对比格与胶片条即时同步
+        sort_btn.click()
+        expect(sort_btn).to_have_attribute("aria-pressed", "true")
+        expect(sort_label).to_have_text("技术优先")
+        assert page.evaluate("localStorage.getItem('cull:compare-sort')") == "sharpness"
+        expect(compare.locator(".compare-slot-name")).to_have_text(tech_order)
+        assert strip_items.evaluate_all(strip_labels_js) == tech_order
+
+        # 切到单图视图，按 → / ← 组内步进严格遵循技术优先排序
+        page.keyboard.press("d")
+        expect(page.locator("#wb-slot")).to_be_visible()
+        expect(page.locator("#wb-cap-b")).to_have_text("D_clean_high.jpg")
+        expect(page.locator("#wb-title")).to_have_text("第 1 / 4 张")
+
+        page.keyboard.press("ArrowRight")
+        expect(page.locator("#wb-cap-b")).to_have_text("B_clean_mid.jpg")
+        expect(page.locator("#wb-title")).to_have_text("第 2 / 4 张")
+
+        page.keyboard.press("ArrowRight")
+        expect(page.locator("#wb-cap-b")).to_have_text("A_flagged_sharp.jpg")
+        expect(page.locator("#wb-title")).to_have_text("第 3 / 4 张")
+
+        page.keyboard.press("ArrowRight")
+        expect(page.locator("#wb-cap-b")).to_have_text("C_flagged_blur.jpg")
+        expect(page.locator("#wb-title")).to_have_text("第 4 / 4 张")
+
+        page.keyboard.press("ArrowLeft")
+        expect(page.locator("#wb-cap-b")).to_have_text("A_flagged_sharp.jpg")
+        expect(page.locator("#wb-title")).to_have_text("第 3 / 4 张")
+
+        # 切回时间序：按钮态复位，胶片条同步恢复时间序
+        sort_btn.click()
+        expect(sort_btn).to_have_attribute("aria-pressed", "false")
+        expect(sort_label).to_have_text("时间序")
+        assert strip_items.evaluate_all(strip_labels_js) == time_order
+
+        context.close()
+        browser.close()
+
+
+def test_v03_album_search_video_seek_and_darkroom_place_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v0.3 相册顶栏搜索（拆解徽标、无权重提示、视频 @mm:ss 跳转暗房）与暗房场地行内编辑持久化。"""
+    import json
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from PIL import Image
+
+    from cull import video
+
+    # 假 .mp4 字节流用于验证搜索角标与暗房跳转，禁用真实 ffmpeg（P0）
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: False)
+
+    photos = tmp_path / "v03-album"
+    photos.mkdir()
+    Image.new("RGB", (64, 64), (40, 120, 190)).save(photos / "IMG_0001.jpg", "JPEG")
+    (photos / "CLIP_0002.mp4").write_bytes(b"not-a-real-mp4-stream")
+    db = tmp_path / "v03.sqlite"
+    index.scan_folder(photos, db)
+    group.rebuild(db)
+
+    with (
+        TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
+        playwright.sync_playwright() as p,
+    ):
+        session_data = client.get("/api/session").json()
+        all_photos = [ph for g in session_data["groups"] for ph in g["photos"]]
+        still_id = next(ph["id"] for ph in all_photos if ph["media_kind"] == "photo")
+        video_id = next(ph["id"] for ph in all_photos if ph["media_kind"] == "video")
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        search_payload = {
+            "query": "三亚 吃早饭",
+            "parsed": {
+                "place_filter": "三亚",
+                "media_filter": None,
+                "semantic_query": "吃早饭",
+            },
+            "encoder_available": False,
+            "indexed_photos": 0,
+            "indexed_video_frames": 0,
+            "known_places": ["三亚"],
+            "items": [
+                {
+                    "photo_id": video_id,
+                    "media_kind": "video",
+                    "score": 0.42,
+                    "best_offset_ms": 99000,
+                    "place": {"place_name": "三亚", "source": "folder"},
+                },
+                {
+                    "photo_id": still_id,
+                    "media_kind": "photo",
+                    "score": 0.31,
+                    "best_offset_ms": None,
+                    "place": {"place_name": "三亚", "source": "folder"},
+                },
+            ],
+        }
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "/api/search?" in req.url or req.url.endswith("/api/search"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(search_payload).encode("utf-8"),
+                )
+                return
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        page.locator("#grid-view").wait_for()
+
+        # 1. 相册顶栏搜索框提交、拆解徽标、温和无权重提示、结果顺序与 @01:39 角标
+        search_input = page.locator("#album-search-input")
+        expect(search_input).to_be_visible()
+        search_input.fill("三亚 吃早饭")
+        search_input.press("Enter")
+
+        expect(page.locator("#album-search-badges")).to_contain_text("地点: 三亚")
+        expect(page.locator("#album-search-badges")).to_contain_text("画面: 吃早饭")
+        expect(page.locator("#album-search-note")).to_be_visible()
+
+        cards = page.locator("#timeline .photo")
+        expect(cards).to_have_count(2)
+        expect(cards.nth(0)).to_have_attribute("data-photo", str(video_id))
+        expect(cards.nth(1)).to_have_attribute("data-photo", str(still_id))
+        expect(cards.nth(0).locator(".photo-seek-badge")).to_have_text("@01:39")
+
+        # 2. 点击命中视频进入暗房，记录目标定位毫秒并在 loadedmetadata 后 seek
+        cards.nth(0).locator(".photo-open").click()
+        wb_video = page.locator("#wb-video")
+        expect(wb_video).to_be_visible()
+        expect(wb_video).to_have_attribute("data-pending-seek-ms", "99000")
+        page.evaluate(
+            "document.getElementById('wb-video').dispatchEvent(new Event('loadedmetadata'))"
+        )
+        expect(wb_video).to_have_attribute("data-seeked-ms", "99000")
+
+        # 3. 暗房右侧信息栏行内编辑场地并持久化到真实后端
+        page.locator("#wb-info-toggle").click()
+        expect(page.locator("#wb-info-panel")).to_be_visible()
+        expect(page.locator("#wb-place-edit-btn")).to_have_text("添加场地")
+        page.locator("#wb-place-edit-btn").click()
+
+        place_input = page.locator("#wb-place-input")
+        expect(place_input).to_be_visible()
+        # 输入含字母/中文不应误触暗房快捷键（如 x/a/i）
+        place_input.fill("三亚亚龙湾xai")
+        place_input.fill("三亚亚龙湾")
+        place_input.press("Enter")
+
+        expect(page.locator("#wb-place-name")).to_have_text("三亚亚龙湾")
+        expect(page.locator("#wb-place-source")).to_have_text("手工")
+        expect(page.locator("#wb-info-panel")).to_be_visible()
+
+        # 刷新后切回该视频，仍从 SQLite /api/session 持久化展示
+        page.reload()
+        page.locator(f'#wb-strip .strip-item[data-photo="{video_id}"]').click()
+        page.locator("#wb-info-toggle").click()
+        expect(page.locator("#wb-place-name")).to_have_text("三亚亚龙湾")
+        expect(page.locator("#wb-place-source")).to_have_text("手工")
+
+        # 返回相册并清空搜索框恢复普通时间线
+        page.locator("#view-grid").click()
+        expect(page.locator("#album-search-input")).to_be_visible()
+        page.locator("#album-search-input").fill("三亚 吃早饭")
+        page.locator("#album-search-input").press("Enter")
+        expect(page.locator("#album-search-clear")).to_be_visible()
+        page.locator("#album-search-clear").click()
+        expect(page.locator("#album-search-badges")).to_be_hidden()
+        expect(page.locator("#album-search-note")).to_be_hidden()
+
+        context.close()
+        browser.close()

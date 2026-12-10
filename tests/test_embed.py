@@ -127,3 +127,44 @@ def test_cli_group_visual_mode_and_embed_error_when_model_not_ready(
     with store.connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM embed_run").fetchone() == (1,)
         assert group.rebuild(db, mode="time").mode == "time"
+
+
+def test_vision_and_video_are_core_dependencies_and_ort_provider_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cull import video
+
+    assert embed.vision_installed() is True
+    assert video.is_available() is True
+
+    # macOS 上 DINOv2-small 默认优先 CPU，避开 CoreML 86 分区碎片 4.1× 退化
+    assert embed._select_ort_providers(
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        kind="dinov2-small/1",
+        platform="darwin",
+        env_override="",
+    ) == ["CPUExecutionProvider"]
+
+    # 环境变量显式覆盖生效
+    assert embed._select_ort_providers(
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        kind="dinov2-small/1",
+        platform="darwin",
+        env_override="CoreMLExecutionProvider, CPUExecutionProvider",
+    ) == ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    # 非 macOS 仍优先 CUDA
+    assert embed._select_ort_providers(
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        kind="dinov2-small/1",
+        platform="linux",
+        env_override="",
+    ) == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    # 未安装视觉组件时的提示文案指向 uv sync（不再要求 --extra vision）
+    monkeypatch.setattr(embed, "vision_installed", lambda: False)
+    status = embed.model_status()
+    assert status.available is False
+    assert status.reason is not None
+    assert "uv sync" in status.reason
+    assert "--extra vision" not in status.reason

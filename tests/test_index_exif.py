@@ -6,10 +6,19 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import pytest
+
 from cli_harness import CullRun, json_payload
+from cull import video
 from fixtures.make_library import LibraryManifest
 
 _CULL = Callable[[Sequence[str]], CullRun]
+
+
+@pytest.fixture(autouse=True)
+def _disable_real_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本模块写入的是 16 字节占位 .mov/.MP4，单测不触发真实 ffmpeg 子进程（P0）。"""
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: False)
 
 
 def test_scan_writes_exif_facts_into_the_photo_row(

@@ -1,27 +1,25 @@
 [project]
 name = "cull"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-first photo culling tool: group bursts, flag blur and exposure issues, and review fast from your keyboard without deleting originals."
 requires-python = ">=3.12"
-# 运行时依赖不再是零：pillow + pillow-heif 打开 HEIC（真实库 85% 是 HEIC），
-# fastapi / uvicorn / jinja2 起本地审查页（只绑 127.0.0.1）。CV/ML 依赖（嵌入、
-# 人脸）仍留到 M2，不预埋。
+# 运行时依赖：pillow + pillow-heif 打开 HEIC，fastapi / uvicorn / jinja2 起本地审查页
+# （只绑 127.0.0.1），numpy + onnxruntime 支撑本地视觉推理，imageio-ffmpeg 支撑视频能力。
 dependencies = [
     "fastapi>=0.163.2",
+    "imageio-ffmpeg>=0.5",
     "jinja2>=3.1.6",
+    "numpy>=2.0",
+    "onnxruntime>=1.20",
     "pillow>=13.0.0",
     "pillow-heif>=1.8.1",
+    "tokenizers>=0.20",
     "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
-vision = [
-    "numpy>=2.0",
-    "onnxruntime>=1.20",
-]
-video = [
-    "imageio-ffmpeg>=0.5",
-]
+vision = []
+video = []
 
 [project.scripts]
 cull = "cull.cli:main"
@@ -87,6 +85,17 @@ strict = true
 warn_unreachable = true
 warn_unused_ignores = true
 show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = [
+    "onnxruntime",
+    "onnxruntime.*",
+    "imageio_ffmpeg",
+    "imageio_ffmpeg.*",
+    "tokenizers",
+    "tokenizers.*",
+]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

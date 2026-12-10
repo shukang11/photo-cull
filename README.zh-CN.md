@@ -37,9 +37,12 @@
 ## 主要特性
 
 - **默认保留，永不真删** — 筛选阶段只写本地数据库标记，不改动原图；隔离时仅做目录移动，支持随时放回，且绝不直接修改 macOS `.photoslibrary` 内部文件。
+- **换场景拆组与暗房客观排序** — 利用本地视觉向量（`dinov2-small`）自动拆分时间窗内的换场景误合；暗房对比格与底部胶片条支持在「时间序」与客观词典序「技术优先」（无瑕疵优先、同级按清晰度降序，绝不做美学总分）之间即时同步切换。
+- **离线语义检索与场地标注** — 基于本地 SigLIP2（`siglip2-b16-224`）支持中英文自然语言检索照片与动态关键帧视频，命中视频可直接跳转暗房对应秒数（`@mm:ss`）播放，并结合离线 GPS / 目录名 / 手工场地标签联合筛选。
 - **苹果伴生文件联动** — 移入隔离或还原时，自动联动同名 `.MOV`（Live Photo）、`.AAE`、`IMG_O*.AAE` 与 `IMG_E*` 修饰版照片/视频伴生文件，不留孤儿文件。
-- **支持 HEIC、Live Photo 与独立视频** — 原生支持 HEIC/HEIF、JPEG 与独立 `.mov` / `.mp4` / `.m4v` 视频。Live Photo 支持切入自动播放、`V` 键重播、`M` 键声音开关以及悬停/长按即时预览；普通视频在暗房静音循环播放、在相册网格支持「视口自动静音预览 / 仅悬停播放」切换，安装可选 `video` 扩展后可在浏览器无法解码 HEVC / HDR 时自动按需 H.264 兼容转码（`?compat=1`）。
-- **纯本地、轻量运行** — 服务仅监听 `127.0.0.1`，无任何云端上传路径。默认纯 CPU 运行，零模型下载；可按需安装 `vision` 扩展启用本地 DINOv2 画面归组，或安装 `video` 扩展启用视频封面抽帧与兼容转码。
+- **支持 HEIC、Live Photo 与独立视频** — 原生支持 HEIC/HEIF、JPEG 与独立 `.mov` / `.mp4` / `.m4v` 视频。Live Photo 支持切入自动播放、`V` 键重播、`M` 键声音开关以及悬停/长按即时预览；普通视频在暗房静音循环播放、在相册网格支持「视口自动静音预览 / 仅悬停播放」切换，内置封面抽帧并在浏览器无法解码 HEVC / HDR 时自动按需 H.264 兼容转码（`?compat=1`）。
+- **纯本地、开箱即用** — 服务仅监听 `127.0.0.1`，无任何云端上传路径。`uv sync` 默认内置本地 ONNX 推理运行时（`onnxruntime` / `numpy` / `tokenizers`）与视频处理能力（`imageio-ffmpeg`），模型权重仅按需本地拉取。
+- **面向脚本与 Agent 的只读检索 CLI** — 提供 `cull places`、`cull search`、`cull show` 与 `cull report`，支持 `--folder <目录> --format json` 零写库查询场地统计、素材路径、视频最佳命中秒数与单条详情。
 - **增量扫描与透明缓存** — 索引、缩略图与视频兼容缓存保存在 `<照片目录>/.cull/`（`cull.sqlite`、`thumbs/`、`video_cache/`），重扫仅处理新增或变动文件，自动跳过 `.cull` 与 `_cull_trash`，并可在「图库」设置中查看缓存占用与一键打开缓存目录。
 
 ## 快速开始
@@ -72,18 +75,12 @@ uv run cull config
 - `--no-browser` — 启动服务但不自动打开浏览器
 - `--calibrate` — 显示分组反馈与信号标定控件
 
-### 可选：本地视觉相似度归组与视频支持
+### 本地视觉模型权重与视频支持
 
-如果需要结合画面相似度进行归组，可安装 `vision` 扩展：
-
-```bash
-uv sync --extra vision
-```
-
-如果需要视频封面抽帧、元数据读取以及 HEVC / 10-bit HDR 视频与 Live Photo 的按需 H.264 兼容转码，可安装 `video` 扩展：
+视觉归组运行时（`onnxruntime` / `numpy`）与视频处理依赖（`imageio-ffmpeg`）均已随 `uv sync` 默认内置。如需启用本地 DINOv2 画面相似度归组与换场景拆组，按需拉取一次本地权重即可（不静默联网）：
 
 ```bash
-uv sync --extra video
+uv run cull model pull
 ```
 
 <details>
@@ -110,8 +107,11 @@ uv run cull purge --db ./cull.sqlite --apply
 uv run cull restore --db ./cull.sqlite --batch 1
 uv run cull restore --db ./cull.sqlite --photo 42
 
-# 7. 查看只读统计报告
-uv run cull report --db ./cull.sqlite
+# 7. 只读查看报告、场地列表、检索素材或查看单条详情
+uv run cull report --folder /path/to/photos --format json
+uv run cull places --folder /path/to/photos --format json
+uv run cull search "三亚 海边" --folder /path/to/photos --format json
+uv run cull show 42 --folder /path/to/photos --format json
 ```
 
 </details>

@@ -39,8 +39,10 @@ from cull import (
     group_review,
     index,
     marks,
+    places,
     quarantine,
     scores,
+    semantic,
     store,
     trials,
     video,
@@ -118,6 +120,12 @@ class QuarantinePurgeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirm: Literal[True]
+
+
+class PhotoPlaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    place_name: str
 
 
 class QuarantineRestoreRequest(BaseModel):
@@ -519,6 +527,7 @@ def create_app(
     video_backend: video.VideoBackend | None = None,
     video_cache_root: Path | None = None,
     reveal_dir: Callable[[Path], tuple[bool, str]] | None = None,
+    semantic_encoder: semantic.SemanticEncoder | None = None,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
 
@@ -862,6 +871,76 @@ def create_app(
     def overview() -> dict[str, object]:
         database, _ = workspace.require_loaded()
         return store.overview_stats(database)
+
+    @app.get("/api/search", response_model=None)
+    def search_photos(
+        q: str = "",
+        media: str = "all",
+        place: str | None = None,
+        limit: int = 60,
+    ) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        report_obj = semantic.search_library(
+            database,
+            query=q,
+            media=media,
+            place=place,
+            limit=limit,
+            encoder=semantic_encoder,
+        )
+        active_kind = (
+            semantic.SIGLIP2_KIND if semantic_encoder is None else semantic_encoder.kind
+        )
+        with store.connect(database) as db:
+            known_places = store.list_known_places(db)
+            stats = store.semantic_index_stats(db, active_kind)
+        return {
+            "query": report_obj.query,
+            "parsed": {
+                "place_filter": report_obj.parsed.place_filter,
+                "media_filter": report_obj.parsed.media_filter,
+                "semantic_query": report_obj.parsed.semantic_query,
+            },
+            "encoder_available": report_obj.semantic_available,
+            "indexed_photos": stats.indexed_photos,
+            "indexed_video_frames": stats.video_frames,
+            "known_places": known_places,
+            "items": [hit.as_payload() for hit in report_obj.hits],
+        }
+
+    @app.post("/api/photos/{photo_id}/place", response_model=None)
+    def update_photo_place(photo_id: int, request: PhotoPlaceRequest) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        try:
+            record = places.set_manual_place(database, photo_id, request.place_name)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "photo_id": photo_id,
+            "place": None if record is None else record.as_payload(),
+        }
+
+    @app.post("/api/search/index", response_model=None)
+    def run_search_index() -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        progress.begin("search-index", "places", "补全地点标注", "正在补全地点标注")
+        try:
+            with store.connect(database) as db:
+                places_updated = places.backfill_places(db, scan_root=workspace.root_folder)
+                db.commit()
+            progress.stage("semantic", "计算语义索引", "正在本地计算语义索引")
+            report_obj = semantic.index_semantic(
+                database,
+                encoder=semantic_encoder,
+                video_backend=active_video_backend,
+                on_progress=progress.on_progress,
+            )
+            return {
+                "places_updated": places_updated,
+                "semantic": report_obj.as_payload(),
+            }
+        finally:
+            progress.finish()
 
     @app.post("/api/group/rebuild", response_model=None)
     def rebuild_groups(request: GroupRebuildRequest) -> dict[str, object]:

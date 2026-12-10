@@ -1116,8 +1116,27 @@ body.wb-open .app-shell { height: 100dvh; }
 .batch-bar.is-pick-undo {
   border-color: var(--accent-lock-ring);
 }
+.wb-sort-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  box-shadow: var(--specular-top);
+}
+.wb-sort-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.wb-sort-btn svg {
+  color: var(--text-secondary);
+}
 #wb-compare-sort[aria-pressed="true"] {
+  background: var(--accent-lock-tint);
   border-color: var(--accent-lock-ring);
+  color: var(--accent-lock, #f59e0b);
+  font-weight: 600;
+}
+#wb-compare-sort[aria-pressed="true"] svg {
   color: var(--accent-lock, #f59e0b);
 }
 .wb-frame {
@@ -4606,6 +4625,183 @@ body.launch-open .app-rail {
   }
   .ov-body {
     padding: 14px;
+  }
+}
+
+/* ---------------------------------------------------------------- v0.3 相册语义检索 & 暗房场地标注 */
+.album-search-form {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.album-search-icon {
+  position: absolute;
+  left: 9px;
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.album-search-input {
+  width: 220px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 26px 0 28px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+.album-search-input::placeholder {
+  color: var(--text-muted);
+}
+.album-search-input:focus {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+.album-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+.album-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.album-search-clear:hover:not(:disabled) {
+  background: var(--ghost-hover);
+  color: var(--text-primary);
+}
+.album-search-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.album-search-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--chip-bg);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.album-search-note {
+  flex: 1 0 100%;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-lock-tint);
+  border: 1px solid var(--accent-lock-ring);
+  color: var(--accent-lock);
+  font-size: 11.5px;
+}
+.photo-seek-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 3;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: rgba(10, 10, 11, 0.84);
+  border: 1px solid var(--accent-lock-ring);
+  color: var(--accent-lock);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.search-results-section .cluster-head {
+  margin-bottom: 8px;
+}
+
+/* 暗房信息栏：场地展示与行内编辑 */
+.wb-place-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-place-display {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+.wb-place-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.wb-place-source {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--chip-bg);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+.wb-place-edit-btn,
+.wb-place-add-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+.wb-place-edit-btn {
+  margin-left: auto;
+}
+.wb-place-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wb-place-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+.wb-place-input:focus {
+  outline: none;
+  border-color: var(--border-strong);
+}
+.wb-place-save-btn,
+.wb-place-cancel-btn {
+  min-height: 28px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+}
+
+@media (max-width: 900px) {
+  .album-search-input {
+    width: 170px;
   }
 }
 

@@ -32,6 +32,9 @@ scan_run（一次扫描的计数，页面抬头要读它）。
 group_run 参数列、embedding / embed_run。
 版本 14 = 苹果伴生文件：companion（live-photo / edit-record / edited-render）与
 quarantine_companion（隔离批次里的伴生台账）。
+版本 15 = 独立视频：photo.media_kind / duration_ms / video_codec。
+版本 16 = 本地语义检索与场地标注：video_frame_embedding（float16 视频关键帧向量）与
+photo_place（GPS / 目录 / 手工场地标签）。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -385,6 +388,31 @@ ALTER TABLE photo ADD COLUMN duration_ms INTEGER;
 ALTER TABLE photo ADD COLUMN video_codec TEXT;
 """
 
+_SEMANTIC_SEARCH_DDL = """
+CREATE TABLE IF NOT EXISTS video_frame_embedding (
+    photo_id    INTEGER NOT NULL REFERENCES photo(id),
+    offset_ms   INTEGER NOT NULL CHECK (offset_ms >= 0),
+    kind        TEXT    NOT NULL,
+    dim         INTEGER NOT NULL,
+    vec         BLOB    NOT NULL,
+    computed_at TEXT    NOT NULL,
+    PRIMARY KEY (photo_id, offset_ms, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_vfe_kind_photo
+    ON video_frame_embedding (kind, photo_id);
+
+CREATE TABLE IF NOT EXISTS photo_place (
+    photo_id    INTEGER PRIMARY KEY REFERENCES photo(id),
+    lat         REAL,
+    lon         REAL,
+    place_name  TEXT    NOT NULL,
+    source      TEXT    NOT NULL CHECK (source IN ('gps', 'folder', 'manual')),
+    updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_photo_place_name
+    ON photo_place (place_name);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -400,6 +428,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (13, _VISUAL_CLUSTER_DDL),
     (14, _COMPANION_DDL),
     (15, _VIDEO_DDL),
+    (16, _SEMANTIC_SEARCH_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 
@@ -789,6 +818,10 @@ class PhotoEntry:
     media_kind: MediaKind = "photo"
     duration_ms: int | None = None
     sharpness: float | None = None
+    highlight_clip: float | None = None
+    shadow_clip: float | None = None
+    place_name: str | None = None
+    place_source: str | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -813,6 +846,10 @@ class PhotoEntry:
             "media_kind": self.media_kind,
             "duration_ms": self.duration_ms,
             "sharpness": self.sharpness,
+            "highlight_clip": self.highlight_clip,
+            "shadow_clip": self.shadow_clip,
+            "place_name": self.place_name,
+            "place_source": self.place_source,
         }
 
 
@@ -1400,11 +1437,15 @@ SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
        (SELECT d.id FROM decision d
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
-       p.media_kind, p.duration_ms, s.value
+       p.media_kind, p.duration_ms, s.value, sh.value, ss.value,
+       pl.place_name, pl.source
 FROM group_member m
 JOIN photo_group g ON g.id = m.group_id
 JOIN photo p ON p.id = m.photo_id
 LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'
+LEFT JOIN score sh ON sh.photo_id = p.id AND sh.signal = 'highlight_clip'
+LEFT JOIN score ss ON ss.photo_id = p.id AND ss.signal = 'shadow_clip'
+LEFT JOIN photo_place pl ON pl.photo_id = p.id
 """
 
 
@@ -1489,6 +1530,7 @@ def _photo_entry(
 ) -> PhotoEntry:
     photo_id = _require_int(row[2])
     briefs = companions.get(photo_id, ())
+    is_video = str(row[14]) == "video"
     return PhotoEntry(
         id=_require_int(row[2]),
         path=str(row[3]),
@@ -1506,9 +1548,13 @@ def _photo_entry(
         signals=flags.get(photo_id, ()),
         has_live=any(kind == "live-photo" for kind, _ in briefs),
         companions=briefs,
-        media_kind="video" if str(row[14]) == "video" else "photo",
+        media_kind="video" if is_video else "photo",
         duration_ms=_opt_int(row[15]),
-        sharpness=None if str(row[14]) == "video" else _opt_float(row[16]),
+        sharpness=None if is_video else _opt_float(row[16]),
+        highlight_clip=None if is_video else _opt_float(row[17]),
+        shadow_clip=None if is_video else _opt_float(row[18]),
+        place_name=_opt_str(row[19]),
+        place_source=_opt_str(row[20]),
     )
 
 
@@ -1570,6 +1616,248 @@ def _require_int(value: object) -> int:
         msg = f"期望整数，读到 {value!r}"
         raise TypeError(msg)
     return value
+
+
+@dataclass(frozen=True)
+class SemanticIndexStats:
+    """语义索引与场地标注的只读汇总。"""
+
+    kind: str
+    indexed_photos: int
+    indexed_videos: int
+    video_frames: int
+    places: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "indexed_photos": self.indexed_photos,
+            "indexed_videos": self.indexed_videos,
+            "video_frames": self.video_frames,
+            "places": self.places,
+        }
+
+
+def list_known_places(db: sqlite3.Connection) -> list[str]:
+    """返回活跃媒体中已标注的去重地点列表（按出现频次降序、名称升序）。"""
+    return [entry.place_name for entry in place_counts(db)]
+
+
+@dataclass(frozen=True)
+class PlaceCount:
+    """单个场地的活跃素材计数。"""
+
+    place_name: str
+    total: int
+    photos: int
+    videos: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "place_name": self.place_name,
+            "total": self.total,
+            "photos": self.photos,
+            "videos": self.videos,
+        }
+
+
+def place_counts(db: sqlite3.Connection) -> tuple[PlaceCount, ...]:
+    """返回库内所有已知场地的活跃素材统计（按总数降序、名称升序）。"""
+    rows = db.execute(
+        "SELECT pl.place_name,"
+        " COUNT(*) AS total,"
+        " SUM(CASE WHEN p.media_kind = 'photo' THEN 1 ELSE 0 END) AS photos,"
+        " SUM(CASE WHEN p.media_kind = 'video' THEN 1 ELSE 0 END) AS videos"
+        " FROM photo_place pl"
+        " JOIN photo p ON p.id = pl.photo_id"
+        " WHERE p.missing_at IS NULL"
+        " GROUP BY pl.place_name"
+        " ORDER BY total DESC, pl.place_name ASC"
+    ).fetchall()
+    return tuple(
+        PlaceCount(
+            place_name=str(row[0]),
+            total=int(row[1]),
+            photos=int(row[2]),
+            videos=int(row[3]),
+        )
+        for row in rows
+    )
+
+
+@dataclass(frozen=True)
+class PhotoDetail:
+    """单条素材的完整只读事实（供 ``cull show`` 与只读检索 Agent 使用）。"""
+
+    photo: PhotoEntry
+    size: int
+    video_codec: str | None
+    missing_at: str | None
+    place: dict[str, object] | None
+    group_id: int | None
+    group_reason: str | None
+    group_members: tuple[dict[str, object], ...]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "photo": {
+                **self.photo.as_payload(),
+                "size": self.size,
+                "video_codec": self.video_codec,
+                "missing_at": self.missing_at,
+            },
+            "signals": [flag.as_payload() for flag in self.photo.signals],
+            "place": self.place,
+            "group_id": self.group_id,
+            "group_reason": self.group_reason,
+            "group_members": list(self.group_members),
+            "companions": [
+                {"kind": kind, "name": name} for kind, name in self.photo.companions
+            ],
+            "decision": self.photo.decision,
+            "marks": list(self.photo.marks),
+        }
+
+
+def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
+    """只读返回单条素材完整事实（基本信息、信号、场地、同组连拍、伴生、决策与标记）。"""
+    row = db.execute(
+        "SELECT p.id, p.path, p.width, p.height, p.size,"
+        " p.taken_local, p.taken_offset, p.taken_at_utc, p.subsec, p.subsec_known, p.device_key,"
+        " (SELECT d.action FROM decision d"
+        "   WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),"
+        " (SELECT d.id FROM decision d"
+        "   WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),"
+        " p.media_kind, p.duration_ms, p.video_codec, p.missing_at,"
+        " s.value, sh.value, ss.value,"
+        " pl.place_name, pl.source, pl.lat, pl.lon,"
+        " m.group_id, g.reason"
+        " FROM photo p"
+        " LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'"
+        " LEFT JOIN score sh ON sh.photo_id = p.id AND sh.signal = 'highlight_clip'"
+        " LEFT JOIN score ss ON ss.photo_id = p.id AND ss.signal = 'shadow_clip'"
+        " LEFT JOIN photo_place pl ON pl.photo_id = p.id"
+        " LEFT JOIN group_member m ON m.photo_id = p.id"
+        " LEFT JOIN photo_group g ON g.id = m.group_id"
+        " WHERE p.id = ?",
+        (photo_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    sig_state = signal_state(db)
+    flags = {} if sig_state is None else sig_state.by_photo
+    active_marks, companions = _active_photo_annotations(db)
+    pid = int(row[0])
+    briefs = companions.get(pid, ())
+    is_video = str(row[13]) == "video"
+    place_name = _opt_str(row[20])
+    place_source = _opt_str(row[21])
+    entry = PhotoEntry(
+        id=pid,
+        path=str(row[1]),
+        width=_opt_int(row[2]),
+        height=_opt_int(row[3]),
+        taken_local=_opt_str(row[5]),
+        taken_offset=_opt_str(row[6]),
+        taken_at_utc=_opt_str(row[7]),
+        subsec=_opt_str(row[8]),
+        subsec_known=bool(row[9]),
+        device_key=_opt_str(row[10]),
+        decision=_opt_str(row[11]),
+        decision_id=_opt_int(row[12]),
+        marks=active_marks.get(pid, ()),
+        signals=flags.get(pid, ()),
+        has_live=any(kind == "live-photo" for kind, _ in briefs),
+        companions=briefs,
+        media_kind="video" if is_video else "photo",
+        duration_ms=_opt_int(row[14]),
+        sharpness=None if is_video else _opt_float(row[17]),
+        highlight_clip=None if is_video else _opt_float(row[18]),
+        shadow_clip=None if is_video else _opt_float(row[19]),
+        place_name=place_name,
+        place_source=place_source,
+    )
+    place_payload: dict[str, object] | None = (
+        {
+            "place_name": place_name,
+            "source": place_source,
+            "lat": _opt_float(row[22]),
+            "lon": _opt_float(row[23]),
+        }
+        if place_name is not None and place_source is not None
+        else None
+    )
+    group_id = _opt_int(row[24])
+    group_reason = _opt_str(row[25])
+    siblings: list[dict[str, object]] = []
+    if group_id is not None:
+        member_rows = _member_rows(db, group_id=group_id)
+        if member_rows:
+            described = _describe_group(
+                group_id, member_rows[0][1], member_rows, active_marks, flags, companions
+            )
+            siblings = [
+                {
+                    "id": member.id,
+                    "path": member.path,
+                    "media_kind": member.media_kind,
+                    "taken_local": member.taken_local,
+                    "sharpness": member.sharpness,
+                    "decision": member.decision,
+                    "marks": list(member.marks),
+                }
+                for member in described.photos
+            ]
+    return PhotoDetail(
+        photo=entry,
+        size=int(row[4]),
+        video_codec=_opt_str(row[15]),
+        missing_at=_opt_str(row[16]),
+        place=place_payload,
+        group_id=group_id,
+        group_reason=group_reason,
+        group_members=tuple(siblings),
+    )
+
+
+def semantic_index_stats(
+    db: sqlite3.Connection, kind: str = "siglip2-b16-224/1"
+) -> SemanticIndexStats:
+    """统计当前库内活跃媒体的语义向量与场地标注覆盖情况。"""
+    indexed_photos = int(
+        db.execute(
+            "SELECT COUNT(*)"
+            " FROM embedding e"
+            " JOIN photo p ON p.id = e.photo_id"
+            " WHERE p.missing_at IS NULL AND p.media_kind = 'photo' AND e.kind = ?",
+            (kind,),
+        ).fetchone()[0]
+    )
+    vfe_row = db.execute(
+        "SELECT COUNT(DISTINCT v.photo_id), COUNT(*)"
+        " FROM video_frame_embedding v"
+        " JOIN photo p ON p.id = v.photo_id"
+        " WHERE p.missing_at IS NULL AND p.media_kind = 'video' AND v.kind = ?",
+        (kind,),
+    ).fetchone()
+    indexed_videos = int(vfe_row[0])
+    video_frames = int(vfe_row[1])
+    places = int(
+        db.execute(
+            "SELECT COUNT(*)"
+            " FROM photo_place pl"
+            " JOIN photo p ON p.id = pl.photo_id"
+            " WHERE p.missing_at IS NULL"
+        ).fetchone()[0]
+    )
+    return SemanticIndexStats(
+        kind=kind,
+        indexed_photos=indexed_photos,
+        indexed_videos=indexed_videos,
+        video_frames=video_frames,
+        places=places,
+    )
 
 
 def overview_stats(db_path: Path) -> dict[str, object]:

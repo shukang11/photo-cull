@@ -119,16 +119,16 @@ def test_values_are_comparable_across_normalized_sizes() -> None:
     ("signal", "value", "cutoffs", "expected"),
     [
         # sharpness 是 `<` 触发：等于切点不糊。
-        ("sharpness", 7.9, signals.Cutoffs(), "blur"),
-        ("sharpness", 8.0, signals.Cutoffs(), "ok"),
-        ("sharpness", 8.1, signals.Cutoffs(), "ok"),
+        ("sharpness", 39.9, signals.Cutoffs(), "blur"),
+        ("sharpness", 40.0, signals.Cutoffs(), "ok"),
+        ("sharpness", 40.1, signals.Cutoffs(), "ok"),
         # 两个 clip 是 `>=` 触发：等于切点就触发。
         ("highlight_clip", 1.9, signals.Cutoffs(), "ok"),
         ("highlight_clip", 2.0, signals.Cutoffs(), "overexposed"),
         ("shadow_clip", 4.9, signals.Cutoffs(), "ok"),
         ("shadow_clip", 5.0, signals.Cutoffs(), "underexposed"),
         # 切点可改：同一个数值换个切点就换个标签。
-        ("sharpness", 8.0, signals.Cutoffs(sharpness=9.0), "blur"),
+        ("sharpness", 40.0, signals.Cutoffs(sharpness=45.0), "blur"),
         ("highlight_clip", 2.0, signals.Cutoffs(highlight_clip=2.5), "ok"),
     ],
 )
@@ -146,9 +146,9 @@ def test_tag_of_rejects_an_unknown_signal() -> None:
 def test_cutoffs_defaults_are_the_display_defaults_not_calibrated_ones() -> None:
     cutoffs = signals.Cutoffs()
 
-    assert (cutoffs.sharpness, cutoffs.highlight_clip, cutoffs.shadow_clip) == (8.0, 2.0, 5.0)
+    assert (cutoffs.sharpness, cutoffs.highlight_clip, cutoffs.shadow_clip) == (40.0, 2.0, 5.0)
     assert cutoffs.as_payload() == {
-        "sharpness": 8.0,
+        "sharpness": 40.0,
         "highlight_clip": 2.0,
         "shadow_clip": 5.0,
     }

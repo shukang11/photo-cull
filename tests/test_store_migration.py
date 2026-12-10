@@ -79,7 +79,7 @@ def test_v1_database_is_upgraded_in_place(tmp_path: Path) -> None:
     assert "missing_at" in columns
     assert row == (7, "/photos/old.jpg", "abc", 0), "旧行必须还在，且未提取元数据"
     assert decision == ("drop",)
-    assert version == 15
+    assert version == 16
 
 
 def test_reconnecting_does_not_reapply_migrations(tmp_path: Path) -> None:
@@ -98,7 +98,7 @@ def test_fresh_database_lands_on_the_latest_version(tmp_path: Path) -> None:
             for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
         }
 
-    assert version == 15
+    assert version == 16
     assert {
         "photo_view",
         "photo",
@@ -110,6 +110,8 @@ def test_fresh_database_lands_on_the_latest_version(tmp_path: Path) -> None:
         "group_run",
         "companion",
         "quarantine_companion",
+        "video_frame_embedding",
+        "photo_place",
     } <= tables
 
 
@@ -157,7 +159,7 @@ def test_literal_v3_upgrades_marks_and_preserves_data(tmp_path: Path) -> None:
         db.execute("INSERT INTO group_member VALUES (1,7)")
         db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert [r[1] for r in db.execute('PRAGMA table_info(photo_mark)')] == [
             'id', 'photo_id', 'kind', 'at', 'undone_at',
         ]
@@ -198,7 +200,7 @@ def test_literal_v4_upgrades_score_tables_and_preserves_data(tmp_path: Path) -> 
         db.execute("INSERT INTO group_member VALUES (1,7)")
         db.execute("INSERT INTO group_run VALUES (1,'then',10,60,1,1,1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         tables = {
             row[0]
             for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -256,7 +258,7 @@ def test_literal_v5_upgrades_trial_events_and_preserves_data(tmp_path: Path) -> 
         db.execute("INSERT INTO score VALUES (7,'sharpness',12.5,'lapvar1024/1','then')")
         db.execute("INSERT INTO rate_run VALUES (1,'then','sig','{}',1,1,0,0)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert [r[1] for r in db.execute('PRAGMA table_info(trial_event)')] == [
             'id', 'session_id', 'seq', 'at', 'client_ms', 'kind',
             'cluster_id', 'photo_id', 'payload',
@@ -293,7 +295,7 @@ def test_literal_v6_upgrades_batches_and_preserves_data(tmp_path: Path) -> None:
         db.execute("INSERT INTO trial_event (session_id, seq, at, client_ms, kind)"
                    " VALUES ('s-1', 1, 'then', 5, 'focus')")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert [r[1] for r in db.execute('PRAGMA table_info(mark_batch)')] == [
             'id', 'at', 'action', 'requested', 'applied', 'skipped_locked', 'skipped_already',
         ]
@@ -354,7 +356,7 @@ def test_literal_v10_upgrades_missing_columns_and_preserves_data(tmp_path: Path)
         db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0)")
         db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         photo_cols = {row[1] for row in db.execute('PRAGMA table_info(photo)')}
         scan_cols = {row[1] for row in db.execute('PRAGMA table_info(scan_run)')}
         assert 'missing_at' in photo_cols
@@ -389,7 +391,7 @@ def test_literal_v11_upgrades_quarantine_tables_and_preserves_data(tmp_path: Pat
         db.execute("INSERT INTO scan_run VALUES (1,'/photos','then',1,1,0,0,0,0,0,0,0)")
         db.execute("INSERT INTO decision VALUES (1,7,'drop','then',NULL)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert [r[1] for r in db.execute('PRAGMA table_info(quarantine_batch)')] == [
             'id', 'created_at', 'dir_name', 'trash_root', 'moved', 'skipped',
         ]
@@ -445,7 +447,7 @@ def test_literal_v12_upgrades_visual_clustering_tables_and_preserves_data(tmp_pa
         db.execute("INSERT INTO group_member VALUES (1, 7)")
         db.execute("INSERT INTO group_run VALUES (1, 'then', 10, 60, 1, 1, 1)")
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert db.execute('SELECT reason FROM photo_group WHERE id = 1').fetchone() == ('no-time',)
         assert db.execute('SELECT photo_id FROM group_member WHERE group_id = 1').fetchone() == (7,)
         db.execute("INSERT INTO photo_group (reason) VALUES ('near-duplicate')")
@@ -516,7 +518,7 @@ def test_literal_v13_upgrades_companion_tables_and_preserves_data(tmp_path: Path
             " VALUES (1,'then',10,60,1,1,1)"
         )
     with store.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone() == (15,)
+        assert db.execute('PRAGMA user_version').fetchone() == (16,)
         assert [r[1] for r in db.execute('PRAGMA table_info(companion)')] == [
             'id', 'photo_id', 'kind', 'path', 'size', 'mtime_ns', 'bound_at', 'missing_at',
         ]
@@ -586,7 +588,7 @@ def test_literal_v14_upgrades_video_columns_and_preserves_data(tmp_path: Path) -
             "1024,768,NULL,NULL,NULL,NULL,NULL,0,1,NULL)"
         )
     with store.connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (15,)
+        assert db.execute("PRAGMA user_version").fetchone() == (16,)
         cols = {row[1] for row in db.execute("PRAGMA table_info(photo)")}
         assert {"media_kind", "duration_ms", "video_codec"} <= cols
         assert db.execute(
@@ -597,5 +599,72 @@ def test_literal_v14_upgrades_video_columns_and_preserves_data(tmp_path: Path) -
                 "INSERT INTO photo (path, size, mtime_ns, content_hash, indexed_at, media_kind)"
                 " VALUES ('bad.avi', 1, 1, 'x', 'now', 'audio')"
             )
+    store.connect(path).close()
+
+
+_V15_DDL = _V14_DDL.replace("PRAGMA user_version = 14;", "") + """
+ALTER TABLE photo ADD COLUMN media_kind  TEXT NOT NULL DEFAULT 'photo'
+    CHECK (media_kind IN ('photo', 'video'));
+ALTER TABLE photo ADD COLUMN duration_ms INTEGER;
+ALTER TABLE photo ADD COLUMN video_codec TEXT;
+PRAGMA user_version = 15;
+"""
+
+
+def test_literal_v15_upgrades_semantic_search_tables_and_preserves_data(tmp_path: Path) -> None:
+    path = tmp_path / "v15.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(_V15_DDL)
+        db.execute(
+            "INSERT INTO photo VALUES (7,'old.jpg',12,99,'abc','then',"
+            "1024,768,NULL,NULL,NULL,NULL,NULL,0,1,NULL,'photo',NULL,NULL)"
+        )
+    with store.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (16,)
+        assert [r[1] for r in db.execute("PRAGMA table_info(video_frame_embedding)")] == [
+            "photo_id",
+            "offset_ms",
+            "kind",
+            "dim",
+            "vec",
+            "computed_at",
+        ]
+        assert [r[1] for r in db.execute("PRAGMA table_info(photo_place)")] == [
+            "photo_id",
+            "lat",
+            "lon",
+            "place_name",
+            "source",
+            "updated_at",
+        ]
+        assert "idx_vfe_kind_photo" in {
+            r[1] for r in db.execute("PRAGMA index_list(video_frame_embedding)")
+        }
+        assert "idx_photo_place_name" in {
+            r[1] for r in db.execute("PRAGMA index_list(photo_place)")
+        }
+        # 正常写入与约束检验
+        db.execute(
+            "INSERT INTO video_frame_embedding VALUES (7, 0, 'siglip2-b16-224/1', 2, ?, 'now')",
+            (b"\x00\x00\x00\x00",),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO video_frame_embedding"
+                " VALUES (7, -1, 'siglip2-b16-224/1', 2, ?, 'now')",
+                (b"\x00\x00\x00\x00",),
+            )
+        db.execute(
+            "INSERT INTO photo_place VALUES (7, 18.25, 109.51, '三亚', 'gps', 'now')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO photo_place VALUES (7, NULL, NULL, '三亚', 'ai-guess', 'now')"
+            )
+        assert db.execute("SELECT path FROM photo WHERE id = 7").fetchone() == ("old.jpg",)
+        row = db.execute(
+            "SELECT place_name, source FROM photo_place WHERE photo_id = 7"
+        ).fetchone()
+        assert row == ("三亚", "gps")
     store.connect(path).close()
 
