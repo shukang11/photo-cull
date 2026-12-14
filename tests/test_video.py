@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -126,6 +126,25 @@ def test_parse_ffmpeg_probe_handles_metadata_rotation_and_errors() -> None:
 
     with pytest.raises(video.UnreadableVideoError):
         video.parse_ffmpeg_probe("Invalid data found when processing input")
+
+
+def test_parse_ffmpeg_probe_prefers_apple_quicktime_creationdate_over_utc() -> None:
+    """iPhone .mov 同时存在 UTC creation_time 与带时区 creationdate 时，优先取本地墙钟时间。"""
+    stderr = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '4009AC16.mov':
+      Metadata:
+        creation_time   : 2025-11-09T08:23:47.000000Z
+        com.apple.quicktime.make: Apple
+        com.apple.quicktime.model: iPhone 17 Pro Max
+        com.apple.quicktime.creationdate: 2025-11-09T16:23:47+0800
+      Duration: 00:00:05.90, start: 0.000000, bitrate: 28477 kb/s
+      Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le, 3840x2160, 30 fps
+    """
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.taken is not None
+    assert meta.taken.local == datetime(2025, 11, 9, 16, 23, 47)
+    assert meta.taken.offset == "+08:00"
+    assert meta.taken.utc == datetime(2025, 11, 9, 8, 23, 47, tzinfo=UTC)
 
 
 def test_scale_filter_caps_long_videos_at_720p() -> None:

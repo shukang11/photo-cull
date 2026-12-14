@@ -241,3 +241,31 @@ def test_report_without_companions_reports_stable_zeros(
         "edit-record": 0,
         "edited-render": 0,
     }
+
+
+def test_apple_photos_library_suffix_companions_bind_and_keep_orphan_3_mov_standalone(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    """Apple Photos 原片导出目录中的 <UUID>_3.mov 与 <UUID>_5.aae 绑定，且不误伤独立 *_3.mov。"""
+    folder = tmp_path / "originals-4"
+    folder.mkdir()
+    frame = _frame(library)
+    (folder / "4009AC16.JPG").write_bytes(frame)
+    (folder / "4009AC16_3.mov").write_bytes(b"\x00" * 32)
+    (folder / "4009AC16_5.aae").write_bytes(b"<?xml version='1.0'?>\n")
+    (folder / "4018713D.mov").write_bytes(b"\x00" * 32)
+    (folder / "4018713D_5.aae").write_bytes(b"<?xml version='1.0'?>\n")
+    # 无同名主静图时，带 _3 后缀的视频保持独立视频，不误绑；孤立 _5.aae 记入 sidecars
+    (folder / "trip_3.mov").write_bytes(b"\x00" * 32)
+    (folder / "orphan_5.aae").write_bytes(b"<?xml version='1.0'?>\n")
+    db = tmp_path / "cull.sqlite"
+
+    data = _scan(cull, folder, db)
+
+    assert _names(data) == ["4009AC16.JPG", "4018713D.mov", "trip_3.mov"]
+    assert data["excluded"] == {"videos": 0, "png": 0, "raw": 0, "sidecars": 1}
+    assert _companions(db) == [
+        ("4009AC16_3.mov", "live-photo", "4009AC16.JPG"),
+        ("4009AC16_5.aae", "edit-record", "4009AC16.JPG"),
+        ("4018713D_5.aae", "edit-record", "4018713D.mov"),
+    ]

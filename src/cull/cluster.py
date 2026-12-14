@@ -21,6 +21,7 @@ GroupMode = Literal["auto", "time", "visual"]
 ClusterReason = Literal["time-window", "no-time", "near-duplicate", "visual-similar"]
 
 DEFAULT_PHASH_THRESHOLD = 8
+DEFAULT_PHASH_MAX_TIME_GAP_S = 86400.0
 DEFAULT_VISUAL_THRESHOLD = 0.82
 DEFAULT_MAX_GROUP_SIZE = 24
 DEFAULT_TIME_SPLIT_THRESHOLD = 0.45
@@ -157,6 +158,7 @@ class GroupConfig:
     window_s: int = 10
     max_span_s: int = 60
     phash_threshold: int = DEFAULT_PHASH_THRESHOLD
+    phash_max_time_gap_s: float = DEFAULT_PHASH_MAX_TIME_GAP_S
     visual_threshold: float = DEFAULT_VISUAL_THRESHOLD
     max_group_size: int = DEFAULT_MAX_GROUP_SIZE
     time_split_threshold: float | None = DEFAULT_TIME_SPLIT_THRESHOLD
@@ -215,9 +217,14 @@ def group_photos_hybrid(
     photo_pool = [fact for fact in pool if fact.media_kind == "photo"]
     video_pool = [fact for fact in pool if fact.media_kind == "video"]
 
-    # A 阶段：pHash 近似副本
+    # A 阶段：pHash 近似副本（auto 模式下受时间兼容性护栏约束，visual 模式忽略时间）
+    phash_max_time_gap_s = config.phash_max_time_gap_s if config.mode == "auto" else None
     dup_clusters, remaining = _cluster_phash(
-        photo_pool, phashes or {}, threshold=config.phash_threshold, max_size=max_size
+        photo_pool,
+        phashes or {},
+        threshold=config.phash_threshold,
+        max_size=max_size,
+        max_time_gap_s=phash_max_time_gap_s,
     )
 
     # B 阶段：视觉向量质心约束聚类
@@ -337,6 +344,7 @@ def _cluster_phash(
     *,
     threshold: int,
     max_size: int,
+    max_time_gap_s: float | None = None,
 ) -> tuple[list[Cluster], list[PhotoFact]]:
     if threshold < 0 or not phashes:
         return [], pool
@@ -346,12 +354,24 @@ def _cluster_phash(
     if len(hashed) < 2:
         return [], pool
 
+    gap_limit = None if max_time_gap_s is None else timedelta(seconds=max_time_gap_s)
+    taken_time: dict[int, datetime | None] = {
+        f.id: (None if f.taken is None else f.taken.sort_key()) for f in hashed
+    }
+
     edges: list[tuple[int, int, int]] = []
     for i in range(len(hashed)):
         id_a = hashed[i].id
         hash_a = phashes[id_a]
+        time_a = taken_time[id_a]
         for j in range(i + 1, len(hashed)):
             id_b = hashed[j].id
+            if gap_limit is not None:
+                time_b = taken_time[id_b]
+                if (time_a is None) != (time_b is None):
+                    continue
+                if time_a is not None and time_b is not None and abs(time_a - time_b) > gap_limit:
+                    continue
             dist = hamming_distance_64(hash_a, phashes[id_b])
             if dist <= threshold:
                 edges.append((dist, id_a, id_b))
@@ -359,6 +379,9 @@ def _cluster_phash(
 
     parent: dict[int, int] = {f.id: f.id for f in hashed}
     members: dict[int, list[PhotoFact]] = {f.id: [f] for f in hashed}
+    span_bounds: dict[int, tuple[datetime, datetime]] = {
+        pid: (ts, ts) for pid, ts in taken_time.items() if ts is not None
+    }
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -372,10 +395,19 @@ def _cluster_phash(
             continue
         if len(members[ra]) + len(members[rb]) > max_size:
             continue
+        if gap_limit is not None and ra in span_bounds and rb in span_bounds:
+            lo_a, hi_a = span_bounds[ra]
+            lo_b, hi_b = span_bounds[rb]
+            if max(hi_a, hi_b) - min(lo_a, lo_b) > gap_limit:
+                continue
         if ra > rb:
             ra, rb = rb, ra
         parent[rb] = ra
         members[ra].extend(members.pop(rb))
+        if gap_limit is not None and ra in span_bounds and rb in span_bounds:
+            lo_a, hi_a = span_bounds[ra]
+            lo_b, hi_b = span_bounds.pop(rb)
+            span_bounds[ra] = (min(lo_a, lo_b), max(hi_a, hi_b))
 
     clusters: list[Cluster] = []
     remaining: list[PhotoFact] = list(unhashed)

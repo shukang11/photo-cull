@@ -41,6 +41,9 @@ _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^:]*:\s*Video:\s*([a-zA-Z0-9_+-]+)(.*)")
 _DIM_RE = re.compile(r"(?:^|[\s,])(\d{2,5})x(\d{2,5})(?:[\s,\[]|$)")
 _ROTATE_RE = re.compile(r"(?:rotate\s*:\s*(-?\d+)|rotation of\s+(-?\d+(?:\.\d+)?))")
+_APPLE_CREATION_DATE_RE = re.compile(
+    r"com\.apple\.quicktime\.creationdate\s*:\s*([0-9T:\-+Z.]+)", re.IGNORECASE
+)
 _CREATION_TIME_RE = re.compile(r"creation_time\s*:\s*([0-9T:\-+Z.]+)")
 _MAKE_RE = re.compile(r"(?:com\.apple\.quicktime\.make|^\s*make)\s*:\s*(.+)", re.IGNORECASE)
 _MODEL_RE = re.compile(r"(?:com\.apple\.quicktime\.model|^\s*model)\s*:\s*(.+)", re.IGNORECASE)
@@ -189,9 +192,15 @@ def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
                 width, height = height, width
 
     taken: TakenAt | None = None
-    creation_match = _CREATION_TIME_RE.search(stderr)
-    if creation_match:
-        taken = _parse_creation_time(creation_match.group(1))
+    # iPhone .mov 的 QuickTime creation_time 通常为 UTC (Z)，而 com.apple.quicktime.creationdate
+    # 携带实际拍摄墙钟时间与时区偏移（如 +0800），优先读取以与同场景照片 EXIF 对齐。
+    apple_date_match = _APPLE_CREATION_DATE_RE.search(stderr)
+    if apple_date_match:
+        taken = _parse_creation_time(apple_date_match.group(1))
+    if taken is None:
+        creation_match = _CREATION_TIME_RE.search(stderr)
+        if creation_match:
+            taken = _parse_creation_time(creation_match.group(1))
 
     make: str | None = None
     model: str | None = None

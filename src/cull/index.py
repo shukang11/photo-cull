@@ -463,7 +463,11 @@ def _bind_directory(files: Sequence[Path]) -> tuple[list[Path], list[_CompanionB
     live_bound: set[Path] = set()
     for path in files:
         if path.suffix.lower() == ".mov":
-            host = _pick_host(photo_mains_by_stem.get(path.stem.lower(), []))
+            stem_lower = path.stem.lower()
+            host = _pick_host(photo_mains_by_stem.get(stem_lower, []))
+            if host is None and stem_lower.endswith("_3") and len(stem_lower) > 2:
+                # Apple Photos 原片导出目录中 Live Photo 伴生视频命名为 <UUID>_3.mov
+                host = _pick_host(photo_mains_by_stem.get(stem_lower[:-2], []))
             if host is not None:
                 bindings.append(_CompanionBinding(path, "live-photo", host))
                 live_bound.add(path)
@@ -501,24 +505,34 @@ def _bind_directory(files: Sequence[Path]) -> tuple[list[Path], list[_CompanionB
 
     for path in files:
         if path.suffix.lower() == ".aae":
-            host = _pick_host(photo_mains_by_stem.get(path.stem.lower(), []))
+            candidate_stems = _aae_candidate_stems(path.stem)
+            host = None
+            for stem in candidate_stems:
+                host = _pick_host(photo_mains_by_stem.get(stem, []))
+                if host is not None:
+                    break
             if host is None:
-                rest = _original_rest(path.stem)
-                if rest is not None:
-                    host = _pick_host(photo_mains_by_stem.get(f"img_{rest.lower()}", []))
-            if host is None:
-                host = _pick_video_host(video_mains_by_stem.get(path.stem.lower(), []))
-                if host is None:
-                    rest = _original_rest(path.stem)
-                    if rest is not None:
-                        host = _pick_video_host(
-                            video_mains_by_stem.get(f"img_{rest.lower()}", [])
-                        )
+                for stem in candidate_stems:
+                    host = _pick_video_host(video_mains_by_stem.get(stem, []))
+                    if host is not None:
+                        break
             if host is not None:
                 bindings.append(_CompanionBinding(path, "edit-record", host))
 
     mains = sorted([*photo_mains, *video_mains])
     return mains, bindings
+
+
+def _aae_candidate_stems(stem: str) -> list[str]:
+    """按优先级列出 .AAE 侧车对应的宿主 stem（同名 > IMG_O* > Apple Photos *_5）。"""
+    stem_lower = stem.lower()
+    stems = [stem_lower]
+    rest = _original_rest(stem)
+    if rest is not None:
+        stems.append(f"img_{rest.lower()}")
+    if stem_lower.endswith("_5") and len(stem_lower) > 2:
+        stems.append(stem_lower[:-2])
+    return stems
 
 
 def _edited_rest(stem: str) -> str | None:

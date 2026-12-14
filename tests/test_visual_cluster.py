@@ -285,3 +285,73 @@ def test_group_rebuild_splits_time_window_scene_change_in_sqlite(tmp_path: Path)
         ("time-window", [1, 2]),
         ("time-window", [3, 4]),
     ]
+
+
+def test_phash_auto_mode_does_not_merge_cross_year_or_bridge_via_untimed() -> None:
+    """auto 模式下，pHash 不会合并跨年照片，也不会借无时间照片充当传递桥。"""
+    facts = [
+        PhotoFact(id=1, device_key="cam-a", taken=TakenAt(datetime(2024, 7, 15, 18, 0, 0))),
+        PhotoFact(id=2, device_key="cam-a", taken=TakenAt(datetime(2025, 7, 15, 18, 0, 0))),
+        PhotoFact(id=3, device_key="cam-a", taken=TakenAt(datetime(2026, 7, 15, 18, 0, 0))),
+        PhotoFact(id=4, device_key="unknown:4", taken=None),
+    ]
+    phashes = dict.fromkeys((1, 2, 3, 4), 0x1234_5678_9ABC_DEF0)
+
+    clusters = group_photos_hybrid(
+        facts,
+        config=GroupConfig(mode="auto", phash_threshold=8),
+        phashes=phashes,
+    )
+
+    assert [(c.reason, [m.id for m in c.members]) for c in clusters] == [
+        ("time-window", [1]),
+        ("time-window", [2]),
+        ("time-window", [3]),
+        ("no-time", [4]),
+    ]
+
+
+def test_phash_auto_mode_merges_same_day_duplicates_and_prevents_span_drift() -> None:
+    """auto 模式下，同日跨度内的近似副本仍会合并，但跨度上限会阻断链式漂移。"""
+    facts = [
+        PhotoFact(id=1, device_key="cam-a", taken=TakenAt(datetime(2026, 7, 15, 10, 0, 0))),
+        PhotoFact(id=2, device_key="cam-b", taken=TakenAt(datetime(2026, 7, 15, 12, 0, 0))),
+        PhotoFact(id=3, device_key="cam-c", taken=TakenAt(datetime(2026, 7, 16, 4, 0, 0))),
+        PhotoFact(id=4, device_key="cam-d", taken=TakenAt(datetime(2026, 7, 16, 20, 0, 0))),
+    ]
+    # 1(10:00) 和 2(12:00) 差 2h；2 和 3(次日 04:00) 差 16h；3 和 4(次日 20:00) 差 16h；
+    # 但 1 到 4 总跨度 34h > 24h，不能靠链式并查集全部并成一簇。
+    phashes = {1: 0x00, 2: 0x00, 3: 0x01, 4: 0x01}
+
+    clusters = group_photos_hybrid(
+        facts,
+        config=GroupConfig(mode="auto", phash_threshold=8, phash_max_time_gap_s=86400.0),
+        phashes=phashes,
+    )
+
+    dup_clusters = [c for c in clusters if c.reason == "near-duplicate"]
+    assert len(dup_clusters) >= 1
+    assert any([m.id for m in c.members][:2] == [1, 2] for c in dup_clusters)
+    for c in dup_clusters:
+        times = [m.taken.sort_key() for m in c.members if m.taken is not None]
+        assert (max(times) - min(times)).total_seconds() <= 86400.0
+
+
+def test_phash_visual_mode_ignores_timestamps_for_cross_year_duplicates() -> None:
+    """显式 visual 模式仍忽略时间，允许跨年与无时间照片按 pHash 归入同一近似重复簇。"""
+    facts = [
+        PhotoFact(id=1, device_key="cam-a", taken=TakenAt(datetime(2024, 7, 15, 18, 0, 0))),
+        PhotoFact(id=2, device_key="cam-a", taken=TakenAt(datetime(2026, 7, 15, 18, 0, 0))),
+        PhotoFact(id=3, device_key="unknown:3", taken=None),
+    ]
+    phashes = dict.fromkeys((1, 2, 3), 0x1234_5678_9ABC_DEF0)
+
+    clusters = group_photos_hybrid(
+        facts,
+        config=GroupConfig(mode="visual", phash_threshold=8),
+        phashes=phashes,
+    )
+
+    assert [(c.reason, [m.id for m in c.members]) for c in clusters] == [
+        ("near-duplicate", [1, 2, 3]),
+    ]
