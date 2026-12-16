@@ -44,6 +44,7 @@ from cull import (
     scores,
     semantic,
     store,
+    thumbs,
     trials,
     video,
 )
@@ -126,6 +127,15 @@ class PhotoPlaceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     place_name: str
+
+
+class VideoTrimRequest(BaseModel):
+    """独立视频无损裁剪区间；非法区间统一交给 store 校验并映射为 400。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_ms: int
+    end_ms: int
 
 
 class QuarantineRestoreRequest(BaseModel):
@@ -920,6 +930,25 @@ def create_app(
             "place": None if record is None else record.as_payload(),
         }
 
+    @app.put("/api/photos/{photo_id}/trim", response_model=None)
+    def set_video_trim(photo_id: int, request: VideoTrimRequest) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        try:
+            record = store.upsert_video_trim(
+                database, photo_id, start_ms=request.start_ms, end_ms=request.end_ms
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return record.as_payload()
+
+    @app.delete("/api/photos/{photo_id}/trim", response_model=None)
+    def clear_video_trim(photo_id: int) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        store.clear_video_trim(database, photo_id)
+        return {"photo_id": photo_id, "cleared": True}
+
     @app.post("/api/search/index", response_model=None)
     def run_search_index() -> dict[str, object]:
         database, _ = workspace.require_loaded()
@@ -1211,17 +1240,50 @@ def create_app(
             raise HTTPException(status_code=404, detail="这张图解不出缩略图")
         return Response(content=payload, media_type="image/jpeg")
 
+    @app.get("/thumbs/{photo_id}/filmstrip")
+    def filmstrip(photo_id: int) -> Response:
+        database, cache = workspace.require_loaded()
+        info = store.photo_file_info(database, photo_id)
+        if info is None or info.media_kind != "video" or not info.path.is_file():
+            raise HTTPException(status_code=404, detail="库里没有可播放的视频")
+        with store.connect(database) as db:
+            known = index._known_photo(db, info.path)
+        if known is None or known.missing_at is not None:
+            raise HTTPException(status_code=404, detail="这张视频当前不在活跃库中")
+        try:
+            strip_path = thumbs.get_or_create_filmstrip(
+                cache.root,
+                known.photo.content_hash,
+                info.path,
+                backend=active_video_backend,
+                duration_ms=info.duration_ms,
+            )
+            content = strip_path.read_bytes()
+        except (video.VideoUnavailableError, video.UnreadableVideoError, OSError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=content,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
     @app.get("/api/quarantine/preview", response_model=None)
     def quarantine_preview() -> dict[str, object]:
         database, _ = workspace.require_loaded()
-        return {"preview": quarantine.preview_purge(database).as_payload()}
+        return {
+            "preview": quarantine.preview_purge(
+                database, video_backend=active_video_backend
+            ).as_payload()
+        }
 
     @app.post("/api/quarantine/purge", response_model=None)
     def quarantine_purge(request: QuarantinePurgeRequest) -> dict[str, object]:
         database, _ = workspace.require_loaded()
         _ = request.confirm
         try:
-            report = quarantine.purge(database, apply=True)
+            report = quarantine.purge(
+                database, apply=True, video_backend=active_video_backend
+            )
         except quarantine.InvalidTargetError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"purge": report.as_payload()}

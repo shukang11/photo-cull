@@ -77,6 +77,22 @@ class VideoMeta:
     taken: TakenAt | None = None
 
 
+@dataclass(frozen=True)
+class TrimCopyResult:
+    """无损流拷贝成片的实际事实（回读自输出文件）。"""
+
+    output_path: Path
+    duration_ms: int
+    size_bytes: int
+    width: int | None
+    height: int | None
+    codec: str | None
+    actual_start_ms: int
+    actual_end_ms: int
+    device: str | None = None
+    taken: str | None = None
+
+
 class VideoBackend(Protocol):
     """视频能力协议：单测可注入假实现，零 ffmpeg 子进程跑全量测试（P0）。"""
 
@@ -94,6 +110,15 @@ class VideoBackend(Protocol):
         max_frames: int = DEFAULT_MAX_KEYFRAMES,
     ) -> list[tuple[int, Image.Image]]: ...
 
+    def extract_filmstrip(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        frames: int = 12,
+        height: int = 72,
+    ) -> bytes: ...
+
     def transcode_h264(
         self,
         source: Path,
@@ -103,6 +128,10 @@ class VideoBackend(Protocol):
         on_progress: Callable[[int, int], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None: ...
+
+    def trim_copy(
+        self, source: Path, dest: Path, *, start_ms: int, end_ms: int
+    ) -> TrimCopyResult: ...
 
 
 def media_type_for(path: Path) -> str:
@@ -330,6 +359,13 @@ def _scale_filter_for_transcode(duration_ms: int | None) -> str:
     return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
 
+def _is_valid_jpeg_stream(payload: bytes) -> bool:
+    """单帧与 hstack 胶片条都必须是非空 JPEG（SOI + EOI）。"""
+    return len(payload) > 4 and payload.startswith(b"\xff\xd8") and payload.rstrip().endswith(
+        b"\xff\xd9"
+    )
+
+
 class FfmpegVideoBackend:
     """基于 ``imageio-ffmpeg`` 静态二进制的默认视频后端。"""
 
@@ -389,6 +425,122 @@ class FfmpegVideoBackend:
             if completed.returncode == 0 and completed.stdout.startswith(b"\xff\xd8"):
                 return completed.stdout
         raise UnreadableVideoError("corrupt-video", "无法抽取视频封面帧")
+
+    def extract_filmstrip(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        frames: int = 12,
+        height: int = 72,
+    ) -> bytes:
+        if not self.is_available():
+            msg = f"未安装视频扩展，请运行：{INSTALL_VIDEO_CMD}"
+            raise VideoUnavailableError(msg)
+        exe = _ffmpeg_executable()
+        frame_budget = max(1, frames)
+        target_height = max(16, height)
+        effective_duration = duration_ms
+        if effective_duration is None or effective_duration <= 0:
+            effective_duration = self.probe(path).duration_ms
+        if effective_duration is not None and effective_duration > 0 and frame_budget > 1:
+            duration_s = effective_duration / 1000.0
+            multi_cmd = [exe, "-hide_banner", "-loglevel", "error"]
+            scale_chains: list[str] = []
+            for index in range(frame_budget):
+                timestamp_s = (index + 0.5) * duration_s / frame_budget
+                multi_cmd.extend(
+                    [
+                        "-noaccurate_seek",
+                        "-ss",
+                        f"{timestamp_s:.3f}",
+                        "-an",
+                        "-sn",
+                        "-dn",
+                        "-i",
+                        str(path),
+                    ]
+                )
+                scale_chains.append(
+                    f"[{index}:v]scale=-2:{target_height},setsar=1[v{index}]"
+                )
+            filter_complex = (
+                ";".join(scale_chains)
+                + ";"
+                + "".join(f"[v{index}]" for index in range(frame_budget))
+                + f"hstack=inputs={frame_budget}[out]"
+            )
+            multi_cmd.extend(
+                [
+                    "-filter_complex",
+                    filter_complex,
+                    "-map",
+                    "[out]",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "6",
+                    "pipe:1",
+                ]
+            )
+            try:
+                completed = subprocess.run(
+                    multi_cmd,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                completed = None
+            if (
+                completed is not None
+                and completed.returncode == 0
+                and _is_valid_jpeg_stream(completed.stdout)
+            ):
+                return completed.stdout
+
+        single_cmd = [
+            exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-noaccurate_seek",
+            "-ss",
+            "0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale=-2:{target_height},setsar=1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "6",
+            "pipe:1",
+        ]
+        try:
+            completed = subprocess.run(
+                single_cmd,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise UnreadableVideoError("filmstrip-failed", str(exc)) from exc
+        if completed.returncode == 0 and _is_valid_jpeg_stream(completed.stdout):
+            return completed.stdout
+        stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise UnreadableVideoError("filmstrip-failed", stderr_text or "无法抽取胶片条帧")
 
     def extract_keyframes(
         self,
@@ -510,6 +662,72 @@ class FfmpegVideoBackend:
             if err_text:
                 last_err = err_text
         raise UnreadableVideoError("transcode-failed", last_err)
+
+    def trim_copy(
+        self, source: Path, dest: Path, *, start_ms: int, end_ms: int
+    ) -> TrimCopyResult:
+        if not self.is_available():
+            msg = f"未安装视频扩展，请运行：{INSTALL_VIDEO_CMD}"
+            raise VideoUnavailableError(msg)
+        exe = _ffmpeg_executable()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            exe,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{start_ms / 1000:.3f}",
+            "-to",
+            f"{end_ms / 1000:.3f}",
+            "-i",
+            str(source),
+            "-c",
+            "copy",
+            "-map",
+            "0:v?",
+            "-map",
+            "0:a?",
+            "-map_metadata",
+            "0",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+        try:
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=300,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise UnreadableVideoError("trim-failed", str(exc)) from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or "ffmpeg 无损流拷贝失败"
+            raise UnreadableVideoError("trim-failed", detail)
+        if not dest.is_file() or dest.stat().st_size <= 0:
+            raise UnreadableVideoError("trim-failed", "裁剪输出不存在或为空")
+        meta = self.probe(dest)
+        if meta.duration_ms is None or meta.duration_ms <= 0:
+            raise UnreadableVideoError("trim-failed", "裁剪输出时长无效")
+        taken_text = None if meta.taken is None else meta.taken.local.isoformat()
+        return TrimCopyResult(
+            output_path=dest,
+            duration_ms=meta.duration_ms,
+            size_bytes=dest.stat().st_size,
+            width=meta.width,
+            height=meta.height,
+            codec=meta.codec,
+            actual_start_ms=start_ms,
+            actual_end_ms=start_ms + meta.duration_ms,
+            device=meta.device,
+            taken=taken_text,
+        )
 
 
 def _run_transcode_process(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import sqlite3
+import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -34,6 +36,7 @@ class FakeVideoBackend:
         self.corrupt_names = corrupt_names or set()
         self.probe_calls: list[str] = []
         self.poster_calls: list[tuple[str, int]] = []
+        self.filmstrip_calls: list[tuple[str, int | None, int, int]] = []
         self.transcode_calls: list[tuple[str, int | None]] = []
 
     def is_available(self) -> bool:
@@ -64,6 +67,25 @@ class FakeVideoBackend:
             raise video.UnreadableVideoError("corrupt-video")
         return _FAKE_JPEG
 
+    def extract_filmstrip(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        frames: int = 12,
+        height: int = 72,
+    ) -> bytes:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        self.filmstrip_calls.append((path.name, duration_ms, frames, height))
+        if path.name in self.corrupt_names:
+            raise video.UnreadableVideoError("corrupt-video")
+        buf = io.BytesIO()
+        Image.new("RGB", (max(1, frames) * height, height), (40, 80, 120)).save(
+            buf, format="JPEG", quality=85
+        )
+        return buf.getvalue()
+
     def transcode_h264(
         self,
         source: Path,
@@ -87,6 +109,26 @@ class FakeVideoBackend:
         part = dest.with_suffix(".part.mp4")
         part.write_bytes(_FAKE_MP4)
         part.replace(dest)
+
+    def trim_copy(
+        self, source: Path, dest: Path, *, start_ms: int, end_ms: int
+    ) -> video.TrimCopyResult:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(_FAKE_MP4)
+        return video.TrimCopyResult(
+            output_path=dest,
+            duration_ms=end_ms - start_ms,
+            size_bytes=len(_FAKE_MP4),
+            width=1920,
+            height=1080,
+            codec="hevc",
+            actual_start_ms=start_ms,
+            actual_end_ms=end_ms,
+            device="Apple|iPhone 15 Pro|",
+            taken=None,
+        )
 
 
 class _DummyEmbedder:
@@ -383,3 +425,181 @@ def test_transcode_cache_idempotency_progress_cancel_and_poster_dispatch(tmp_pat
     poster = tcache.get(1, src, 320, media_kind="video")
     assert poster == _FAKE_JPEG
     assert backend.poster_calls == [("sample.mov", 320)]
+
+
+def _test_jpeg(
+    color: tuple[int, int, int] = (40, 80, 120), size: tuple[int, int] = (128, 72)
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_filmstrip_multinput_command_uses_keyframe_seeks_and_no_fps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clip = tmp_path / "clip.mov"
+    clip.write_bytes(b"video")
+    jpeg = _test_jpeg()
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=jpeg, stderr=b"")
+
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(video, "_ffmpeg_executable", lambda: "ffmpeg")
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+
+    result = video.FfmpegVideoBackend().extract_filmstrip(clip, duration_ms=12_000)
+
+    assert result == jpeg
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert kwargs["timeout"] == 30
+    assert "fps=" not in " ".join(cmd)
+    assert cmd.count("-noaccurate_seek") == 12
+    assert cmd.count("-ss") == 12
+    assert cmd.count("-an") == 12
+    assert cmd.count("-sn") == 12
+    assert cmd.count("-dn") == 12
+    assert cmd.count("-i") == 12
+    ss_positions = [idx for idx, token in enumerate(cmd) if token == "-ss"]
+    i_positions = [idx for idx, token in enumerate(cmd) if token == "-i"]
+    for ss_pos, i_pos in zip(ss_positions, i_positions, strict=True):
+        assert ss_pos < i_pos
+    ss_values = [cmd[idx + 1] for idx in ss_positions]
+    assert ss_values[0] == "0.500"
+    assert ss_values[-1] == "11.500"
+    filter_complex = cmd[cmd.index("-filter_complex") + 1]
+    assert filter_complex.count("scale=-2:72,setsar=1") == 12
+    for index_value in range(12):
+        assert (
+            f"[{index_value}:v]scale=-2:72,setsar=1[v{index_value}]"
+            in filter_complex
+        )
+    assert filter_complex.endswith("hstack=inputs=12[out]")
+    assert cmd[cmd.index("-map") + 1] == "[out]"
+    assert cmd[cmd.index("-frames:v") + 1] == "1"
+    assert cmd[cmd.index("-q:v") + 1] == "6"
+
+    # 不可用时必须在任何子进程之前报 VideoUnavailableError（P0）
+    calls.clear()
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: False)
+    with pytest.raises(video.VideoUnavailableError):
+        video.FfmpegVideoBackend().extract_filmstrip(clip, duration_ms=5_000)
+    assert calls == []
+
+
+def test_filmstrip_falls_back_to_single_frame_and_errors_when_both_fail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clip = tmp_path / "clip.mov"
+    clip.write_bytes(b"video")
+    jpeg = _test_jpeg()
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fallback_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((cmd, kwargs))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"multi failed")
+        return subprocess.CompletedProcess(cmd, 0, stdout=jpeg, stderr=b"")
+
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(video, "_ffmpeg_executable", lambda: "ffmpeg")
+    monkeypatch.setattr(video.subprocess, "run", fallback_run)
+
+    result = video.FfmpegVideoBackend().extract_filmstrip(clip, duration_ms=12_000)
+
+    assert result == jpeg
+    assert len(calls) == 2
+    fallback_cmd, fallback_kwargs = calls[1]
+    assert fallback_kwargs["timeout"] == 30
+    assert fallback_cmd.count("-i") == 1
+    assert fallback_cmd[fallback_cmd.index("-ss") + 1] == "0"
+    assert fallback_cmd[fallback_cmd.index("-vf") + 1] == "scale=-2:72,setsar=1"
+    assert "-noaccurate_seek" in fallback_cmd
+    assert "fps=" not in " ".join(fallback_cmd)
+
+    # frame_budget == 1 直接走单帧首帧抽取
+    calls.clear()
+
+    def ok_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=jpeg, stderr=b"")
+
+    monkeypatch.setattr(video.subprocess, "run", ok_run)
+    single = video.FfmpegVideoBackend().extract_filmstrip(
+        clip, duration_ms=12_000, frames=1
+    )
+    assert single == jpeg
+    assert len(calls) == 1
+    assert calls[0][0].count("-i") == 1
+
+    # 两次都失败时抛出 filmstrip-failed
+    calls.clear()
+
+    def fail_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"boom")
+
+    monkeypatch.setattr(video.subprocess, "run", fail_run)
+    with pytest.raises(video.UnreadableVideoError) as exc_info:
+        video.FfmpegVideoBackend().extract_filmstrip(clip, duration_ms=12_000)
+    assert len(calls) == 2
+    assert getattr(exc_info.value, "reason", None) == "filmstrip-failed"
+
+
+def test_filmstrip_cache_writes_atomically_and_hits_without_backend(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "clip.mov"
+    source.write_bytes(b"raw-video")
+    backend = FakeVideoBackend()
+    cache_dir = tmp_path / "thumbs"
+    digest = "ab" * 32
+
+    first = thumbs.get_or_create_filmstrip(
+        cache_dir,
+        digest,
+        source,
+        backend=backend,
+        duration_ms=12_500,
+    )
+    expected = cache_dir / "filmstrip" / digest[:2] / f"{digest}.jpg"
+    assert first == expected
+    assert expected.is_file()
+    assert not expected.with_name(f"{expected.name}.part").exists()
+    with Image.open(io.BytesIO(expected.read_bytes())) as opened:
+        assert opened.format == "JPEG"
+    assert backend.filmstrip_calls == [("clip.mov", 12_500, 12, 72)]
+
+    second = thumbs.get_or_create_filmstrip(
+        cache_dir,
+        digest,
+        source,
+        backend=backend,
+        duration_ms=12_500,
+    )
+    assert second == expected
+    assert len(backend.filmstrip_calls) == 1, "二次读取必须命中磁盘缓存"
+
+    custom = thumbs.get_or_create_filmstrip(
+        cache_dir,
+        digest,
+        source,
+        backend=backend,
+        duration_ms=12_500,
+        frames=8,
+        height=48,
+    )
+    assert custom == cache_dir / "filmstrip" / digest[:2] / f"{digest}_8x48.jpg"
+    assert len(backend.filmstrip_calls) == 2

@@ -2095,3 +2095,693 @@ def test_v03_album_search_video_seek_and_darkroom_place_edit(
 
         context.close()
         browser.close()
+
+
+# ------------------------------------------------------- v0.4 独立视频裁剪与统一落地
+
+
+def _trim_library(
+    library: LibraryManifest,
+    tmp_path: Path,
+    name: str,
+    *,
+    include_live: bool = False,
+    extra_static: bool = False,
+) -> tuple[Any, Path, Path]:
+    """带独立视频的临时图库；注入离线 FakeVideoBackend，零真实 ffmpeg（P0）。"""
+    from test_video import FakeVideoBackend
+
+    folder = tmp_path / name
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1001.JPG").write_bytes(frame)
+    if extra_static:
+        (folder / "IMG_1002.JPG").write_bytes(frame)
+    if include_live:
+        (folder / "IMG_2001.JPG").write_bytes(frame)
+        (folder / "IMG_2001.MOV").write_bytes(b"live-companion-mov")
+    video_path = folder / "clip.MOV"
+    video_path.write_bytes(b"v" * 5000)
+    backend = FakeVideoBackend(available=True)
+    db = tmp_path / f"{name}.sqlite"
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+    app = create_app(db, tmp_path / f"{name}-thumbs", video_backend=backend, calibrate=False)
+    return app, folder, video_path
+
+
+def test_video_trim_darkroom_shortcuts_lock_input_loop_and_reload(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    """暗房独立视频裁剪条、I/O 打标（含已锁视频）、输入框豁免、区间循环与刷新恢复。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, _, video_path = _trim_library(
+        library, tmp_path, "trim-darkroom", include_live=True
+    )
+    trim_calls: list[tuple[str, str, Any]] = []
+    filmstrip_requests: list[str] = []
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        session = client.get("/api/session").json()
+        items = [ph for g in session["groups"] for ph in g["photos"]]
+        by_name = {Path(str(ph["path"])).name: ph for ph in items}
+        static_id = int(by_name["IMG_1001.JPG"]["id"])
+        live_id = int(by_name["IMG_2001.JPG"]["id"])
+        video_id = int(by_name["clip.MOV"]["id"])
+        assert by_name["IMG_2001.JPG"]["has_live"] is True
+        assert video_path.stat().st_size == 5000
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1100, "height": 700})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "/filmstrip" in req.url:
+                filmstrip_requests.append(req.url)
+            if "/trim" in req.url:
+                payload = None
+                if req.post_data:
+                    payload = json.loads(req.post_data)
+                trim_calls.append((req.method, req.url, payload))
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        page.locator("#grid-view").wait_for()
+        page.evaluate("state.compareLayoutPref = 1")
+
+        # 静态照片：不显示裁剪条；按 I 仍切换详情抽屉
+        expect(page.locator(f'#timeline .photo[data-photo="{static_id}"]')).to_be_visible()
+        page.locator(f'#timeline .photo[data-photo="{static_id}"] .photo-open').click()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+        expect(page.locator("#wb-trim-bar")).to_be_hidden()
+        page.keyboard.press("i")
+        expect(page.locator("#wb-info-panel")).to_be_visible()
+        page.keyboard.press("i")
+        expect(page.locator("#wb-info-panel")).to_be_hidden()
+
+        # Live Photo：不显示裁剪条
+        page.locator("#view-grid").click()
+        expect(page.locator(f'#timeline .photo[data-photo="{live_id}"]')).to_be_visible()
+        page.locator(f'#timeline .photo[data-photo="{live_id}"] .photo-open').click()
+        expect(page.locator("#wb-img-b")).to_be_visible()
+        expect(page.locator("#wb-trim-bar")).to_be_hidden()
+
+        # 独立视频：显示裁剪条与关键帧提示，且允许对已锁定视频裁剪
+        page.locator("#view-grid").click()
+        expect(page.locator(f'#timeline .photo[data-photo="{video_id}"]')).to_be_visible()
+        page.locator(f'#timeline .photo[data-photo="{video_id}"] .photo-open').click()
+        wb_video = page.locator("#wb-video")
+        expect(wb_video).to_be_visible()
+        assert wb_video.get_attribute("controls") is None
+        expect(page.locator("#wb-trim-bar")).to_be_visible()
+        expect(page.locator("#wb-trim-meta")).to_be_hidden()
+        expect(page.locator("#wb-filmstrip-img")).to_be_visible()
+        assert any(f"/thumbs/{video_id}/filmstrip" in url for url in filmstrip_requests)
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-img').naturalWidth"
+        ) > 0
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-track').classList.contains('is-loading-filmstrip')"
+        ) is False
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-track').style.getPropertyValue('--filmstrip-poster')"
+        ) == ""
+        with page.expect_response(lambda r: r.url.endswith("/api/marks") and r.ok):
+            page.locator("#wb-lock").click()
+        expect(page.locator("#wb-photo-state")).to_have_text("已保护")
+        expect(page.locator("#wb-trim-bar")).to_be_visible()
+
+        # 输入框聚焦时按 I / O 不得发出裁剪请求
+        page.locator("#wb-info-toggle").click()
+        expect(page.locator("#wb-info-panel")).to_be_visible()
+        page.locator("#wb-place-edit-btn").click()
+        place_input = page.locator("#wb-place-input")
+        expect(place_input).to_be_visible()
+        place_input.press("i")
+        place_input.press("o")
+        page.wait_for_timeout(150)
+        assert trim_calls == []
+        place_input.press("Escape")
+        page.locator("#wb-info-toggle").click()
+        expect(page.locator("#wb-info-panel")).to_be_hidden()
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+
+        # 用可控 currentTime / paused 模拟播放位置
+        page.evaluate("""() => {
+          const v = document.getElementById('wb-video');
+          window.__trimTime = 2.4;
+          window.__videoPaused = true;
+          Object.defineProperty(v, 'currentTime', {
+            configurable: true,
+            get() { return window.__trimTime; },
+            set(value) { window.__trimTime = Number(value) || 0; },
+          });
+          Object.defineProperty(v, 'paused', {
+            configurable: true,
+            get() { return window.__videoPaused; },
+          });
+        }""")
+
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "PUT" and r.ok
+        ) as put_in:
+            page.keyboard.press("i")
+        put_in_body = put_in.value.json()
+        assert put_in_body["start_ms"] == 2400
+        assert put_in_body["end_ms"] == 12500
+        assert trim_calls[-1] == (
+            "PUT", f"http://localhost/api/photos/{video_id}/trim",
+            {"start_ms": 2400, "end_ms": 12500},
+        )
+        expect(page.locator("#wb-trim-meta")).to_be_visible()
+        expect(page.locator("#wb-trim-hint")).to_contain_text(
+            "无损流拷贝起点将吸附最近关键帧（约 0.5–2 秒误差）"
+        )
+        expect(page.locator("#wb-trim-window")).to_be_visible()
+        expect(page.locator("#wb-trim-mask-left")).to_be_visible()
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:02.4")
+
+        page.evaluate("window.__trimTime = 8.0")
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "PUT" and r.ok
+        ) as put_out:
+            page.keyboard.press("o")
+        put_out_body = put_out.value.json()
+        assert put_out_body["start_ms"] == 2400
+        assert put_out_body["end_ms"] == 8000
+        assert trim_calls[-1] == (
+            "PUT", f"http://localhost/api/photos/{video_id}/trim",
+            {"start_ms": 2400, "end_ms": 8000},
+        )
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:02.4")
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:08.0")
+        expect(page.locator("#wb-trim-saved")).to_contain_text("预计释放")
+        expect(page.locator("#wb-trim-mask-right")).to_be_visible()
+
+        # 暂停状态下停在区间外不强制拉回；正常播放越过 end_ms 自动回跳 start_ms
+        page.evaluate("window.__videoPaused = true; window.__trimTime = 8.2")
+        page.evaluate(
+            "document.getElementById('wb-video').dispatchEvent(new Event('timeupdate'))"
+        )
+        assert abs(float(page.evaluate("window.__trimTime")) - 8.2) < 0.001
+        page.evaluate("window.__videoPaused = false; window.__trimTime = 8.2")
+        page.evaluate(
+            "document.getElementById('wb-video').dispatchEvent(new Event('timeupdate'))"
+        )
+        assert abs(float(page.evaluate("window.__trimTime")) - 2.4) < 0.001
+        page.evaluate("window.__videoPaused = true")
+
+        # 刷新后从 /api/session 恢复裁剪标记与界面
+        page.reload()
+        page.locator("#workbench").wait_for()
+        page.locator("#view-grid").click()
+        expect(page.locator("#grid-view")).to_be_visible()
+        page.evaluate("state.compareLayoutPref = 1")
+        expect(page.locator(f'#timeline .photo[data-photo="{video_id}"]')).to_be_visible()
+        page.locator(f'#timeline .photo[data-photo="{video_id}"] .photo-open').click()
+        expect(page.locator("#wb-video")).to_be_visible()
+        expect(page.locator("#wb-trim-bar")).to_be_visible()
+        expect(page.locator("#wb-trim-meta")).to_be_visible()
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:02.4")
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:08.0")
+        session_after = page.evaluate("fetch('/api/session').then(r => r.json())")
+        video_after = next(
+            ph for g in session_after["groups"] for ph in g["photos"]
+            if ph["id"] == video_id
+        )
+        assert video_after["trim"] == {"start_ms": 2400, "end_ms": 8000}
+        assert "lock" in video_after["marks"]
+
+        # 清除裁剪调用 DELETE 并恢复未设置状态
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "DELETE" and r.ok
+        ):
+            page.locator("#wb-trim-clear").click()
+        expect(page.locator("#wb-trim-meta")).to_be_hidden()
+        expect(page.locator("#wb-trim-window")).to_be_hidden()
+        session_cleared = page.evaluate("fetch('/api/session').then(r => r.json())")
+        cleared = next(
+            ph for g in session_cleared["groups"] for ph in g["photos"]
+            if ph["id"] == video_id
+        )
+        assert cleared["trim"] is None
+
+        context.close()
+        browser.close()
+
+
+def test_video_trim_overview_shows_pending_trims_and_badge(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    """总览页展示待裁剪视频数量与估算裁剪释放空间，并在无待删时露出待删/裁剪入口。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, _, _ = _trim_library(library, tmp_path, "trim-overview")
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        session = client.get("/api/session").json()
+        items = [ph for g in session["groups"] for ph in g["photos"]]
+        video_id = next(ph["id"] for ph in items if ph["media_kind"] == "video")
+        put = client.put(
+            f"/api/photos/{video_id}/trim", json={"start_ms": 2000, "end_ms": 8000}
+        )
+        assert put.status_code == 200
+        estimated = int(put.json()["estimated_saved_bytes"])
+        assert estimated > 0
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/overview")
+        page.locator("#ov-body").wait_for()
+
+        expect(page.locator("#ov-releasable-sub")).to_contain_text("待裁剪视频 1 条")
+        formatted = page.evaluate("(bytes) => formatBytes(bytes)", estimated)
+        expect(page.locator("#ov-releasable-sub")).to_contain_text(formatted)
+        expect(page.locator("#ov-releasable-bytes")).to_have_text(formatted)
+        slim_width = page.evaluate("document.getElementById('ov-slim-trim').style.width")
+        assert slim_width and not slim_width.startswith("0%")
+        expect(page.locator("#ov-open-trash")).to_be_visible()
+        expect(page.locator("#ov-go-trash")).to_be_visible()
+        expect(page.locator("#trash-badge")).to_have_text("1")
+
+        context.close()
+        browser.close()
+
+
+def test_video_trim_trash_and_purge_modal_unified_apply(
+    library: LibraryManifest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """待删页与确认弹窗统一列出待淘汰与待裁剪视频，一次 purge 统一落地并刷新视图。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from cull import video
+    from test_video import FakeVideoBackend
+
+    # 注入离线 FakeVideoBackend 并记录 trim_copy，确保零真实 ffmpeg 子进程（P0）
+    def _no_ffmpeg(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("浏览器 E2E 不得调用真实 ffmpeg")
+
+    monkeypatch.setattr(video.FfmpegVideoBackend, "trim_copy", _no_ffmpeg)
+    app, folder, video_path = _trim_library(
+        library, tmp_path, "trim-unified", extra_static=True
+    )
+    trim_calls: list[tuple[str, int, int]] = []
+    real_trim_copy = FakeVideoBackend.trim_copy
+
+    def _recording_trim_copy(
+        self: FakeVideoBackend, source: Path, dest: Path, *, start_ms: int, end_ms: int
+    ) -> video.TrimCopyResult:
+        trim_calls.append((source.name, start_ms, end_ms))
+        return real_trim_copy(self, source, dest, start_ms=start_ms, end_ms=end_ms)
+
+    monkeypatch.setattr(FakeVideoBackend, "trim_copy", _recording_trim_copy)
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        session = client.get("/api/session").json()
+        items = [ph for g in session["groups"] for ph in g["photos"]]
+        by_name = {Path(str(ph["path"])).name: ph for ph in items}
+        drop_id = int(by_name["IMG_1001.JPG"]["id"])
+        video_id = int(by_name["clip.MOV"]["id"])
+        drop_path = Path(str(by_name["IMG_1001.JPG"]["path"]))
+        assert client.post(
+            "/api/decisions", json={"photo_id": drop_id, "action": "drop"}
+        ).status_code == 200
+        put = client.put(
+            f"/api/photos/{video_id}/trim", json={"start_ms": 2000, "end_ms": 8000}
+        )
+        assert put.status_code == 200
+        estimated = int(put.json()["estimated_saved_bytes"])
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/trash")
+        page.locator("#trash-view").wait_for()
+
+        expect(page.locator("#wrapup-count")).to_have_text("1")
+        expect(page.locator("#wrapup-trim-section")).to_be_visible()
+        expect(page.locator("#wrapup-trim-list .wrapup-trim-item")).to_have_count(1)
+        trim_item = page.locator("#wrapup-trim-list .wrapup-trim-item").first
+        expect(trim_item).to_contain_text("clip.MOV")
+        expect(trim_item).to_contain_text("0:02.0")
+        expect(trim_item).to_contain_text("0:08.0")
+        expect(page.locator("#wrapup-trim-summary")).to_contain_text("预计释放")
+        expect(trim_item).to_contain_text(
+            page.evaluate("(bytes) => formatBytes(bytes)", estimated)
+        )
+        expect(page.locator("#wrapup-purge")).to_be_enabled()
+        expect(page.locator("#wrapup-purge")).to_contain_text("裁剪")
+
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/quarantine/preview") and r.ok
+        ):
+            page.locator("#wrapup-purge").click()
+        expect(page.locator("#purge-modal")).to_be_visible()
+        expect(page.locator("#purge-modal-summary")).to_contain_text("1 张")
+        expect(page.locator("#purge-modal-summary")).to_contain_text("1 条待裁剪视频")
+        expect(page.locator("#purge-modal-list .purge-modal-item")).to_have_count(2)
+        modal_list = page.locator("#purge-modal-list")
+        expect(modal_list).to_contain_text("IMG_1001.JPG")
+        expect(modal_list).to_contain_text("clip.MOV")
+        expect(modal_list).to_contain_text("待淘汰")
+        expect(modal_list).to_contain_text("待裁剪视频")
+        expect(page.locator("#purge-modal-trim-note")).to_be_visible()
+        expect(page.locator("#purge-modal-trim-note")).to_contain_text("关键帧")
+        expect(page.locator("#purge-modal-trim-note")).to_contain_text("_cull_trash")
+        expect(page.locator("#purge-modal-trim-note")).to_contain_text("*_trim")
+        expect(page.locator("#purge-modal-confirm")).to_be_enabled()
+
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/quarantine/purge") and r.ok
+        ) as purge_resp:
+            page.locator("#purge-modal-confirm").click()
+        purge = purge_resp.value.json()["purge"]
+        assert len(purge["trim_applied"]) == 1
+        assert purge["trim_skipped"] == []
+        assert trim_calls == [("clip.MOV", 2000, 8000)]
+        expect(page.locator("#purge-modal")).to_be_hidden()
+        expect(page.locator("#wrapup-count")).to_have_text("0")
+        expect(page.locator("#wrapup-trim-section")).to_be_hidden()
+        expect(page.locator("#status")).to_contain_text("完成 1 条无损视频裁剪")
+        expect(page.locator("#quarantine-batches .quarantine-batch")).to_have_count(1)
+        assert not drop_path.exists()
+        assert not video_path.exists()
+        assert (folder / "clip_trim.MOV").is_file()
+
+        context.close()
+        browser.close()
+
+
+def test_video_filmstrip_free_scrub_and_handle_drag_trim(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    """胶片时间轴：自由拖动播放头不改裁剪；拖动 </> 手柄松手保存；拖回全长自动清除。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, _, _ = _trim_library(library, tmp_path, "trim-filmstrip")
+    trim_calls: list[tuple[str, str, Any]] = []
+    filmstrip_requests: list[str] = []
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        session = client.get("/api/session").json()
+        items = [ph for g in session["groups"] for ph in g["photos"]]
+        video_id = next(ph["id"] for ph in items if ph["media_kind"] == "video")
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1100, "height": 700})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "/filmstrip" in req.url:
+                filmstrip_requests.append(req.url)
+            if "/trim" in req.url:
+                payload = json.loads(req.post_data) if req.post_data else None
+                trim_calls.append((req.method, req.url, payload))
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        page.locator("#grid-view").wait_for()
+        page.evaluate("state.compareLayoutPref = 1")
+        expect(page.locator(f'#timeline .photo[data-photo="{video_id}"]')).to_be_visible()
+        page.locator(f'#timeline .photo[data-photo="{video_id}"] .photo-open').click()
+
+        wb_video = page.locator("#wb-video")
+        expect(wb_video).to_be_visible()
+        assert wb_video.get_attribute("controls") is None
+        expect(page.locator("#wb-trim-bar")).to_be_visible()
+        expect(page.locator("#wb-trim-meta")).to_be_hidden()
+        expect(page.locator("#wb-filmstrip-img")).to_be_visible()
+        assert any(f"/thumbs/{video_id}/filmstrip" in url for url in filmstrip_requests)
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-img').naturalWidth"
+        ) > 0
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-track').classList.contains('is-loading-filmstrip')"
+        ) is False
+        assert page.evaluate(
+            "document.getElementById('wb-filmstrip-track').style.getPropertyValue('--filmstrip-poster')"
+        ) == ""
+
+        page.evaluate("""() => {
+          const v = document.getElementById('wb-video');
+          window.__trimTime = 0;
+          window.__videoPaused = true;
+          Object.defineProperty(v, 'currentTime', {
+            configurable: true,
+            get() { return window.__trimTime; },
+            set(value) { window.__trimTime = Number(value) || 0; },
+          });
+          Object.defineProperty(v, 'paused', {
+            configurable: true,
+            get() { return window.__videoPaused; },
+          });
+        }""")
+
+        track = page.locator("#wb-filmstrip-track")
+        box = track.bounding_box()
+        assert box is not None
+        mid_y = box["y"] + box["height"] / 2
+
+        # 1) 自由点击轨道中部与拖动播放头：只改 currentTime，不发 /trim
+        page.mouse.click(box["x"] + box["width"] * 0.5, mid_y)
+        assert abs(float(page.evaluate("window.__trimTime")) - 6.25) < 0.25
+        assert trim_calls == []
+        assert page.evaluate("state.scrubberDragging") is False
+
+        playhead = page.locator("#wb-scrubber-playhead")
+        pbox = playhead.bounding_box()
+        assert pbox is not None
+        page.mouse.move(pbox["x"] + pbox["width"] / 2, mid_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.2, mid_y, steps=4)
+        page.mouse.up()
+        assert abs(float(page.evaluate("window.__trimTime")) - 2.5) < 0.25
+        assert trim_calls == []
+        expect(page.locator("#wb-trim-meta")).to_be_hidden()
+
+        # 2) 拖动左侧 < 手柄松手自动 PUT，显现裁剪信息与压暗遮罩
+        start_handle = page.locator("#wb-trim-handle-start")
+        sbox = start_handle.bounding_box()
+        assert sbox is not None
+        page.mouse.move(sbox["x"] + sbox["width"] / 2, mid_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.25, mid_y, steps=5)
+        expect(page.locator("#wb-trim-meta")).to_be_visible()
+        assert page.evaluate("state.trimHandleDragging") is True
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "PUT" and r.ok
+        ) as start_resp:
+            page.mouse.up()
+        start_body = start_resp.value.json()
+        assert 2700 <= start_body["start_ms"] <= 3600
+        assert start_body["end_ms"] == 12500
+        assert trim_calls[-1][0] == "PUT"
+        assert trim_calls[-1][2] == {
+            "start_ms": start_body["start_ms"], "end_ms": start_body["end_ms"],
+        }
+        assert page.evaluate("state.trimHandleDragging") is False
+        expect(page.locator("#wb-trim-window")).to_be_visible()
+        expect(page.locator("#wb-trim-mask-left")).to_be_visible()
+        expect(page.locator("#wb-trim-range-label")).to_contain_text("0:12.5")
+
+        # 3) 拖动右侧 > 手柄到 75%，实时预览并松手 PUT
+        end_handle = page.locator("#wb-trim-handle-end")
+        ebox = end_handle.bounding_box()
+        assert ebox is not None
+        page.mouse.move(ebox["x"] + ebox["width"] / 2, mid_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.75, mid_y, steps=5)
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "PUT" and r.ok
+        ) as end_resp:
+            page.mouse.up()
+        end_body = end_resp.value.json()
+        assert end_body["start_ms"] == start_body["start_ms"]
+        assert 8700 <= end_body["end_ms"] <= 10000
+        expect(page.locator("#wb-trim-meta")).to_be_visible()
+        expect(page.locator("#wb-trim-mask-left")).to_be_visible()
+        expect(page.locator("#wb-trim-mask-right")).to_be_visible()
+        expect(page.locator("#wb-trim-window")).to_be_visible()
+        expect(page.locator("#wb-trim-hint")).to_contain_text(
+            "无损流拷贝起点将吸附最近关键帧（约 0.5–2 秒误差）"
+        )
+        expect(page.locator("#wb-trim-saved")).to_contain_text("预计释放")
+
+        # 4) 已设裁剪时，暂停拖动播放头到左右压暗区自由查看且不弹回、不触发 PUT
+        before_scrub_calls = len(trim_calls)
+        page.mouse.click(box["x"] + box["width"] * 0.9, mid_y)
+        assert abs(float(page.evaluate("window.__trimTime")) - 11.25) < 0.3
+        page.mouse.click(box["x"] + box["width"] * 0.05, mid_y)
+        assert abs(float(page.evaluate("window.__trimTime")) - 0.625) < 0.3
+        time_before = float(page.evaluate("window.__trimTime"))
+        page.evaluate(
+            "document.getElementById('wb-video').dispatchEvent(new Event('timeupdate'))"
+        )
+        assert abs(float(page.evaluate("window.__trimTime")) - time_before) < 0.001
+        assert len(trim_calls) == before_scrub_calls
+
+        # 5) 正常播放越过 end_ms 自动回跳 start_ms
+        page.evaluate("""() => {
+          window.__videoPaused = false;
+          window.__trimTime = 9.8;
+          document.getElementById('wb-video').dispatchEvent(new Event('timeupdate'));
+        }""")
+        assert abs(
+            float(page.evaluate("window.__trimTime")) - end_body["start_ms"] / 1000
+        ) < 0.001
+        page.evaluate("window.__videoPaused = true")
+
+        # 6) 拖回全长：原已有裁剪则自动 DELETE 清除
+        sbox = start_handle.bounding_box()
+        assert sbox is not None
+        page.mouse.move(sbox["x"] + sbox["width"] / 2, mid_y)
+        page.mouse.down()
+        page.mouse.move(box["x"], mid_y, steps=5)
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "PUT" and r.ok
+        ):
+            page.mouse.up()
+        ebox = end_handle.bounding_box()
+        assert ebox is not None
+        page.mouse.move(ebox["x"] + ebox["width"] / 2, mid_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"], mid_y, steps=5)
+        with page.expect_response(
+            lambda r: r.url.endswith(f"/api/photos/{video_id}/trim")
+            and r.request.method == "DELETE" and r.ok
+        ):
+            page.mouse.up()
+        expect(page.locator("#wb-trim-meta")).to_be_hidden()
+        expect(page.locator("#wb-trim-window")).to_be_hidden()
+        assert trim_calls[-1][0] == "DELETE"
+
+        context.close()
+        browser.close()
+
+
+def test_darkroom_adjacent_independent_videos_prefetch_next_filmstrip(
+    tmp_path: Path,
+) -> None:
+    """暗房进入/切换独立视频后，空闲时自动去重预取相邻视频胶片条且无脚本错误。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    from test_video import FakeVideoBackend
+
+    folder = tmp_path / "filmstrip-prefetch"
+    folder.mkdir()
+    for name in ("clip1.MOV", "clip2.MOV", "clip3.MOV"):
+        (folder / name).write_bytes(b"v" * 4096)
+    backend = FakeVideoBackend(available=True)
+    db = tmp_path / "filmstrip-prefetch.sqlite"
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+    app = create_app(db, tmp_path / "filmstrip-prefetch-thumbs", video_backend=backend,
+                     calibrate=False)
+    filmstrip_requests: list[str] = []
+    errors: list[str] = []
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        session = client.get("/api/session").json()
+        video_ids = [
+            int(ph["id"])
+            for group_entry in session["groups"]
+            for ph in group_entry["photos"]
+            if ph["media_kind"] == "video"
+        ]
+        assert len(video_ids) == 3
+
+        browser = p.chromium.launch(channel="msedge")
+        context = browser.new_context(viewport={"width": 1100, "height": 700})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            if "/filmstrip" in req.url:
+                filmstrip_requests.append(req.url)
+            resp = client.request(
+                req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+            )
+            route.fulfill(
+                status=resp.status_code, headers=dict(resp.headers), body=resp.content,
+            )
+
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on(
+            "console",
+            lambda message: errors.append(message.text) if message.type == "error" else None,
+        )
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/review")
+        page.wait_for_function("state.session !== null")
+        page.locator("#workbench").wait_for()
+        page.evaluate("""() => {
+          state.compareLayoutPref = 1;
+          const first = reviewGroups()[0];
+          state.focus = { groupId: first.id, index: 0 };
+          renderWorkbench();
+        }""")
+        expect(page.locator("#wb-video")).to_be_visible()
+        current_id = int(page.locator("#wb-video").get_attribute("data-photo"))
+        assert current_id == video_ids[0]
+        next_id = video_ids[1]
+
+        for _ in range(60):
+            if any(f"/thumbs/{next_id}/filmstrip" in url for url in filmstrip_requests):
+                break
+            page.wait_for_timeout(50)
+        assert any(f"/thumbs/{next_id}/filmstrip" in url for url in filmstrip_requests), (
+            filmstrip_requests
+        )
+        page.wait_for_timeout(120)
+        assert sum(
+            1 for url in filmstrip_requests if f"/thumbs/{next_id}/filmstrip" in url
+        ) == 1
+        assert page.evaluate("filmstripInflight.size") <= 2
+        assert errors == [], errors
+
+        context.close()
+        browser.close()

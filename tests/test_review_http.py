@@ -1480,3 +1480,257 @@ def test_semantic_search_place_and_index_routes_and_cli(
     idx_payload = json_payload(idx_cli)
     assert idx_payload["command"] == "index-search"
     assert idx_payload["data"]["semantic"]["available"] is False
+
+
+# ------------------------------------------------------- v0.4 独立视频裁剪 HTTP 契约
+
+_VIDEO_DURATION_MS = 12_500
+
+
+def _video_trim_client(
+    library: LibraryManifest, tmp_path: Path
+) -> tuple[TestClient, int, int, int, Path]:
+    """带独立视频、静态照片与 Live Photo 的图库；注入离线 FakeVideoBackend。"""
+    from test_video import FakeVideoBackend
+
+    folder = tmp_path / "video-trim"
+    folder.mkdir()
+    frame = library.by_group("scene-01")[0].path.read_bytes()
+    (folder / "IMG_1001.JPG").write_bytes(frame)
+    (folder / "IMG_2001.JPG").write_bytes(frame)
+    (folder / "IMG_2001.MOV").write_bytes(_LIVE_BYTES)
+    video_path = folder / "clip.MOV"
+    video_path.write_bytes(b"v" * 1000)
+
+    backend = FakeVideoBackend(available=True)
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+
+    client = TestClient(create_app(db, tmp_path / "thumbs", video_backend=backend))
+    items = [p for g in _session(client)["groups"] for p in g["photos"]]
+    by_name = {Path(str(p["path"])).name: p for p in items}
+    video_id = int(by_name["clip.MOV"]["id"])
+    static_id = int(by_name["IMG_1001.JPG"]["id"])
+    live_id = int(by_name["IMG_2001.JPG"]["id"])
+    assert by_name["IMG_2001.JPG"]["has_live"] is True
+    return client, video_id, static_id, live_id, video_path
+
+
+def test_video_trim_put_sets_updates_and_session_exposes_trim(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    tc, video_id, _, _, video_path = _video_trim_client(library, tmp_path)
+    size = video_path.stat().st_size
+    expected_first = round(size * (1 - (8_000 - 2_000) / _VIDEO_DURATION_MS))
+
+    response = tc.put(
+        f"/api/photos/{video_id}/trim", json={"start_ms": 2_000, "end_ms": 8_000}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {
+        "photo_id",
+        "start_ms",
+        "end_ms",
+        "updated_at",
+        "estimated_saved_bytes",
+    }
+    assert body["photo_id"] == video_id
+    assert body["start_ms"] == 2_000
+    assert body["end_ms"] == 8_000
+    assert isinstance(body["updated_at"], str) and body["updated_at"]
+    assert body["estimated_saved_bytes"] == expected_first > 0
+
+    updated = tc.put(
+        f"/api/photos/{video_id}/trim", json={"start_ms": 1_000, "end_ms": 6_500}
+    )
+    assert updated.status_code == 200
+    updated_body = updated.json()
+    assert updated_body["start_ms"] == 1_000
+    assert updated_body["end_ms"] == 6_500
+    assert updated_body["estimated_saved_bytes"] == round(
+        size * (1 - (6_500 - 1_000) / _VIDEO_DURATION_MS)
+    )
+
+    items = [p for g in _session(tc)["groups"] for p in g["photos"]]
+    item = next(p for p in items if p["id"] == video_id)
+    assert item["trim"] == {"start_ms": 1_000, "end_ms": 6_500}
+
+
+def test_video_trim_delete_is_idempotent(library: LibraryManifest, tmp_path: Path) -> None:
+    tc, video_id, _, _, _ = _video_trim_client(library, tmp_path)
+
+    first = tc.delete(f"/api/photos/{video_id}/trim")
+    assert first.status_code == 200
+    assert first.json() == {"photo_id": video_id, "cleared": True}
+
+    assert (
+        tc.put(
+            f"/api/photos/{video_id}/trim", json={"start_ms": 2_000, "end_ms": 8_000}
+        ).status_code
+        == 200
+    )
+    cleared = tc.delete(f"/api/photos/{video_id}/trim")
+    assert cleared.status_code == 200
+    assert cleared.json() == {"photo_id": video_id, "cleared": True}
+
+    items = [p for g in _session(tc)["groups"] for p in g["photos"]]
+    assert next(p for p in items if p["id"] == video_id)["trim"] is None
+
+    again = tc.delete(f"/api/photos/{video_id}/trim")
+    assert again.status_code == 200
+    assert again.json() == {"photo_id": video_id, "cleared": True}
+
+    unknown = tc.delete("/api/photos/99999/trim")
+    assert unknown.status_code == 200
+    assert unknown.json() == {"photo_id": 99999, "cleared": True}
+
+
+def test_video_trim_rejects_unknown_non_video_and_invalid_ranges(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    tc, video_id, static_id, live_id, _ = _video_trim_client(library, tmp_path)
+    valid = {"start_ms": 2_000, "end_ms": 8_000}
+
+    assert tc.put("/api/photos/99999/trim", json=valid).status_code == 404
+    assert tc.put(f"/api/photos/{static_id}/trim", json=valid).status_code == 400
+    assert tc.put(f"/api/photos/{live_id}/trim", json=valid).status_code == 400
+
+    invalid_ranges = (
+        {"start_ms": -1, "end_ms": 5_000},
+        {"start_ms": 5_000, "end_ms": 5_000},
+        {"start_ms": 6_000, "end_ms": 5_000},
+        {"start_ms": 0, "end_ms": _VIDEO_DURATION_MS + 1},
+        {"start_ms": 0, "end_ms": _VIDEO_DURATION_MS},
+    )
+    for payload in invalid_ranges:
+        response = tc.put(f"/api/photos/{video_id}/trim", json=payload)
+        assert response.status_code == 400, f"非法区间未被拒绝：{payload}"
+
+    extra = tc.put(
+        f"/api/photos/{video_id}/trim",
+        json={"start_ms": 2_000, "end_ms": 8_000, "extra": 1},
+    )
+    assert extra.status_code == 422
+
+
+def test_video_trim_rejects_quarantined_video(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    tc, video_id, _, _, _ = _video_trim_client(library, tmp_path)
+    assert (
+        tc.post(
+            "/api/decisions", json={"photo_id": video_id, "action": "drop"}
+        ).status_code
+        == 200
+    )
+    assert tc.post("/api/quarantine/purge", json={"confirm": True}).status_code == 200
+
+    response = tc.put(
+        f"/api/photos/{video_id}/trim", json={"start_ms": 2_000, "end_ms": 8_000}
+    )
+    assert response.status_code == 400
+
+
+def test_locked_video_allows_video_trim(library: LibraryManifest, tmp_path: Path) -> None:
+    tc, video_id, _, _, _ = _video_trim_client(library, tmp_path)
+    lock = tc.post("/api/marks", json={"photo_id": video_id, "kind": "lock"})
+    assert lock.status_code == 200
+
+    response = tc.put(
+        f"/api/photos/{video_id}/trim", json={"start_ms": 2_000, "end_ms": 8_000}
+    )
+    assert response.status_code == 200
+    preview = tc.get("/api/quarantine/preview").json()["preview"]
+    assert [item["photo_id"] for item in preview["trim_candidates"]] == [video_id]
+    assert preview["trim_candidates"][0]["locked"] is True
+
+
+def test_video_trim_flows_through_session_overview_preview_and_purge(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    tc, video_id, _, _, _ = _video_trim_client(library, tmp_path)
+
+    put = tc.put(
+        f"/api/photos/{video_id}/trim", json={"start_ms": 2_000, "end_ms": 8_000}
+    )
+    assert put.status_code == 200
+    estimated = int(put.json()["estimated_saved_bytes"])
+    assert estimated > 0
+
+    overview = tc.get("/api/overview").json()["core"]
+    assert overview["photos"]["pending_trims"] == 1
+    assert overview["bytes"]["trim_releasable"] == estimated
+    assert overview["bytes"]["releasable"] == estimated
+
+    preview = tc.get("/api/quarantine/preview").json()["preview"]
+    assert len(preview["trim_candidates"]) == 1
+    candidate = preview["trim_candidates"][0]
+    assert candidate["photo_id"] == video_id
+    assert candidate["start_ms"] == 2_000
+    assert candidate["end_ms"] == 8_000
+    assert preview["estimated_trim_saved_bytes"] == estimated
+    assert preview["trim_skipped"] == []
+
+    purged = tc.post("/api/quarantine/purge", json={"confirm": True})
+    assert purged.status_code == 200
+    report = purged.json()["purge"]
+    assert len(report["trim_applied"]) == 1
+    applied = report["trim_applied"][0]
+    assert applied["photo_id"] == video_id
+    derived_id = int(applied["derived_photo_id"])
+    assert derived_id != video_id
+    assert Path(str(applied["derived_path"])).name == "clip_trim.MOV"
+    assert Path(str(applied["derived_path"])).is_file()
+    assert report["trim_skipped"] == []
+
+    after_overview = tc.get("/api/overview").json()["core"]
+    assert after_overview["photos"]["pending_trims"] == 0
+    assert after_overview["bytes"]["trim_releasable"] == 0
+    assert after_overview["photos"]["quarantined"] == 1
+
+    after_session = _session(tc)
+    assert after_session["scan"]["quarantined"] == 1
+    visible = [p for g in after_session["groups"] for p in g["photos"]]
+    assert all(p["id"] != video_id for p in visible)
+    assert all(p["trim"] is None for p in visible)
+
+
+def test_filmstrip_route_serves_video_jpeg_and_rejects_non_videos(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    tc, video_id, static_id, live_id, _ = _video_trim_client(library, tmp_path)
+
+    response = tc.get(f"/thumbs/{video_id}/filmstrip")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert "max-age=86400" in response.headers["cache-control"]
+    assert response.content.startswith(b"\xff\xd8")
+
+    assert tc.get(f"/thumbs/{static_id}/filmstrip").status_code == 404
+    assert tc.get(f"/thumbs/{live_id}/filmstrip").status_code == 404
+    assert tc.get("/thumbs/99999/filmstrip").status_code == 404
+
+
+def test_filmstrip_route_returns_404_when_video_backend_unavailable(
+    library: LibraryManifest, tmp_path: Path
+) -> None:
+    from test_video import FakeVideoBackend
+
+    folder = tmp_path / "filmstrip-unavail"
+    folder.mkdir()
+    (folder / "clip.MOV").write_bytes(b"v" * 1000)
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db, video_backend=FakeVideoBackend(available=True))
+    group.rebuild(db, window_s=10)
+
+    app = create_app(
+        db,
+        tmp_path / "thumbs",
+        video_backend=FakeVideoBackend(available=False),
+    )
+    with TestClient(app) as tc:
+        items = [p for g in _session(tc)["groups"] for p in g["photos"]]
+        video_id = next(int(p["id"]) for p in items if p["media_kind"] == "video")
+        assert tc.get(f"/thumbs/{video_id}/filmstrip").status_code == 404

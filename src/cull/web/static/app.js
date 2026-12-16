@@ -184,6 +184,19 @@ function formatSeekOffset(ms) {
   return `@${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function formatTrimClock(ms) {
+  const total = Math.max(0, Math.round(Number(ms) || 0));
+  const totalSec = Math.floor(total / 1000);
+  const tenths = Math.floor((total % 1000) / 100);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const base = h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
+  return `${base}.${tenths}`;
+}
+
 function videoExtLabel(path) {
   const name = shortName(path || "");
   const dot = name.lastIndexOf(".");
@@ -269,6 +282,12 @@ const state = {
   searchResult: null,
   searchBusy: false,
   pendingSeekMs: null,
+  trimSavedById: {},
+  trimPreview: null,
+  scrubberDragging: false,
+  trimHandleDragging: false,
+  trimHandleKind: null,
+  trimDragRange: null,
   mediaMuted: loadMediaMuted(),
   gridVideoPreview: loadGridVideoPreviewMode(),
   compatAbort: null,
@@ -325,6 +344,175 @@ function hydrateThumbs(root) {
   for (const image of root.querySelectorAll("img[data-thumb]")) {
     if (!image.getAttribute("src")) image.src = image.dataset.thumb;
   }
+}
+
+// 胶片条低并发预取：暗房相邻视频优先插队，相册视口与首屏少量视频空闲预热。
+const FILMSTRIP_PREFETCH_CONCURRENCY = 2;
+const filmstripPrefetched = new Set();
+const filmstripInflight = new Set();
+const filmstripQueue = [];
+const filmstripQueued = new Set();
+
+function pumpFilmstripPrefetch() {
+  while (
+    filmstripInflight.size < FILMSTRIP_PREFETCH_CONCURRENCY
+    && filmstripQueue.length > 0
+  ) {
+    const photoId = filmstripQueue.shift();
+    filmstripQueued.delete(photoId);
+    if (filmstripPrefetched.has(photoId) || filmstripInflight.has(photoId)) continue;
+    filmstripInflight.add(photoId);
+    const img = new Image();
+    img.decoding = "async";
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      filmstripInflight.delete(photoId);
+      filmstripPrefetched.add(photoId);
+      pumpFilmstripPrefetch();
+    };
+    img.onload = settle;
+    img.onerror = settle;
+    img.src = `/thumbs/${photoId}/filmstrip`;
+  }
+}
+
+function enqueueFilmstripPrefetch(photoIds, { priority = false } = {}) {
+  const unique = [];
+  for (const raw of photoIds || []) {
+    const photoId = Number(raw);
+    if (!Number.isFinite(photoId) || photoId <= 0) continue;
+    if (
+      filmstripPrefetched.has(photoId)
+      || filmstripInflight.has(photoId)
+      || filmstripQueued.has(photoId)
+      || unique.includes(photoId)
+    ) continue;
+    unique.push(photoId);
+  }
+  if (!unique.length) return;
+  if (priority) {
+    for (let i = unique.length - 1; i >= 0; i -= 1) {
+      filmstripQueue.unshift(unique[i]);
+      filmstripQueued.add(unique[i]);
+    }
+  } else {
+    for (const photoId of unique) {
+      filmstripQueue.push(photoId);
+      filmstripQueued.add(photoId);
+    }
+  }
+  pumpFilmstripPrefetch();
+}
+
+let darkroomFilmstripTimer = null;
+let darkroomFilmstripIdle = null;
+
+function cancelDarkroomFilmstripPrefetch() {
+  if (darkroomFilmstripTimer !== null) {
+    window.clearTimeout(darkroomFilmstripTimer);
+    darkroomFilmstripTimer = null;
+  }
+  if (darkroomFilmstripIdle !== null) {
+    if (typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(darkroomFilmstripIdle);
+    }
+    darkroomFilmstripIdle = null;
+  }
+}
+
+function queueAdjacentFilmstripPrefetch() {
+  const photo = focusedPhoto();
+  if (!photo || state.activeView !== "review") return;
+  const flat = [];
+  for (const group of reviewGroups()) {
+    for (const item of group.photos || []) flat.push(item);
+  }
+  const index = flat.findIndex((item) => item && item.id === photo.id);
+  if (index < 0) return;
+  const adjacent = [];
+  for (const delta of [1, 2, -1]) {
+    const target = flat[index + delta];
+    if (target && isVideoPhoto(target)) adjacent.push(target.id);
+  }
+  if (adjacent.length) enqueueFilmstripPrefetch(adjacent, { priority: true });
+}
+
+function scheduleAdjacentFilmstripPrefetch() {
+  cancelDarkroomFilmstripPrefetch();
+  if (state.activeView !== "review") return;
+  const run = () => {
+    darkroomFilmstripTimer = null;
+    darkroomFilmstripIdle = null;
+    if (state.activeView !== "review") return;
+    queueAdjacentFilmstripPrefetch();
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    darkroomFilmstripIdle = window.requestIdleCallback(run, { timeout: 300 });
+  } else {
+    darkroomFilmstripTimer = window.setTimeout(run, 60);
+  }
+}
+
+const gridFilmstripPending = new Set();
+let gridFilmstripTimer = null;
+let gridFilmstripIdle = null;
+
+function cancelGridFilmstripPrefetch() {
+  if (gridFilmstripTimer !== null) {
+    window.clearTimeout(gridFilmstripTimer);
+    gridFilmstripTimer = null;
+  }
+  if (gridFilmstripIdle !== null) {
+    if (typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(gridFilmstripIdle);
+    }
+    gridFilmstripIdle = null;
+  }
+  gridFilmstripPending.clear();
+}
+
+function scheduleGridFilmstripPrefetch(photoIds) {
+  if (state.activeView !== "grid") return;
+  const ids = Array.isArray(photoIds) ? photoIds : [photoIds];
+  for (const raw of ids) {
+    const photoId = Number(raw);
+    if (!Number.isFinite(photoId) || photoId <= 0) continue;
+    if (
+      filmstripPrefetched.has(photoId)
+      || filmstripInflight.has(photoId)
+      || filmstripQueued.has(photoId)
+    ) continue;
+    gridFilmstripPending.add(photoId);
+  }
+  if (!gridFilmstripPending.size) return;
+  if (gridFilmstripTimer !== null || gridFilmstripIdle !== null) return;
+  const flush = () => {
+    gridFilmstripTimer = null;
+    gridFilmstripIdle = null;
+    if (state.activeView !== "grid") {
+      gridFilmstripPending.clear();
+      return;
+    }
+    const batch = [...gridFilmstripPending];
+    gridFilmstripPending.clear();
+    if (batch.length) enqueueFilmstripPrefetch(batch, { priority: false });
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    gridFilmstripIdle = window.requestIdleCallback(flush, { timeout: 400 });
+  } else {
+    gridFilmstripTimer = window.setTimeout(flush, 60);
+  }
+}
+
+function scheduleInitialGridFilmstripPrefetch() {
+  if (state.activeView !== "grid") return;
+  const ids = [...document.querySelectorAll("#timeline .photo.is-video")]
+    .slice(0, 3)
+    .map((card) => card.dataset.photo)
+    .filter(Boolean);
+  if (ids.length) scheduleGridFilmstripPrefetch(ids);
 }
 
 const toastStack = document.querySelector(".toast-stack");
@@ -507,6 +695,69 @@ function droppedEntries() {
       if (photo.decision === "drop") {
         entries.push({ photo_id: photo.id, cluster_id: group.id, path: photo.path });
       }
+    }
+  }
+  return entries.sort((a, b) => a.photo_id - b.photo_id);
+}
+
+function trimDurationMs(photo) {
+  if (!photo) return null;
+  const duration = Number(photo.duration_ms);
+  return Number.isFinite(duration) && duration > 0 ? duration : null;
+}
+
+function trimmedRange(photo) {
+  const duration = trimDurationMs(photo);
+  if (!duration) return { duration: null, start: 0, end: 0, active: false };
+  const trim = photo && photo.trim;
+  if (trim) {
+    const start = Number(trim.start_ms);
+    const end = Number(trim.end_ms);
+    if (Number.isFinite(start) && Number.isFinite(end)
+        && start >= 0 && end > start && end <= duration) {
+      return { duration, start: Math.round(start), end: Math.round(end), active: true };
+    }
+  }
+  return { duration, start: 0, end: duration, active: false };
+}
+
+function trimEstimatedSavedBytes(photoId) {
+  const preview = state.trimPreview;
+  if (preview && Array.isArray(preview.trim_candidates)) {
+    const match = preview.trim_candidates.find((item) => Number(item.photo_id) === Number(photoId));
+    if (match && Number.isFinite(Number(match.estimated_saved_bytes))) {
+      return Number(match.estimated_saved_bytes);
+    }
+  }
+  const saved = state.trimSavedById[photoId];
+  return Number.isFinite(Number(saved)) ? Number(saved) : null;
+}
+
+function pendingTrimEntries() {
+  const entries = [];
+  for (const group of groups()) {
+    for (const photo of group.photos) {
+      if (!isVideoPhoto(photo) || !photo.trim) continue;
+      const duration = trimDurationMs(photo);
+      if (!duration) continue;
+      const start = Number(photo.trim.start_ms);
+      const end = Number(photo.trim.end_ms);
+      if (!Number.isFinite(start) || !Number.isFinite(end)
+          || !(start >= 0 && end > start && end <= duration)) continue;
+      const marks = Array.isArray(photo.marks) ? photo.marks : [];
+      const locked = marks.includes("lock");
+      if (photo.decision === "drop" && !locked) continue;
+      entries.push({
+        photo_id: photo.id,
+        cluster_id: group.id,
+        path: photo.path,
+        start_ms: Math.round(start),
+        end_ms: Math.round(end),
+        duration_ms: duration,
+        locked,
+        starred: marks.includes("star"),
+        estimated_saved_bytes: trimEstimatedSavedBytes(photo.id),
+      });
     }
   }
   return entries.sort((a, b) => a.photo_id - b.photo_id);
@@ -757,11 +1008,13 @@ function setActiveView(view, options = {}) {
     syncHashForView(view, Boolean(options.replaceHash));
   }
   if (view !== "review") {
+    cancelDarkroomFilmstripPrefetch();
     resetZoomState();
     stopDarkroomMedia();
     stopCompareVideos();
   }
   if (view !== "grid") {
+    cancelGridFilmstripPrefetch();
     pauseAllGridVideos();
   }
   if (view !== "library") state.listeningShortcut = null;
@@ -796,9 +1049,11 @@ function setActiveView(view, options = {}) {
     hydrateThumbs(el("grid-view"));
     syncStickyOffsets();
     updateActiveDay();
+    scheduleInitialGridFilmstripPrefetch();
   } else if (view === "trash") {
     hydrateThumbs(el("trash-view"));
     loadQuarantineBatches();
+    if (pendingTrimEntries().length > 0) loadTrimPreview();
   }
 }
 
@@ -1206,6 +1461,8 @@ async function openWorkspace(folder) {
     state.wbSessionSeenGroupIds = new Set();
     state.batch = null;
     state.batches = [];
+    state.trimSavedById = {};
+    state.trimPreview = null;
     state.doneDismissed = false;
     clusterEls.clear();
     dayEls.clear();
@@ -1767,11 +2024,14 @@ function renderOverview(data) {
       : g.done > 0 ? "回到看片" : "开始看片";
     goReviewBtn.hidden = (p.active || 0) === 0;
   }
-  const hasTrashEntry = (p.dropped || 0) > 0 || (p.quarantined || 0) > 0;
+  const pendingTrims = p.pending_trims || 0;
+  const hasTrashEntry = (p.dropped || 0) > 0 || (p.quarantined || 0) > 0 || pendingTrims > 0;
   const goTrashBtn = el("ov-go-trash");
   if (goTrashBtn) {
     goTrashBtn.hidden = !hasTrashEntry;
-    goTrashBtn.textContent = p.dropped > 0 ? `待删清单 (${p.dropped})` : "已隔离记录";
+    goTrashBtn.textContent = p.dropped > 0
+      ? (pendingTrims > 0 ? `待删 / 裁剪清单 (${(p.dropped || 0) + pendingTrims})` : `待删清单 (${p.dropped})`)
+      : pendingTrims > 0 ? `待裁剪视频 (${pendingTrims})` : "已隔离记录";
   }
   const openTrashBtn = el("ov-open-trash");
   if (openTrashBtn) openTrashBtn.hidden = !hasTrashEntry;
@@ -1797,17 +2057,22 @@ function renderOverview(data) {
 
   // 2. 成就 Hero 右：预计可释放空间（诚实口径）
   const releasable = b.releasable || 0;
+  const trimReleasable = b.trim_releasable || 0;
   const relPct = b.total > 0 ? Math.round((releasable / b.total) * 100) : 0;
   el("ov-releasable-bytes").textContent = formatBytes(releasable);
-  el("ov-releasable-sub").textContent = releasable > 0
-    ? `待删 ${p.dropped} 张（${formatBytes(b.dropped)}）· 已移入隔离区 ${p.quarantined} 张（${formatBytes(b.quarantined)}）· 占 ${relPct}%`
-    : "标为「不要」的照片会汇总到这里，移出前不触碰原片";
+  const releasableBase = `待删 ${p.dropped} 张（${formatBytes(b.dropped)}）· 已移入隔离区 ${p.quarantined} 张（${formatBytes(b.quarantined)}）`;
+  el("ov-releasable-sub").textContent = pendingTrims > 0
+    ? `${releasableBase} · 待裁剪视频 ${pendingTrims} 条（${formatBytes(trimReleasable)}）· 占 ${relPct}%`
+    : releasable > 0
+      ? `${releasableBase} · 占 ${relPct}%`
+      : "标为「不要」的照片会汇总到这里，移出前不触碰原片";
   el("ov-total-size").textContent = `${p.total} 张 · ${formatBytes(b.total)}`;
 
   const keepBytes = Math.max(0, (b.total || 0) - releasable);
   const denom = b.total || 1;
   el("ov-slim-keep").style.width = `${(keepBytes / denom) * 100}%`;
   el("ov-slim-drop").style.width = `${((b.dropped || 0) / denom) * 100}%`;
+  el("ov-slim-trim").style.width = `${(trimReleasable / denom) * 100}%`;
   el("ov-slim-quarantined").style.width = `${((b.quarantined || 0) / denom) * 100}%`;
 
   // 3. 归组压缩漏斗
@@ -1950,7 +2215,7 @@ function renderOverview(data) {
 }
 
 function renderTrashBadge() {
-  const count = droppedEntries().length;
+  const count = droppedEntries().length + pendingTrimEntries().length;
   const badge = el("trash-badge");
   badge.textContent = String(count);
   badge.hidden = count === 0;
@@ -1975,6 +2240,7 @@ function renderTrashView() {
   const counts = (review && review.counts) || { done: 0, later: 0, stale: 0, total: 0 };
   const total = state.session ? state.session.progress.total : 0;
   const entries = droppedEntries();
+  const trimEntries = pendingTrimEntries();
   const remaining = Math.max(0, counts.total - counts.done);
   el("wrapup-progress").textContent =
     `已看完 ${counts.done}/${counts.total} 组` +
@@ -1987,9 +2253,91 @@ function renderTrashView() {
   const resume = state.session && state.session.resume;
   el("wrapup-resume").hidden = !resume;
   el("wrapup-copy").disabled = entries.length === 0;
-  el("wrapup-purge").disabled = entries.length === 0;
+  const purgeBtn = el("wrapup-purge");
+  purgeBtn.disabled = entries.length === 0 && trimEntries.length === 0;
+  purgeBtn.textContent = trimEntries.length > 0
+    ? (entries.length > 0 ? "清理待删并裁剪视频…" : `裁剪待处理视频 (${trimEntries.length})…`)
+    : "移到隔离目录…";
   renderTrashCards(entries);
+  renderTrashTrimSection(trimEntries);
   renderQuarantineBatches();
+}
+
+function renderTrashTrimSection(entries) {
+  const section = el("wrapup-trim-section");
+  const list = el("wrapup-trim-list");
+  const summary = el("wrapup-trim-summary");
+  if (!section || !list) return;
+  if (!entries.length) {
+    section.hidden = true;
+    list.textContent = "";
+    if (summary) summary.textContent = "";
+    return;
+  }
+  section.hidden = false;
+  list.textContent = "";
+  const totalSaved = entries.reduce(
+    (sum, entry) => sum + (Number.isFinite(Number(entry.estimated_saved_bytes))
+      ? Number(entry.estimated_saved_bytes) : 0), 0
+  );
+  if (summary) {
+    summary.textContent = `${entries.length} 条待裁剪`
+      + (totalSaved > 0 ? ` · 预计释放 ${formatBytes(totalSaved)}` : "");
+  }
+  for (const entry of entries) {
+    const item = document.createElement("li");
+    item.className = "wrapup-trim-item";
+    item.dataset.photo = String(entry.photo_id);
+    const info = document.createElement("div");
+    info.className = "wrapup-trim-info";
+    const name = document.createElement("span");
+    name.className = "wrapup-trim-name";
+    name.textContent = shortName(entry.path);
+    name.title = entry.path;
+    const meta = document.createElement("span");
+    meta.className = "wrapup-trim-meta";
+    const saved = Number.isFinite(Number(entry.estimated_saved_bytes))
+      ? ` · 预计释放 ${formatBytes(entry.estimated_saved_bytes)}`
+      : "";
+    meta.textContent = `保留 ${formatTrimClock(entry.start_ms)} – ${formatTrimClock(entry.end_ms)}`
+      + saved + (entry.locked ? " · 已保护" : "");
+    info.append(name, meta);
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "ghost-btn";
+    clearBtn.textContent = "清除裁剪";
+    clearBtn.addEventListener("click", () => clearTrimFromTrash(entry.photo_id));
+    item.append(info, clearBtn);
+    list.appendChild(item);
+  }
+}
+
+async function loadTrimPreview() {
+  try {
+    const { preview } = await api("/api/quarantine/preview");
+    state.trimPreview = preview;
+    if (state.activeView === "trash") renderTrashTrimSection(pendingTrimEntries());
+  } catch {
+    // 待裁剪预览失败不阻塞待删清单展示
+  }
+}
+
+async function clearTrimFromTrash(photoId) {
+  const found = findPhotoEntryById(photoId);
+  if (!found) return;
+  const { photo } = found;
+  try {
+    await api(`/api/photos/${photoId}/trim`, { method: "DELETE" });
+    photo.trim = null;
+    delete state.trimSavedById[photoId];
+    state.trimPreview = null;
+    showStatus(`已清除 ${shortName(photo.path)} 的裁剪区间`);
+    renderProgress();
+    if (pendingTrimEntries().length > 0) await loadTrimPreview();
+    else renderTrashView();
+  } catch (error) {
+    showRequestError(error);
+  }
 }
 
 async function loadQuarantineBatches() {
@@ -2070,21 +2418,71 @@ async function openPurgeModal() {
   showStatus("");
   try {
     const { preview } = await api("/api/quarantine/preview");
-    const companionTotal = (preview.candidates || []).reduce(
+    state.trimPreview = preview;
+    if (state.activeView === "trash") renderTrashTrimSection(pendingTrimEntries());
+    const candidates = preview.candidates || [];
+    const trimCandidates = preview.trim_candidates || [];
+    const companionTotal = candidates.reduce(
       (sum, item) => sum + ((item.companions && item.companions.length) || 0),
       0
     );
     const extra = [];
     if (companionTotal > 0) extra.push(`连带 ${companionTotal} 个伴生文件`);
     if (preview.excluded_locked > 0) extra.push(`已保护跳过 ${preview.excluded_locked} 张`);
-    if (preview.skipped.length > 0) extra.push(`异常跳过 ${preview.skipped.length} 张`);
+    if ((preview.skipped || []).length > 0) extra.push(`异常跳过 ${preview.skipped.length} 张`);
+    if ((preview.trim_skipped || []).length > 0) extra.push(`裁剪跳过 ${preview.trim_skipped.length} 条`);
+    const summaryParts = [`${preview.count || 0} 张照片`];
+    if (trimCandidates.length > 0) {
+      const trimBytes = preview.estimated_trim_saved_bytes || 0;
+      summaryParts.push(`${trimCandidates.length} 条待裁剪视频（预计释放 ${formatBytes(trimBytes)}）`);
+    }
     el("purge-modal-summary").textContent =
-      `即将把 ${preview.count} 张照片同盘移入隔离目录`
+      `即将统一处理 ${summaryParts.join(" + ")}`
       + (extra.length ? `（${extra.join(" · ")}）` : "") + "。";
+
+    const list = el("purge-modal-list");
+    list.textContent = "";
+    for (const item of candidates) {
+      const li = document.createElement("li");
+      li.className = "purge-modal-item is-drop";
+      const type = document.createElement("span");
+      type.className = "purge-modal-type";
+      type.textContent = "待淘汰";
+      const name = document.createElement("span");
+      name.className = "purge-modal-name";
+      const companionCount = (item.companions && item.companions.length) || 0;
+      name.textContent = shortName(item.original_path)
+        + (companionCount > 0 ? `（+${companionCount} 伴生）` : "");
+      name.title = item.original_path;
+      const meta = document.createElement("span");
+      meta.className = "purge-modal-meta";
+      meta.textContent = "整条移入隔离";
+      li.append(type, name, meta);
+      list.appendChild(li);
+    }
+    for (const item of trimCandidates) {
+      const li = document.createElement("li");
+      li.className = "purge-modal-item is-trim";
+      const type = document.createElement("span");
+      type.className = "purge-modal-type";
+      type.textContent = "待裁剪视频";
+      const name = document.createElement("span");
+      name.className = "purge-modal-name";
+      name.textContent = shortName(item.original_path);
+      name.title = item.original_path;
+      const meta = document.createElement("span");
+      meta.className = "purge-modal-meta";
+      meta.textContent = `${formatTrimClock(item.start_ms)} – ${formatTrimClock(item.end_ms)} · 释放 ${formatBytes(item.estimated_saved_bytes)}`;
+      li.append(type, name, meta);
+      list.appendChild(li);
+    }
+    list.hidden = candidates.length + trimCandidates.length === 0;
+    const trimNote = el("purge-modal-trim-note");
+    if (trimNote) trimNote.hidden = trimCandidates.length === 0;
     el("purge-modal-roots").textContent = preview.trash_roots.length
       ? `目标目录：${preview.trash_roots.join("；")}`
       : "当前没有可移出的照片。";
-    el("purge-modal-confirm").disabled = preview.count === 0;
+    el("purge-modal-confirm").disabled = (preview.count || 0) === 0 && trimCandidates.length === 0;
     el("purge-modal").hidden = false;
     el("purge-modal-cancel").focus({ preventScroll: true });
   } catch (error) {
@@ -2102,15 +2500,23 @@ async function confirmPurge() {
       body: JSON.stringify({ confirm: true }),
     });
     el("purge-modal").hidden = true;
+    state.trimPreview = null;
     const movedCompanions = (purge.items || []).reduce(
       (sum, item) => sum + ((item.companions && item.companions.length) || 0),
       0
     );
     const companionNote = movedCompanions > 0 ? `（含 ${movedCompanions} 个伴生文件）` : "";
+    const trimApplied = Array.isArray(purge.trim_applied) ? purge.trim_applied.length : 0;
+    const trimSkipped = Array.isArray(purge.trim_skipped) ? purge.trim_skipped.length : 0;
+    const moved = Number(purge.moved) || 0;
+    const parts = [];
+    if (moved > 0) parts.push(`已将 ${moved} 项${companionNote}移入隔离目录`);
+    if (trimApplied > 0) parts.push(`完成 ${trimApplied} 条无损视频裁剪`);
+    if (trimSkipped > 0) parts.push(`${trimSkipped} 条裁剪失败已跳过`);
     showStatus(
-      purge.moved > 0
-        ? `已将 ${purge.moved} 张照片${companionNote}移入隔离目录，可随时从下方批次记录原路放回`
-        : "没有照片被移入隔离目录"
+      parts.length
+        ? `${parts.join("，")}，可随时从下方批次记录原路放回`
+        : "没有照片或裁剪被处理"
     );
     await refresh();
     await loadQuarantineBatches();
@@ -2356,6 +2762,9 @@ const gridVideoObserver = typeof IntersectionObserver !== "undefined"
     (entries) => {
       for (const entry of entries) {
         const card = entry.target;
+        if (entry.isIntersecting && state.activeView === "grid") {
+          scheduleGridFilmstripPrefetch([card.dataset.photo]);
+        }
         const video = card.querySelector(".photo-video-preview");
         if (!video) continue;
         if (entry.isIntersecting && state.activeView === "grid" && state.gridVideoPreview === "viewport") {
@@ -2383,7 +2792,7 @@ function syncGridVideoPreviewUI() {
   if (gridSelect) gridSelect.value = mode;
   if (libSelect) libSelect.value = mode;
   pauseAllGridVideos();
-  if (state.activeView === "grid" && mode === "viewport" && gridVideoObserver) {
+  if (state.activeView === "grid" && gridVideoObserver) {
     for (const card of document.querySelectorAll("#timeline .photo.is-video")) {
       gridVideoObserver.observe(card);
     }
@@ -2757,7 +3166,7 @@ function photoCard(group, photo, index, opts = {}) {
         stopGridVideoPreview(preview);
       }
     });
-    if (gridVideoObserver && state.activeView === "grid" && state.gridVideoPreview === "viewport") {
+    if (gridVideoObserver && state.activeView === "grid") {
       gridVideoObserver.observe(card);
     }
   }
@@ -3793,6 +4202,7 @@ function renderWorkbench() {
     if (el("wb-pick-rest")) el("wb-pick-rest").hidden = true;
     el("wb-queue").hidden = true;
     el("wb-info-panel").hidden = true;
+    el("wb-trim-bar").hidden = true;
     const allCount = groups().length;
     el("wb-title").textContent = allCount ? "待看收件箱已清空" : "还没有分组";
     el("wb-position").textContent = allCount ? `共 ${allCount} 组已全部看完` : "请先执行 cull scan && cull group";
@@ -3802,6 +4212,7 @@ function renderWorkbench() {
       : "请先在目录上执行 cull scan && cull group。";
     el("wb-show-all").hidden = allCount === 0;
     el("wb-continue").hidden = true;
+    cancelDarkroomFilmstripPrefetch();
     return;
   }
 
@@ -3857,6 +4268,7 @@ function renderWorkbench() {
   const compareGrid = el("wb-compare-grid");
   if (inCompare && compareGrid) {
     stopDarkroomMedia();
+    renderVideoTrimBar(photo, true);
     el("wb-slot").hidden = true;
     compareGrid.hidden = false;
     el("wb-img-b").dataset.photo = String(photo.id);
@@ -3907,6 +4319,7 @@ function renderWorkbench() {
   el("wb-drop-label").textContent = drop ? "恢复保留" : "不要";
   el("wb-drop").classList.toggle("is-drop", drop);
   el("wb-drop").disabled = !drop && locked;
+  scheduleAdjacentFilmstripPrefetch();
 }
 
 function syncMediaMuteUI() {
@@ -3939,9 +4352,17 @@ function toggleMediaMute() {
 
 function syncDarkroomVideoPlayUI() {
   const video = el("wb-video");
+  const paused = !video || video.paused;
   const label = el("wb-video-play-label");
-  if (!video || !label) return;
-  label.textContent = video.paused ? "播放" : "暂停";
+  if (label) label.textContent = paused ? "播放" : "暂停";
+  const btn = el("wb-scrubber-play");
+  const icon = el("wb-scrubber-play-icon");
+  if (btn) {
+    btn.setAttribute("aria-label", paused ? "播放" : "暂停");
+    btn.title = paused ? "播放 (Space)" : "暂停 (Space)";
+    btn.setAttribute("aria-pressed", String(!paused));
+  }
+  if (icon) icon.setAttribute("href", paused ? "#icon-play" : "#icon-pause");
 }
 
 function toggleDarkroomVideoPlay() {
@@ -3956,6 +4377,446 @@ function toggleDarkroomVideoPlay() {
     showHud("暂停", "muted");
   }
   syncDarkroomVideoPlayUI();
+}
+
+function trimDisplayRange(photo) {
+  const base = trimmedRange(photo);
+  if (!base.duration) return base;
+  const drag = state.trimDragRange;
+  if (drag && drag.photoId === photo.id) {
+    const start = Math.max(0, Math.min(base.duration, Math.round(Number(drag.start) || 0)));
+    const end = Math.max(0, Math.min(base.duration, Math.round(Number(drag.end) || 0)));
+    return { duration: base.duration, start, end, active: true };
+  }
+  return base;
+}
+
+function syncScrubberPlayhead(video = el("wb-video"), overrideMs = null) {
+  const photo = focusedPhoto();
+  const duration = trimDurationMs(photo);
+  const playhead = el("wb-scrubber-playhead");
+  const timeEl = el("wb-scrubber-time");
+  const track = el("wb-filmstrip-track");
+  if (!duration) {
+    if (playhead) playhead.style.left = "0%";
+    if (timeEl) timeEl.textContent = "0:00 / 0:00";
+    if (track) {
+      track.setAttribute("aria-valuenow", "0");
+      track.setAttribute("aria-valuetext", "0:00 / 0:00");
+    }
+    return;
+  }
+  const rawMs = overrideMs !== null && overrideMs !== undefined
+    ? Number(overrideMs)
+    : (video && video.currentTime ? video.currentTime : 0) * 1000;
+  const currentMs = Math.max(0, Math.min(duration, Math.round(Number(rawMs) || 0)));
+  const pct = (currentMs / duration) * 100;
+  if (playhead) playhead.style.left = `${pct}%`;
+  const text = `${formatDuration(currentMs) || "0:00"} / ${formatDuration(duration) || "0:00"}`;
+  if (timeEl) timeEl.textContent = text;
+  if (track) {
+    track.setAttribute("aria-valuenow", String(Math.round(pct)));
+    track.setAttribute("aria-valuetext", text);
+  }
+}
+
+function renderVideoTrimGeometry(photo = focusedPhoto()) {
+  if (!photo || !isVideoPhoto(photo)) return;
+  const range = trimDisplayRange(photo);
+  const duration = range.duration;
+  const disabled = !duration;
+  const dragging = Boolean(state.trimHandleDragging)
+    && Boolean(state.trimDragRange)
+    && state.trimDragRange.photoId === photo.id;
+  const active = !disabled && range.active;
+  const showTrimUI = !disabled && (active || dragging);
+  const bar = el("wb-trim-bar");
+  if (bar) bar.classList.toggle("is-disabled", disabled);
+  const track = el("wb-filmstrip-track");
+  if (track) {
+    track.classList.toggle("is-disabled", disabled);
+    track.setAttribute("aria-disabled", String(disabled));
+  }
+  const startHandle = el("wb-trim-handle-start");
+  const endHandle = el("wb-trim-handle-end");
+  for (const [handle, kind] of [[startHandle, "start"], [endHandle, "end"]]) {
+    if (!handle) continue;
+    handle.disabled = disabled;
+    handle.classList.toggle("is-active", showTrimUI);
+    handle.classList.toggle(
+      "is-dragging",
+      dragging && state.trimHandleKind === kind
+    );
+  }
+  const startPct = disabled ? 0 : (range.start / duration) * 100;
+  const endPct = disabled ? 100 : (range.end / duration) * 100;
+  if (startHandle) {
+    startHandle.style.left = `clamp(0px, calc(${startPct}% - 9px), calc(100% - 18px))`;
+  }
+  if (endHandle) {
+    endHandle.style.left = `clamp(0px, calc(${endPct}% - 9px), calc(100% - 18px))`;
+  }
+  const windowEl = el("wb-trim-window");
+  if (windowEl) {
+    windowEl.hidden = !showTrimUI;
+    if (showTrimUI) {
+      windowEl.style.left = `${startPct}%`;
+      windowEl.style.width = `${Math.max(0, endPct - startPct)}%`;
+    }
+  }
+  const maskLeft = el("wb-trim-mask-left");
+  const maskRight = el("wb-trim-mask-right");
+  if (maskLeft) {
+    maskLeft.hidden = !showTrimUI;
+    if (showTrimUI) maskLeft.style.width = `${startPct}%`;
+  }
+  if (maskRight) {
+    maskRight.hidden = !showTrimUI;
+    if (showTrimUI) maskRight.style.width = `${Math.max(0, 100 - endPct)}%`;
+  }
+  const meta = el("wb-trim-meta");
+  if (meta) meta.hidden = !(showTrimUI || disabled);
+  const label = el("wb-trim-range-label");
+  if (label) {
+    label.textContent = disabled
+      ? "时长未知"
+      : `${formatTrimClock(range.start)} – ${formatTrimClock(range.end)}`;
+  }
+  const savedEl = el("wb-trim-saved");
+  if (savedEl) {
+    if (disabled) {
+      savedEl.textContent = "—";
+    } else if (dragging) {
+      savedEl.textContent = "松手保存裁剪";
+    } else if (!active) {
+      savedEl.textContent = "";
+    } else {
+      const saved = trimEstimatedSavedBytes(photo.id);
+      savedEl.textContent = saved === null ? "已设置裁剪" : `预计释放 ${formatBytes(saved)}`;
+    }
+  }
+  const hint = el("wb-trim-hint");
+  if (hint) {
+    hint.textContent = disabled
+      ? "视频时长未知，暂不能裁剪"
+      : "无损流拷贝起点将吸附最近关键帧（约 0.5–2 秒误差）";
+  }
+  const clearBtn = el("wb-trim-clear");
+  if (clearBtn) clearBtn.disabled = disabled;
+  const video = el("wb-video");
+  if (video) video.loop = !(active && !disabled);
+}
+
+function renderVideoTrimBar(photo = focusedPhoto(), inCompare = false) {
+  const bar = el("wb-trim-bar");
+  if (!bar) return;
+  if (!photo || !isVideoPhoto(photo) || inCompare || isCompareActive()) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  if (state.trimDragRange && state.trimDragRange.photoId !== photo.id) {
+    state.trimDragRange = null;
+  }
+  const film = el("wb-filmstrip-img");
+  const track = el("wb-filmstrip-track");
+  if (film && track) {
+    const key = String(photo.id);
+    if (film.dataset.photo !== key) {
+      film.dataset.photo = key;
+      film.hidden = true;
+      film.classList.remove("is-loaded");
+      track.classList.remove("has-filmstrip");
+      track.classList.add("is-loading-filmstrip");
+      track.style.setProperty(
+        "--filmstrip-poster", `url("/thumbs/${photo.id}?size=160")`
+      );
+      film.onload = () => {
+        if (film.dataset.photo !== key) return;
+        film.hidden = false;
+        film.classList.add("is-loaded");
+        track.classList.add("has-filmstrip");
+        track.classList.remove("is-loading-filmstrip");
+        track.style.removeProperty("--filmstrip-poster");
+      };
+      film.onerror = () => {
+        if (film.dataset.photo !== key) return;
+        film.hidden = true;
+        film.classList.remove("is-loaded");
+        track.classList.remove("has-filmstrip");
+        track.classList.remove("is-loading-filmstrip");
+        track.style.removeProperty("--filmstrip-poster");
+      };
+      film.src = `/thumbs/${photo.id}/filmstrip`;
+    }
+  }
+  renderVideoTrimGeometry(photo);
+  syncScrubberPlayhead(el("wb-video"));
+}
+
+function trimPointFromClientX(clientX) {
+  const track = el("wb-filmstrip-track");
+  const photo = focusedPhoto();
+  const duration = trimDurationMs(photo);
+  if (!track || !duration) return null;
+  const rect = track.getBoundingClientRect();
+  const ratio = rect.width > 0 ? clampNum((clientX - rect.left) / rect.width, 0, 1) : 0;
+  return { ratio, ms: Math.round(ratio * duration) };
+}
+
+function seekScrubberToMs(ms) {
+  const video = el("wb-video");
+  const photo = focusedPhoto();
+  const duration = trimDurationMs(photo);
+  if (!video || !duration) return;
+  const clamped = Math.max(0, Math.min(duration, Math.round(Number(ms) || 0)));
+  try {
+    video.currentTime = clamped / 1000;
+  } catch {
+    // 未就绪媒体不支持 seek 时静默忽略
+  }
+  syncScrubberPlayhead(video, clamped);
+}
+
+function syncVideoTrimLoop(video) {
+  if (!video) return;
+  if (state.scrubberDragging || state.trimHandleDragging) return;
+  const photo = focusedPhoto();
+  if (!photo || !isVideoPhoto(photo) || !photo.trim || isCompareActive()) return;
+  if (video.paused) return;
+  const range = trimmedRange(photo);
+  if (!range.active) return;
+  const currentMs = (video.currentTime || 0) * 1000;
+  if (currentMs >= range.end) {
+    try {
+      video.currentTime = range.start / 1000;
+    } catch {
+      // 未就绪媒体不支持 seek 时静默忽略
+    }
+    syncScrubberPlayhead(video, range.start);
+  }
+}
+
+async function commitVideoTrim(photo, startMs, endMs, { hudLabel = "" } = {}) {
+  if (!photo || !isVideoPhoto(photo)) return false;
+  const duration = trimDurationMs(photo);
+  if (!duration) {
+    showHud("视频时长未知，无法裁剪", "muted");
+    renderVideoTrimBar(focusedPhoto() || photo);
+    return false;
+  }
+  const start = Math.round(Number(startMs));
+  const end = Math.round(Number(endMs));
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start
+      || end > duration || (start === 0 && end === duration)) {
+    showHud("裁剪区间无效：需保留非全长的有效片段", "muted");
+    renderVideoTrimBar(focusedPhoto() || photo);
+    return false;
+  }
+  try {
+    const body = await api(`/api/photos/${photo.id}/trim`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start_ms: start, end_ms: end }),
+    });
+    photo.trim = { start_ms: body.start_ms, end_ms: body.end_ms };
+    state.trimSavedById[photo.id] = body.estimated_saved_bytes;
+    state.trimPreview = null;
+    const current = focusedPhoto();
+    if (current && current.id === photo.id) {
+      renderVideoTrimBar(current);
+      syncVideoTrimLoop(el("wb-video"));
+    }
+    if (hudLabel) showHud(hudLabel, "lock");
+    renderTrashBadge();
+    return true;
+  } catch (error) {
+    showRequestError(error);
+    showHud("裁剪设置失败", "drop");
+    renderVideoTrimBar(focusedPhoto() || photo);
+    return false;
+  }
+}
+
+async function clearVideoTrimForPhoto(photo, { render = true } = {}) {
+  if (!photo || !isVideoPhoto(photo)) return false;
+  try {
+    await api(`/api/photos/${photo.id}/trim`, { method: "DELETE" });
+    photo.trim = null;
+    delete state.trimSavedById[photo.id];
+    state.trimPreview = null;
+    showHud("已清除裁剪", "muted");
+    if (render) renderVideoTrimBar(focusedPhoto() || photo);
+    renderTrashBadge();
+    return true;
+  } catch (error) {
+    showRequestError(error);
+    return false;
+  }
+}
+
+async function clearFocusedVideoTrim() {
+  const photo = focusedPhoto();
+  if (!photo || !isVideoPhoto(photo)) return;
+  await clearVideoTrimForPhoto(photo);
+}
+
+async function applyVideoTrimPoint(kind) {
+  const photo = focusedPhoto();
+  if (!photo || !isVideoPhoto(photo)) return;
+  const duration = trimDurationMs(photo);
+  if (!duration) {
+    showHud("视频时长未知，无法裁剪", "muted");
+    return;
+  }
+  const video = el("wb-video");
+  const currentMs = Math.round((video && video.currentTime ? video.currentTime : 0) * 1000);
+  const clamped = Math.min(duration, Math.max(0, currentMs));
+  const existing = trimmedRange(photo);
+  const start = kind === "in" ? clamped : (existing.active ? existing.start : 0);
+  const end = kind === "out" ? clamped : (existing.active ? existing.end : duration);
+  await commitVideoTrim(photo, start, end, {
+    hudLabel: kind === "in"
+      ? `裁剪起点 ${formatTrimClock(start)}`
+      : `裁剪终点 ${formatTrimClock(end)}`,
+  });
+}
+
+async function finishTrimHandleDrag(photo, start, end, dragRange) {
+  const duration = trimDurationMs(photo);
+  if (!duration) return;
+  const wasTrimmed = Boolean(photo.trim);
+  const full = start === 0 && end >= duration;
+  try {
+    if (full) {
+      if (wasTrimmed) await clearVideoTrimForPhoto(photo, { render: false });
+      return;
+    }
+    const existing = photo.trim;
+    if (existing && Number(existing.start_ms) === start && Number(existing.end_ms) === end) {
+      return;
+    }
+    await commitVideoTrim(photo, start, end, {
+      hudLabel: `裁剪区间 ${formatTrimClock(start)} – ${formatTrimClock(end)}`,
+    });
+  } finally {
+    if (state.trimDragRange === dragRange) {
+      state.trimDragRange = null;
+    }
+    const current = focusedPhoto();
+    if (current && current.id === photo.id && !state.trimHandleDragging) {
+      renderVideoTrimBar(current);
+    }
+  }
+}
+
+function beginTrimHandleDrag(kind, event) {
+  if (event.button !== undefined && event.button !== 0) return;
+  const photo = focusedPhoto();
+  const duration = trimDurationMs(photo);
+  if (!photo || !isVideoPhoto(photo) || !duration) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const base = trimmedRange(photo);
+  state.trimHandleDragging = true;
+  state.trimHandleKind = kind;
+  state.trimDragRange = { photoId: photo.id, start: base.start, end: base.end };
+  const handle = el(kind === "start" ? "wb-trim-handle-start" : "wb-trim-handle-end");
+  if (handle) {
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // 合成事件没有活动指针时忽略捕获失败
+    }
+  }
+  renderVideoTrimGeometry(photo);
+}
+
+function moveTrimHandleDrag(kind, event) {
+  if (!state.trimHandleDragging || state.trimHandleKind !== kind) return;
+  const photo = focusedPhoto();
+  const duration = trimDurationMs(photo);
+  const range = state.trimDragRange;
+  if (!photo || !isVideoPhoto(photo) || !duration || !range || range.photoId !== photo.id) {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  const point = trimPointFromClientX(event.clientX);
+  if (!point) return;
+  if (kind === "start") {
+    range.start = Math.max(0, Math.min(range.end - 1, point.ms));
+  } else {
+    range.end = Math.min(duration, Math.max(range.start + 1, point.ms));
+  }
+  renderVideoTrimGeometry(photo);
+  seekScrubberToMs(kind === "start" ? range.start : range.end);
+}
+
+function endTrimHandleDrag(kind, event, cancelled = false) {
+  if (!state.trimHandleDragging || state.trimHandleKind !== kind) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const handle = el(kind === "start" ? "wb-trim-handle-start" : "wb-trim-handle-end");
+  if (handle) {
+    try {
+      handle.releasePointerCapture(event.pointerId);
+    } catch {
+      // 忽略未捕获指针
+    }
+    handle.classList.remove("is-dragging");
+  }
+  state.trimHandleDragging = false;
+  state.trimHandleKind = null;
+  const photo = focusedPhoto();
+  const range = state.trimDragRange;
+  if (cancelled || !photo || !range || range.photoId !== photo.id) {
+    state.trimDragRange = null;
+    renderVideoTrimBar(photo);
+    return;
+  }
+  const start = Math.round(range.start);
+  const end = Math.round(range.end);
+  void finishTrimHandleDrag(photo, start, end, range);
+}
+
+function startScrubberDrag(event) {
+  if (event.button !== undefined && event.button !== 0) return;
+  if (event.target && event.target.closest(".wb-trim-handle")) return;
+  const photo = focusedPhoto();
+  if (!photo || !isVideoPhoto(photo) || !trimDurationMs(photo)) return;
+  event.preventDefault();
+  state.scrubberDragging = true;
+  const track = el("wb-filmstrip-track");
+  if (track) {
+    try {
+      track.setPointerCapture(event.pointerId);
+    } catch {
+      // 合成事件没有活动指针时忽略捕获失败
+    }
+  }
+  const point = trimPointFromClientX(event.clientX);
+  if (point) seekScrubberToMs(point.ms);
+}
+
+function moveScrubberDrag(event) {
+  if (!state.scrubberDragging) return;
+  event.preventDefault();
+  const point = trimPointFromClientX(event.clientX);
+  if (point) seekScrubberToMs(point.ms);
+}
+
+function endScrubberDrag(event) {
+  if (!state.scrubberDragging) return;
+  state.scrubberDragging = false;
+  const track = el("wb-filmstrip-track");
+  if (track) {
+    try {
+      track.releasePointerCapture(event.pointerId);
+    } catch {
+      // 忽略未捕获指针
+    }
+  }
 }
 
 function abortPendingCompat() {
@@ -4012,6 +4873,10 @@ function applyPendingVideoSeek(video) {
 
 function stopDarkroomVideo() {
   state.pendingSeekMs = null;
+  state.scrubberDragging = false;
+  state.trimHandleDragging = false;
+  state.trimHandleKind = null;
+  state.trimDragRange = null;
   const video = el("wb-video");
   const controls = el("wb-video-controls");
   const fallback = el("wb-video-fallback");
@@ -4032,6 +4897,8 @@ function stopDarkroomVideo() {
   }
   if (controls) controls.hidden = true;
   if (fallback) fallback.hidden = true;
+  const trimBar = el("wb-trim-bar");
+  if (trimBar) trimBar.hidden = true;
 }
 
 function clearLiveHoverTimer() {
@@ -4111,7 +4978,8 @@ async function triggerDarkroomVideoCompat() {
   if (result.aborted || token !== state.mediaToken || video.dataset.photo !== photoId) return;
   if (result.ok) {
     video.muted = state.mediaMuted;
-    video.loop = true;
+    const compatPhoto = focusedPhoto();
+    video.loop = !(compatPhoto && trimmedRange(compatPhoto).active);
     video.src = compatUrl;
     video.hidden = false;
     const p = video.play();
@@ -4229,6 +5097,7 @@ function paintStage(photo, nav = null) {
       video.src = `/video/${photo.id}`;
       video.hidden = false;
       if (video.readyState >= 1) applyPendingVideoSeek(video);
+      if (video.readyState >= 1) syncVideoTrimLoop(video);
       const playPromise = video.play();
       if (playPromise && typeof playPromise.catch === "function") {
         playPromise.catch(() => {
@@ -4246,8 +5115,10 @@ function paintStage(photo, nav = null) {
         video.dataset.pendingSeekMs = String(Math.round(Number(state.pendingSeekMs)));
         if (video.readyState >= 1) applyPendingVideoSeek(video);
       }
+      syncVideoTrimLoop(video);
       syncDarkroomVideoPlayUI();
     }
+    renderVideoTrimBar(photo);
     recordDisplayedPhoto();
     return;
   }
@@ -5808,6 +6679,14 @@ document.addEventListener("keydown", async (event) => {
     recordInteraction("shortcut", { key: "Q", action: "queue" });
     state.queueOpen = !state.queueOpen;
     renderWorkbench();
+  } else if (key === "i" && !isCompareActive() && isVideoPhoto(focusedPhoto())) {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: "I", action: "trim_in" });
+    await applyVideoTrimPoint("in");
+  } else if (key === "o" && !isCompareActive() && isVideoPhoto(focusedPhoto())) {
+    event.preventDefault();
+    recordInteraction("shortcut", { key: "O", action: "trim_out" });
+    await applyVideoTrimPoint("out");
   } else if (key === "i") {
     recordInteraction("shortcut", { key: "I", action: "info" });
     state.info = !state.info;
@@ -5893,14 +6772,23 @@ el("wb-video-mute")?.addEventListener("click", (event) => {
   event.stopPropagation();
   toggleMediaMute();
 });
-el("wb-video-play")?.addEventListener("click", (event) => {
+el("wb-scrubber-play")?.addEventListener("click", (event) => {
   event.stopPropagation();
+  recordInteraction("ui_click", { action: "video_play" });
   toggleDarkroomVideoPlay();
 });
 el("wb-video-fallback-setup")?.addEventListener("click", () => {
   setActiveView("library");
 });
-el("wb-video")?.addEventListener("play", syncDarkroomVideoPlayUI);
+el("wb-video")?.addEventListener("click", (event) => {
+  if (!isVideoPhoto(focusedPhoto())) return;
+  event.stopPropagation();
+  toggleDarkroomVideoPlay();
+});
+el("wb-video")?.addEventListener("play", () => {
+  syncDarkroomVideoPlayUI();
+  syncVideoTrimLoop(el("wb-video"));
+});
 el("wb-video")?.addEventListener("pause", syncDarkroomVideoPlayUI);
 el("wb-video")?.addEventListener("volumechange", () => {
   const video = el("wb-video");
@@ -5914,14 +6802,74 @@ el("wb-video")?.addEventListener("volumechange", () => {
 el("wb-video")?.addEventListener("error", () => {
   triggerDarkroomVideoCompat();
 });
+el("wb-video")?.addEventListener("timeupdate", () => {
+  const video = el("wb-video");
+  if (!video) return;
+  if (state.scrubberDragging || state.trimHandleDragging) return;
+  syncVideoTrimLoop(video);
+  syncScrubberPlayhead(video);
+});
+el("wb-video")?.addEventListener("ended", () => {
+  const video = el("wb-video");
+  if (!video || state.scrubberDragging || state.trimHandleDragging) return;
+  const photo = focusedPhoto();
+  if (!photo || !isVideoPhoto(photo) || !photo.trim) return;
+  const start = Number(photo.trim.start_ms);
+  if (!Number.isFinite(start) || start < 0) return;
+  try {
+    video.currentTime = start / 1000;
+  } catch {
+    // 未就绪媒体不支持 seek 时静默忽略
+  }
+  syncScrubberPlayhead(video, start);
+  video.play().catch(() => {});
+});
 el("wb-video")?.addEventListener("loadedmetadata", () => {
-  applyPendingVideoSeek(el("wb-video"));
+  const video = el("wb-video");
+  applyPendingVideoSeek(video);
+  syncVideoTrimLoop(video);
+  syncScrubberPlayhead(video);
 });
 el("wb-video")?.addEventListener("loadeddata", () => {
   const video = el("wb-video");
   if (video && video.dataset.photo && video.videoWidth === 0) {
     triggerDarkroomVideoCompat();
   }
+});
+{
+  const track = el("wb-filmstrip-track");
+  if (track) {
+    track.addEventListener("pointerdown", startScrubberDrag);
+    track.addEventListener("pointermove", moveScrubberDrag);
+    track.addEventListener("pointerup", endScrubberDrag);
+    track.addEventListener("pointercancel", endScrubberDrag);
+    track.addEventListener("lostpointercapture", () => {
+      if (state.scrubberDragging) state.scrubberDragging = false;
+    });
+  }
+  for (const kind of ["start", "end"]) {
+    const handle = el(kind === "start" ? "wb-trim-handle-start" : "wb-trim-handle-end");
+    if (!handle) continue;
+    handle.addEventListener("pointerdown", (event) => beginTrimHandleDrag(kind, event));
+    handle.addEventListener("pointermove", (event) => moveTrimHandleDrag(kind, event));
+    handle.addEventListener("pointerup", (event) => endTrimHandleDrag(kind, event, false));
+    handle.addEventListener("pointercancel", (event) => endTrimHandleDrag(kind, event, true));
+    handle.addEventListener("lostpointercapture", () => {
+      if (state.trimHandleDragging && state.trimHandleKind === kind) {
+        state.trimHandleDragging = false;
+        state.trimHandleKind = null;
+      }
+    });
+    handle.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  }
+}
+el("wb-trim-clear")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  recordInteraction("ui_click", { action: "trim_clear" });
+  clearFocusedVideoTrim();
 });
 el("wb-live-video")?.addEventListener("error", () => {
   triggerLiveVideoCompat();
@@ -5966,7 +6914,7 @@ el("wb-live-video")?.addEventListener("ended", () => {
     });
     frame.addEventListener("pointerdown", (event) => {
       if (state.zoom || state.activeView !== "review" || event.button !== 0) return;
-      if (event.target && event.target.closest(".wb-media-controls, .wb-video-fallback")) return;
+      if (event.target && event.target.closest(".wb-media-controls, .wb-video-fallback, .wb-trim-bar")) return;
       const photo = focusedPhoto();
       if (!photo || !photo.has_live) return;
       clearLiveHoverTimer();

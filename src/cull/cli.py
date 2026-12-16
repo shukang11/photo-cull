@@ -616,15 +616,29 @@ def _run_purge(args: argparse.Namespace, fmt: OutputFormat, started: float) -> i
     companion_total = sum(len(item.companions) for item in result.items)
     companion_note = f"，含 {companion_total} 个伴生文件" if companion_total else ""
     if apply:
+        trim_note = ""
+        if result.trim_applied or result.trim_skipped:
+            trim_note = (
+                f"；裁剪落地 {len(result.trim_applied)} 条，"
+                f"裁剪跳过 {len(result.trim_skipped)} 条"
+            )
         summary = (
             f"purge: 移入隔离 {result.moved} 张{companion_note}，跳过 {len(result.skipped)} 张"
-            f"（排除锁定 {result.excluded_locked} 张）"
+            f"（排除锁定 {result.excluded_locked} 张）{trim_note}"
         )
     else:
+        trim_note = ""
+        if result.trim_candidates or result.trim_skipped:
+            trim_note = (
+                f"，待裁剪 {len(result.trim_candidates)} 条"
+                f"（预计节省 {result.estimated_trim_saved_bytes} 字节，关键帧吸附）"
+            )
+            if result.trim_skipped:
+                trim_note += f"，裁剪跳过 {len(result.trim_skipped)} 条"
         summary = (
             f"purge(预览): 将移入隔离 {len(result.items)} 张{companion_note}，"
             f"跳过 {len(result.skipped)} 张"
-            f"（排除锁定 {result.excluded_locked} 张；加 --apply 执行）"
+            f"（排除锁定 {result.excluded_locked} 张；加 --apply 执行）{trim_note}"
         )
     _emit(fmt, "purge", result.as_payload(), summary, started)
     return result.exit_code
@@ -700,10 +714,15 @@ def _run_show(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
             started,
         )
     place_label = detail.photo.place_name or "-"
+    trim_note = ""
+    if detail.trim is not None:
+        trim_note = (
+            f"，裁剪={detail.trim['start_ms']}–{detail.trim['end_ms']}ms"
+        )
     summary = (
         f"show #{detail.photo.id}: {detail.photo.path}"
         f"（{detail.photo.media_kind}，地点={place_label}，"
-        f"分组={detail.group_id or '-'}，同组 {len(detail.group_members)} 条）"
+        f"分组={detail.group_id or '-'}，同组 {len(detail.group_members)} 条{trim_note}）"
     )
     _emit(fmt, "show", detail.as_payload(), summary, started)
     return int(ExitCode.OK)

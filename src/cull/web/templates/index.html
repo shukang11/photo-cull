@@ -270,6 +270,7 @@
               <div class="ov-slim-bar" aria-label="空间占比">
                 <div id="ov-slim-keep" class="ov-slim-seg is-keep"></div>
                 <div id="ov-slim-drop" class="ov-slim-seg is-drop"></div>
+                <div id="ov-slim-trim" class="ov-slim-seg is-trim"></div>
                 <div id="ov-slim-quarantined" class="ov-slim-seg is-quarantined"></div>
               </div>
               <div class="ov-savings-foot">
@@ -422,7 +423,7 @@
           <figure class="wb-slot" id="wb-slot">
             <div class="wb-frame" id="wb-frame">
               <img id="wb-img-b" alt="" draggable="false" fetchpriority="high">
-              <video id="wb-video" class="wb-video" controls muted loop playsinline preload="metadata" hidden></video>
+              <video id="wb-video" class="wb-video" muted loop playsinline preload="metadata" hidden></video>
               <video id="wb-live-video" class="wb-live-video" muted playsinline hidden></video>
               <div id="wb-live-controls" class="wb-media-controls" hidden>
                 <button type="button" id="wb-live-badge" class="wb-live-badge" title="重播 Live Photo (V) · 悬停或长按画面可预览" hidden>LIVE</button>
@@ -434,15 +435,40 @@
               </div>
               <div id="wb-video-controls" class="wb-media-controls" hidden>
                 <span id="wb-video-badge" class="wb-video-badge">VIDEO</span>
-                <button type="button" id="wb-video-play" class="wb-media-pill" aria-label="播放或暂停" title="播放 / 暂停 (Space)">
-                  <span id="wb-video-play-label">暂停</span>
-                  <kbd class="keycap">Space</kbd>
-                </button>
                 <button type="button" id="wb-video-mute" class="wb-mute-btn" aria-label="切换声音" aria-pressed="true" title="切换声音 (M)">
                   <svg aria-hidden="true"><use id="wb-video-mute-icon" href="#icon-volume-x"/></svg>
                   <span id="wb-video-mute-label">静音</span>
                   <kbd class="keycap">M</kbd>
                 </button>
+              </div>
+              <div id="wb-trim-bar" class="wb-trim-bar" role="group" aria-label="视频胶片时间轴" hidden>
+                <div class="wb-scrubber-bar">
+                  <button type="button" id="wb-scrubber-play" class="wb-scrubber-play" aria-label="播放" title="播放 (Space)" aria-pressed="false">
+                    <svg aria-hidden="true"><use id="wb-scrubber-play-icon" href="#icon-play"/></svg>
+                  </button>
+                  <span class="wb-scrubber-divider" aria-hidden="true"></span>
+                  <div id="wb-filmstrip-track" class="wb-filmstrip-track" role="slider" aria-label="视频播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+                    <img id="wb-filmstrip-img" class="wb-filmstrip-img" alt="" draggable="false" hidden>
+                    <div id="wb-trim-mask-left" class="wb-trim-mask is-left" hidden></div>
+                    <div id="wb-trim-mask-right" class="wb-trim-mask is-right" hidden></div>
+                    <div id="wb-trim-window" class="wb-trim-window" hidden></div>
+                    <button type="button" id="wb-trim-handle-start" class="wb-trim-handle is-start" aria-label="裁剪起点" title="拖动设置裁剪起点 (I)">
+                      <svg aria-hidden="true"><use href="#icon-chevron-left"/></svg>
+                    </button>
+                    <button type="button" id="wb-trim-handle-end" class="wb-trim-handle is-end" aria-label="裁剪终点" title="拖动设置裁剪终点 (O)">
+                      <svg aria-hidden="true"><use href="#icon-chevron-right"/></svg>
+                    </button>
+                    <div id="wb-scrubber-playhead" class="wb-scrubber-playhead" aria-hidden="true"></div>
+                  </div>
+                  <span id="wb-scrubber-time" class="wb-scrubber-time tabular">0:00 / 0:00</span>
+                </div>
+                <div id="wb-trim-meta" class="wb-trim-meta" hidden>
+                  <span class="wb-trim-meta-label">裁剪区间</span>
+                  <span id="wb-trim-range-label" class="wb-trim-range-label tabular">0:00.0 – 0:00.0</span>
+                  <span id="wb-trim-saved" class="wb-trim-saved tabular"></span>
+                  <button type="button" id="wb-trim-clear" class="wb-trim-btn">清除裁剪</button>
+                  <span id="wb-trim-hint" class="wb-trim-hint">无损流拷贝起点将吸附最近关键帧（约 0.5–2 秒误差）</span>
+                </div>
               </div>
               <div id="wb-compat-loading" class="wb-compat-loading" role="status" hidden>
                 <span class="wb-compat-spinner" aria-hidden="true"></span>
@@ -589,6 +615,13 @@
         </p>
         <p id="wrapup-note" class="note toast-inline" role="status" hidden></p>
         <ul id="wrapup-list" class="wrapup-list"></ul>
+        <section id="wrapup-trim-section" class="wrapup-trim-section" hidden>
+          <div class="wrapup-trim-head">
+            <h2>待裁剪视频</h2>
+            <span id="wrapup-trim-summary" class="progress-text"></span>
+          </div>
+          <ul id="wrapup-trim-list" class="wrapup-trim-list"></ul>
+        </section>
         <section id="quarantine-history" class="quarantine-history" hidden>
           <h2>已隔离批次（可原路放回）</h2>
           <ul id="quarantine-batches" class="quarantine-batches"></ul>
@@ -600,6 +633,8 @@
         <div class="purge-dialog-card">
           <h2 id="purge-modal-title">确认移到隔离目录</h2>
           <p id="purge-modal-summary" class="purge-modal-summary"></p>
+          <ul id="purge-modal-list" class="purge-modal-list" hidden></ul>
+          <p id="purge-modal-trim-note" class="purge-modal-trim-note" hidden>无损流拷贝起点将吸附最近关键帧（约 0.5–2 秒误差），原片移入 _cull_trash、新片命名 *_trim。</p>
           <p id="purge-modal-roots" class="purge-modal-roots"></p>
           <p class="purge-modal-safe-note">
             <span class="dot dot-done" aria-hidden="true"></span>
@@ -770,7 +805,7 @@
                 <button type="button" class="shortcut-key" data-shortcut="star">S</button>
               </div>
             </div>
-            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">D</kbd> 1/2/4 格对比 · <kbd class="keycap">1</kbd>-<kbd class="keycap">4</kbd> 选槽 · <kbd class="keycap">E</kbd>/<kbd class="keycap">Space</kbd>/<kbd class="keycap">K</kbd> 本屏晋级 · <kbd class="keycap">Shift</kbd>+<kbd class="keycap" data-keycap="drop">X</kbd> 本屏全不要 · <kbd class="keycap">Z</kbd> 撤回 · <kbd class="keycap">M</kbd> 静音 · <kbd class="keycap">V</kbd> 重播 Live · <kbd class="keycap">Enter</kbd> 缩放 · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情 · <kbd class="keycap">Esc</kbd> 返回</p>
+            <p class="note shortcut-fixed">固定导航：<kbd class="keycap">←</kbd> <kbd class="keycap">→</kbd> 翻片 · <kbd class="keycap">↑</kbd> <kbd class="keycap">↓</kbd> 跨组 · <kbd class="keycap">D</kbd> 1/2/4 格对比 · <kbd class="keycap">1</kbd>-<kbd class="keycap">4</kbd> 选槽 · <kbd class="keycap">E</kbd>/<kbd class="keycap">Space</kbd>/<kbd class="keycap">K</kbd> 本屏晋级 · <kbd class="keycap">Shift</kbd>+<kbd class="keycap" data-keycap="drop">X</kbd> 本屏全不要 · <kbd class="keycap">Z</kbd> 撤回 · <kbd class="keycap">M</kbd> 静音 · <kbd class="keycap">V</kbd> 重播 Live · <kbd class="keycap">Enter</kbd> 缩放 · <kbd class="keycap">Q</kbd> 组列表 · <kbd class="keycap">I</kbd> 详情（单图视频用 <kbd class="keycap">I</kbd>/<kbd class="keycap">O</kbd> 设裁剪起终点） · <kbd class="keycap">Esc</kbd> 返回</p>
             <p id="shortcut-note" class="note" role="status" hidden></p>
           </div>
           <div class="lib-card" id="calibrate-card" hidden>
@@ -810,7 +845,8 @@
               <h3>暗房面板</h3>
               <ul>
                 <li><span>展开 / 收起组列表</span><span class="shortcut-modal-keys"><kbd class="keycap">Q</kbd></span></li>
-                <li><span>展开 / 收起照片详情</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd></span></li>
+                <li><span>展开 / 收起照片详情（非单图视频）</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd></span></li>
+                <li><span>单图视频设裁剪起点 / 终点</span><span class="shortcut-modal-keys"><kbd class="keycap">I</kbd> <kbd class="keycap">O</kbd></span></li>
                 <li><span>切换 1 / 2 / 4 格对比</span><span class="shortcut-modal-keys"><kbd class="keycap">D</kbd></span></li>
                 <li><span>聚焦对比槽位</span><span class="shortcut-modal-keys"><kbd class="keycap">1</kbd>–<kbd class="keycap">4</kbd></span></li>
                 <li><span>本屏晋级（留选汰余）</span><span class="shortcut-modal-keys"><kbd class="keycap">E</kbd> <kbd class="keycap">Space</kbd> <kbd class="keycap">K</kbd></span></li>
@@ -879,6 +915,8 @@
     <symbol id="icon-volume-2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
     <symbol id="icon-volume-x" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></symbol>
     <symbol id="icon-film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 16 12 10 15 10 9"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4"/></symbol>
+    <symbol id="icon-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></symbol>
     <symbol id="icon-sort" viewBox="0 0 24 24"><path d="M3 7h12"/><path d="M3 12h9"/><path d="M3 17h6"/><path d="m17 14 3 3 3-3"/><path d="M20 7v10"/></symbol>
     <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
   </svg>

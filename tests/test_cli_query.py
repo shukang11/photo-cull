@@ -151,3 +151,79 @@ def test_search_places_and_show_readonly_cli_contracts(
     err_payload = json_payload(missing_run)
     assert err_payload["command"] == "show"
     assert err_payload["error"]["kind"] == "not_found"
+
+
+def _video_row(db_path: Path) -> tuple[int, int]:
+    with store.connect(db_path) as db:
+        row = db.execute(
+            "SELECT id, size FROM photo WHERE media_kind = 'video'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), int(row[1])
+
+
+def test_show_reports_video_trim_json(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    _, db_path = _build_demo_folder(library, tmp_path)
+    video_id, _ = _video_row(db_path)
+
+    before = cull(["show", str(video_id), "--db", str(db_path), "--format", "json"])
+    assert before.exit_code == 0
+    assert json_payload(before)["data"]["trim"] is None
+
+    store.upsert_video_trim(db_path, video_id, start_ms=2_000, end_ms=7_500)
+
+    after = cull(["show", str(video_id), "--db", str(db_path), "--format", "json"])
+    assert after.exit_code == 0
+    assert json_payload(after)["data"]["trim"] == {
+        "start_ms": 2_000,
+        "end_ms": 7_500,
+    }
+
+
+def test_purge_preview_reports_trim_candidates_json(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    _, db_path = _build_demo_folder(library, tmp_path)
+    video_id, size = _video_row(db_path)
+    store.upsert_video_trim(db_path, video_id, start_ms=2_000, end_ms=7_500)
+    expected = store.estimate_trim_saved_bytes(size, 12_500, 2_000, 7_500)
+    assert expected > 0
+
+    preview = cull(["purge", "--db", str(db_path), "--format", "json"])
+    assert preview.exit_code == 0
+    payload = json_payload(preview)["data"]
+    assert payload["applied"] is False
+    assert len(payload["trim_candidates"]) == 1
+    candidate = payload["trim_candidates"][0]
+    assert candidate["photo_id"] == video_id
+    assert candidate["start_ms"] == 2_000
+    assert candidate["end_ms"] == 7_500
+    assert payload["estimated_trim_saved_bytes"] == expected
+
+    text_preview = cull(["purge", "--db", str(db_path)])
+    assert text_preview.exit_code == 0
+    assert "待裁剪 1 条" in text_preview.stdout
+    assert str(expected) in text_preview.stdout
+
+
+def test_purge_apply_reports_trim_applied_json(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, db_path = _build_demo_folder(library, tmp_path)
+    video_id, _ = _video_row(db_path)
+    store.upsert_video_trim(db_path, video_id, start_ms=2_000, end_ms=7_500)
+    backend = FakeVideoBackend(available=True)
+    monkeypatch.setattr("cull.video.default_backend", lambda: backend)
+
+    applied_run = cull(["purge", "--db", str(db_path), "--apply", "--format", "json"])
+    assert applied_run.exit_code == 0
+    payload = json_payload(applied_run)["data"]
+    assert payload["applied"] is True
+    assert len(payload["trim_applied"]) == 1
+    applied = payload["trim_applied"][0]
+    assert applied["photo_id"] == video_id
+    assert applied["derived_photo_id"] != video_id
+    assert Path(applied["derived_path"]).is_file()
+    assert payload["trim_skipped"] == []

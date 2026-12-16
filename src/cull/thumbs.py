@@ -72,3 +72,45 @@ class ThumbnailCache:
         key = f"{path}|{mtime_ns}|{size_on_disk}|{thumb_size}".encode()
         digest = hashlib.sha256(key).hexdigest()
         return self._root / digest[:2] / f"{digest}.jpg"
+
+
+def get_or_create_filmstrip(
+    cache_dir: Path,
+    content_hash: str,
+    source: Path,
+    *,
+    backend: video.VideoBackend,
+    duration_ms: int | None,
+    frames: int = 12,
+    height: int = 72,
+) -> Path:
+    """按内容哈希缓存视频胶片条 JPEG；首次生成先写 ``.part`` 再原子替换。
+
+    ``cache_dir`` 是缩略图根目录（即 ``thumbs/``），目标路径为
+    ``cache_dir/filmstrip/<hash[:2]>/<hash>.jpg``（非默认尺寸会附加参数后缀，
+    避免不同规格互相覆盖）。命中缓存时不调用 ``backend``。
+    """
+    normalized_frames = max(1, frames)
+    normalized_height = max(16, height)
+    suffix = "" if (normalized_frames == 12 and normalized_height == 72) else (
+        f"_{normalized_frames}x{normalized_height}"
+    )
+    target = (
+        cache_dir
+        / "filmstrip"
+        / content_hash[:2]
+        / f"{content_hash}{suffix}.jpg"
+    )
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    payload = backend.extract_filmstrip(
+        source,
+        duration_ms=duration_ms,
+        frames=normalized_frames,
+        height=normalized_height,
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f"{target.name}.part")
+    part.write_bytes(payload)
+    part.replace(target)
+    return target

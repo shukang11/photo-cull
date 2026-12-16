@@ -35,6 +35,8 @@ quarantine_companion（隔离批次里的伴生台账）。
 版本 15 = 独立视频：photo.media_kind / duration_ms / video_codec。
 版本 16 = 本地语义检索与场地标注：video_frame_embedding（float16 视频关键帧向量）与
 photo_place（GPS / 目录 / 手工场地标签）。
+版本 17 = v0.4 独立视频无损裁剪：video_trim（两阶段裁剪区间）与 quarantine_item
+的 action / derived_photo_id（decision_id 放宽为可空以承载 trim 隔离项）。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -46,6 +48,7 @@ import json
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal, cast
@@ -413,6 +416,48 @@ CREATE INDEX IF NOT EXISTS idx_photo_place_name
     ON photo_place (place_name);
 """
 
+_VIDEO_TRIM_DDL = """
+CREATE TABLE IF NOT EXISTS video_trim (
+    photo_id   INTEGER PRIMARY KEY REFERENCES photo(id),
+    start_ms   INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms     INTEGER NOT NULL CHECK (end_ms > start_ms),
+    updated_at TEXT    NOT NULL
+);
+
+PRAGMA foreign_keys = OFF;
+
+CREATE TABLE quarantine_item_v17 (
+    id               INTEGER PRIMARY KEY,
+    batch_id         INTEGER NOT NULL REFERENCES quarantine_batch(id),
+    photo_id         INTEGER NOT NULL REFERENCES photo(id),
+    decision_id      INTEGER REFERENCES decision(id),
+    original_path    TEXT    NOT NULL,
+    quarantine_path  TEXT    NOT NULL,
+    content_hash     TEXT    NOT NULL,
+    moved_at         TEXT    NOT NULL,
+    restored_at      TEXT,
+    restore_reason   TEXT,
+    action           TEXT    NOT NULL DEFAULT 'drop' CHECK (action IN ('drop', 'trim')),
+    derived_photo_id INTEGER REFERENCES photo(id)
+);
+
+INSERT INTO quarantine_item_v17 (
+    id, batch_id, photo_id, decision_id, original_path, quarantine_path,
+    content_hash, moved_at, restored_at, restore_reason, action, derived_photo_id
+)
+SELECT id, batch_id, photo_id, decision_id, original_path, quarantine_path,
+       content_hash, moved_at, restored_at, restore_reason, 'drop', NULL
+FROM quarantine_item;
+
+DROP TABLE quarantine_item;
+ALTER TABLE quarantine_item_v17 RENAME TO quarantine_item;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_item_active
+    ON quarantine_item(photo_id) WHERE restored_at IS NULL;
+
+PRAGMA foreign_keys = ON;
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -429,6 +474,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (14, _COMPANION_DDL),
     (15, _VIDEO_DDL),
     (16, _SEMANTIC_SEARCH_DDL),
+    (17, _VIDEO_TRIM_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 
@@ -456,6 +502,300 @@ def _migrate(connection: sqlite3.Connection) -> None:
             connection.executescript(script)
             # PRAGMA 不支持占位符；target 来自本文件的常量，不是外部输入。
             connection.execute(f"PRAGMA user_version = {target}")
+
+
+# ----------------------------------------------------------- 视频无损裁剪（v17）
+
+
+def estimate_trim_saved_bytes(
+    size: int, duration_ms: int, start_ms: int, end_ms: int
+) -> int:
+    """按保留时长比例估算无损流拷贝可省下的字节数（边界兜底 >= 0）。"""
+    if size <= 0 or duration_ms <= 0:
+        return 0
+    kept_ratio = (end_ms - start_ms) / duration_ms
+    return max(0, round(size * (1 - kept_ratio)))
+
+
+@dataclass(frozen=True)
+class VideoTrim:
+    photo_id: int
+    start_ms: int
+    end_ms: int
+    updated_at: str
+    estimated_saved_bytes: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "photo_id": self.photo_id,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "updated_at": self.updated_at,
+            "estimated_saved_bytes": self.estimated_saved_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class PendingTrim:
+    photo_id: int
+    path: str
+    size: int
+    duration_ms: int
+    start_ms: int
+    end_ms: int
+    updated_at: str
+    estimated_saved_bytes: int
+    content_hash: str
+    starred: bool
+    locked: bool
+
+
+@dataclass(frozen=True)
+class TrimRegistration:
+    new_photo_id: int
+    reused_frames: int
+
+
+def upsert_video_trim(
+    db_path: Path, photo_id: int, *, start_ms: int, end_ms: int
+) -> VideoTrim:
+    """记录或更新一条独立视频的待裁剪区间；只写库，不碰磁盘。"""
+    with connect(db_path.resolve()) as db:
+        row = db.execute(
+            "SELECT p.size, p.media_kind, p.duration_ms, p.missing_at,"
+            " EXISTS(SELECT 1 FROM quarantine_item q"
+            "   WHERE q.photo_id = p.id AND q.restored_at IS NULL)"
+            " FROM photo p WHERE p.id = ?",
+            (photo_id,),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"库里没有 id={photo_id} 的照片")
+        size = int(row[0])
+        media_kind = str(row[1])
+        duration_ms = _opt_int(row[2])
+        missing_at = _opt_str(row[3])
+        quarantined = bool(row[4])
+        if missing_at is not None or quarantined:
+            raise ValueError("目标已缺失或处于隔离区，不能设置裁剪区间")
+        if media_kind != "video":
+            raise ValueError("仅独立视频支持无损裁剪")
+        if duration_ms is None or duration_ms <= 0:
+            raise ValueError("视频缺少有效时长，不能设置裁剪区间")
+        if not (0 <= start_ms < end_ms <= duration_ms):
+            raise ValueError("裁剪区间不合法：需满足 0 <= start_ms < end_ms <= duration_ms")
+        if start_ms == 0 and end_ms == duration_ms:
+            raise ValueError("裁剪区间不能覆盖全长")
+        updated_at = datetime.now(UTC).isoformat(timespec="seconds")
+        db.execute(
+            "INSERT INTO video_trim (photo_id, start_ms, end_ms, updated_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(photo_id) DO UPDATE SET"
+            " start_ms = excluded.start_ms, end_ms = excluded.end_ms,"
+            " updated_at = excluded.updated_at",
+            (photo_id, start_ms, end_ms, updated_at),
+        )
+    return VideoTrim(
+        photo_id=photo_id,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        updated_at=updated_at,
+        estimated_saved_bytes=estimate_trim_saved_bytes(
+            size, duration_ms, start_ms, end_ms
+        ),
+    )
+
+
+def clear_video_trim(db_path: Path, photo_id: int) -> bool:
+    """清除待裁剪标记（幂等）；返回清除前是否存在记录。"""
+    with connect(db_path.resolve()) as db:
+        cursor = db.execute("DELETE FROM video_trim WHERE photo_id = ?", (photo_id,))
+        return cursor.rowcount > 0
+
+
+def list_pending_trims(conn: sqlite3.Connection) -> list[PendingTrim]:
+    """列出活跃且应执行的待裁剪视频（淘汰优先：未锁定的 drop 排除）。"""
+    rows = conn.execute(
+        """
+        SELECT vt.photo_id, p.path, p.size, p.duration_ms,
+               vt.start_ms, vt.end_ms, vt.updated_at, p.content_hash,
+               EXISTS(SELECT 1 FROM photo_mark pm
+                      WHERE pm.photo_id = p.id AND pm.kind = 'star'
+                        AND pm.undone_at IS NULL),
+               EXISTS(SELECT 1 FROM photo_mark pm
+                      WHERE pm.photo_id = p.id AND pm.kind = 'lock'
+                        AND pm.undone_at IS NULL)
+        FROM video_trim vt
+        JOIN photo p ON p.id = vt.photo_id
+        WHERE p.missing_at IS NULL
+          AND p.media_kind = 'video'
+          AND p.duration_ms IS NOT NULL AND p.duration_ms > 0
+          AND NOT EXISTS (
+              SELECT 1 FROM quarantine_item qi
+              WHERE qi.photo_id = p.id AND qi.restored_at IS NULL
+          )
+          AND (
+              EXISTS(SELECT 1 FROM photo_mark pm
+                     WHERE pm.photo_id = p.id AND pm.kind = 'lock'
+                       AND pm.undone_at IS NULL)
+              OR NOT EXISTS (
+                  SELECT 1 FROM decision d
+                  WHERE d.photo_id = p.id AND d.undone_at IS NULL
+                    AND d.action = 'drop'
+                    AND d.id = (
+                        SELECT MAX(id) FROM decision
+                        WHERE photo_id = p.id AND undone_at IS NULL
+                    )
+              )
+          )
+        ORDER BY vt.photo_id
+        """
+    ).fetchall()
+    pending: list[PendingTrim] = []
+    for row in rows:
+        duration_ms = int(row[3])
+        start_ms = int(row[4])
+        end_ms = int(row[5])
+        size = int(row[2])
+        pending.append(
+            PendingTrim(
+                photo_id=int(row[0]),
+                path=str(row[1]),
+                size=size,
+                duration_ms=duration_ms,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                updated_at=str(row[6]),
+                estimated_saved_bytes=estimate_trim_saved_bytes(
+                    size, duration_ms, start_ms, end_ms
+                ),
+                content_hash=str(row[7]),
+                starred=bool(row[8]),
+                locked=bool(row[9]),
+            )
+        )
+    return pending
+
+
+def register_trimmed_video(
+    conn: sqlite3.Connection,
+    *,
+    source_photo_id: int,
+    new_path: str,
+    size: int,
+    mtime_ns: int,
+    content_hash: str,
+    width: int | None,
+    height: int | None,
+    duration_ms: int | None,
+    video_codec: str | None,
+    actual_start_ms: int,
+    actual_end_ms: int,
+    taken_local: str | None = None,
+    taken_at_utc: str | None = None,
+    device_key: str | None = None,
+) -> TrimRegistration:
+    """在调用方事务内把新成片入库，并继承原片的标注、场地与窗口内语义向量。"""
+    source = conn.execute(
+        "SELECT taken_local, taken_offset, taken_at_utc, subsec, subsec_known, device_key"
+        " FROM photo WHERE id = ?",
+        (source_photo_id,),
+    ).fetchone()
+    if source is None:
+        raise LookupError(f"库里没有 id={source_photo_id} 的源视频")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    resolved_local = taken_local if taken_local is not None else _opt_str(source[0])
+    resolved_offset = _opt_str(source[1])
+    resolved_utc = taken_at_utc if taken_at_utc is not None else _opt_str(source[2])
+    resolved_subsec = _opt_str(source[3])
+    resolved_subsec_known = bool(source[4])
+    resolved_device = device_key if device_key is not None else _opt_str(source[5])
+
+    new_row = conn.execute(
+        """
+        INSERT INTO photo (
+            path, size, mtime_ns, content_hash, indexed_at,
+            width, height, device_key,
+            taken_local, taken_offset, taken_at_utc, subsec, subsec_known,
+            metadata_extracted, missing_at, media_kind, duration_ms, video_codec
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 'video', ?, ?)
+        RETURNING id
+        """,
+        (
+            new_path,
+            size,
+            mtime_ns,
+            content_hash,
+            now_iso,
+            width,
+            height,
+            resolved_device,
+            resolved_local,
+            resolved_offset,
+            resolved_utc,
+            resolved_subsec,
+            int(resolved_subsec_known),
+            duration_ms,
+            video_codec,
+        ),
+    ).fetchone()
+    if new_row is None:
+        raise RuntimeError("写入裁剪后的 photo 失败")
+    new_photo_id = int(new_row[0])
+
+    conn.execute(
+        "INSERT INTO photo_place (photo_id, lat, lon, place_name, source, updated_at)"
+        " SELECT ?, lat, lon, place_name, source, updated_at"
+        " FROM photo_place WHERE photo_id = ?",
+        (new_photo_id, source_photo_id),
+    )
+
+    conn.execute(
+        "INSERT OR IGNORE INTO group_member (group_id, photo_id)"
+        " SELECT group_id, ? FROM group_member WHERE photo_id = ?",
+        (new_photo_id, source_photo_id),
+    )
+
+    marks = conn.execute(
+        "SELECT kind FROM photo_mark WHERE photo_id = ? AND undone_at IS NULL"
+        " ORDER BY id",
+        (source_photo_id,),
+    ).fetchall()
+    for mark_row in marks:
+        conn.execute(
+            "INSERT INTO photo_mark (photo_id, kind, at) VALUES (?, ?, ?)",
+            (new_photo_id, str(mark_row[0]), now_iso),
+        )
+
+    decision_row = conn.execute(
+        "SELECT action FROM decision WHERE photo_id = ? AND undone_at IS NULL"
+        " ORDER BY id DESC LIMIT 1",
+        (source_photo_id,),
+    ).fetchone()
+    if decision_row is not None and str(decision_row[0]) == "keep":
+        conn.execute(
+            "INSERT INTO decision (photo_id, action, at) VALUES (?, 'keep', ?)",
+            (new_photo_id, now_iso),
+        )
+
+    shifted = conn.execute(
+        "INSERT OR IGNORE INTO video_frame_embedding"
+        " (photo_id, offset_ms, kind, dim, vec, computed_at)"
+        " SELECT ?, offset_ms - ?, kind, dim, vec, computed_at"
+        " FROM video_frame_embedding"
+        " WHERE photo_id = ? AND offset_ms >= ? AND offset_ms <= ?",
+        (
+            new_photo_id,
+            actual_start_ms,
+            source_photo_id,
+            actual_start_ms,
+            actual_end_ms,
+        ),
+    )
+    reused_frames = max(0, int(shifted.rowcount))
+
+    conn.execute("DELETE FROM video_trim WHERE photo_id = ?", (source_photo_id,))
+    return TrimRegistration(new_photo_id=new_photo_id, reused_frames=reused_frames)
 
 
 # --------------------------------------------------------------- 伴生文件（v14）
@@ -822,6 +1162,7 @@ class PhotoEntry:
     shadow_clip: float | None = None
     place_name: str | None = None
     place_source: str | None = None
+    trim: dict[str, int] | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -850,6 +1191,7 @@ class PhotoEntry:
             "shadow_clip": self.shadow_clip,
             "place_name": self.place_name,
             "place_source": self.place_source,
+            "trim": self.trim,
         }
 
 
@@ -1438,7 +1780,7 @@ SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
        (SELECT d.id FROM decision d
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
        p.media_kind, p.duration_ms, s.value, sh.value, ss.value,
-       pl.place_name, pl.source
+       pl.place_name, pl.source, vt.start_ms, vt.end_ms
 FROM group_member m
 JOIN photo_group g ON g.id = m.group_id
 JOIN photo p ON p.id = m.photo_id
@@ -1446,6 +1788,7 @@ LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'
 LEFT JOIN score sh ON sh.photo_id = p.id AND sh.signal = 'highlight_clip'
 LEFT JOIN score ss ON ss.photo_id = p.id AND ss.signal = 'shadow_clip'
 LEFT JOIN photo_place pl ON pl.photo_id = p.id
+LEFT JOIN video_trim vt ON vt.photo_id = p.id
 """
 
 
@@ -1531,6 +1874,13 @@ def _photo_entry(
     photo_id = _require_int(row[2])
     briefs = companions.get(photo_id, ())
     is_video = str(row[14]) == "video"
+    trim_start = _opt_int(row[21])
+    trim_end = _opt_int(row[22])
+    trim = (
+        {"start_ms": trim_start, "end_ms": trim_end}
+        if trim_start is not None and trim_end is not None
+        else None
+    )
     return PhotoEntry(
         id=_require_int(row[2]),
         path=str(row[3]),
@@ -1555,6 +1905,7 @@ def _photo_entry(
         shadow_clip=None if is_video else _opt_float(row[18]),
         place_name=_opt_str(row[19]),
         place_source=_opt_str(row[20]),
+        trim=trim,
     )
 
 
@@ -1697,6 +2048,7 @@ class PhotoDetail:
     group_id: int | None
     group_reason: str | None
     group_members: tuple[dict[str, object], ...]
+    trim: dict[str, int] | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -1716,6 +2068,7 @@ class PhotoDetail:
             ],
             "decision": self.photo.decision,
             "marks": list(self.photo.marks),
+            "trim": self.trim,
         }
 
 
@@ -1731,7 +2084,7 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         " p.media_kind, p.duration_ms, p.video_codec, p.missing_at,"
         " s.value, sh.value, ss.value,"
         " pl.place_name, pl.source, pl.lat, pl.lon,"
-        " m.group_id, g.reason"
+        " m.group_id, g.reason, vt.start_ms, vt.end_ms"
         " FROM photo p"
         " LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'"
         " LEFT JOIN score sh ON sh.photo_id = p.id AND sh.signal = 'highlight_clip'"
@@ -1739,6 +2092,7 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         " LEFT JOIN photo_place pl ON pl.photo_id = p.id"
         " LEFT JOIN group_member m ON m.photo_id = p.id"
         " LEFT JOIN photo_group g ON g.id = m.group_id"
+        " LEFT JOIN video_trim vt ON vt.photo_id = p.id"
         " WHERE p.id = ?",
         (photo_id,),
     ).fetchone()
@@ -1753,6 +2107,13 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
     is_video = str(row[13]) == "video"
     place_name = _opt_str(row[20])
     place_source = _opt_str(row[21])
+    trim_start = _opt_int(row[26])
+    trim_end = _opt_int(row[27])
+    trim = (
+        {"start_ms": trim_start, "end_ms": trim_end}
+        if trim_start is not None and trim_end is not None
+        else None
+    )
     entry = PhotoEntry(
         id=pid,
         path=str(row[1]),
@@ -1777,6 +2138,7 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         shadow_clip=None if is_video else _opt_float(row[19]),
         place_name=place_name,
         place_source=place_source,
+        trim=trim,
     )
     place_payload: dict[str, object] | None = (
         {
@@ -1818,6 +2180,7 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         group_id=group_id,
         group_reason=group_reason,
         group_members=tuple(siblings),
+        trim=trim,
     )
 
 
@@ -2008,10 +2371,16 @@ def overview_stats(db_path: Path) -> dict[str, object]:
                 unviewed_count += 1
                 bucket["unviewed"] += 1
 
+        pending_trims = list_pending_trims(db)
+        pending_trim_count = len(pending_trims)
+        trim_releasable_bytes = sum(
+            trim.estimated_saved_bytes for trim in pending_trims
+        )
+
         active_count = dropped_count + kept_viewed_count + unviewed_count
         total_photos = quarantined_count + active_count
         total_bytes = active_bytes + quarantined_bytes
-        releasable_bytes = dropped_bytes + quarantined_bytes
+        releasable_bytes = dropped_bytes + quarantined_bytes + trim_releasable_bytes
 
         # 分组概况与按来源拆解（单一口径进度：组复核）
         group_rows = db.execute(
@@ -2176,6 +2545,7 @@ def overview_stats(db_path: Path) -> dict[str, object]:
                 "missing": missing_count,
                 "starred": starred_count,
                 "locked": locked_count,
+                "pending_trims": pending_trim_count,
                 "has_activity": has_activity,
             },
             "bytes": {
@@ -2183,6 +2553,7 @@ def overview_stats(db_path: Path) -> dict[str, object]:
                 "active": active_bytes,
                 "dropped": dropped_bytes,
                 "quarantined": quarantined_bytes,
+                "trim_releasable": trim_releasable_bytes,
                 "releasable": releasable_bytes,
             },
             "groups": {

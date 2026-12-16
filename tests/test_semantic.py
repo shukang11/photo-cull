@@ -41,6 +41,7 @@ class FakeVideoBackend:
         self.durations_by_name = durations_by_name or {}
         self.frames_by_name = frames_by_name or {}
         self.keyframe_calls: list[tuple[str, int | None, int]] = []
+        self.filmstrip_calls: list[tuple[str, int | None, int, int]] = []
 
     def is_available(self) -> bool:
         return self.available
@@ -60,6 +61,23 @@ class FakeVideoBackend:
 
     def extract_poster(self, path: Path, size: int) -> bytes:
         return _FAKE_JPEG
+
+    def extract_filmstrip(
+        self,
+        path: Path,
+        *,
+        duration_ms: int | None,
+        frames: int = 12,
+        height: int = 72,
+    ) -> bytes:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        self.filmstrip_calls.append((path.name, duration_ms, frames, height))
+        buf = io.BytesIO()
+        _solid_image((40, 80, 120), (max(1, frames) * height, height)).save(
+            buf, format="JPEG", quality=85
+        )
+        return buf.getvalue()
 
     def extract_keyframes(
         self,
@@ -88,6 +106,26 @@ class FakeVideoBackend:
     ) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"fake-mp4")
+
+    def trim_copy(
+        self, source: Path, dest: Path, *, start_ms: int, end_ms: int
+    ) -> video.TrimCopyResult:
+        if not self.available:
+            raise video.VideoUnavailableError("unavailable")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"fake-mp4")
+        return video.TrimCopyResult(
+            output_path=dest,
+            duration_ms=end_ms - start_ms,
+            size_bytes=8,
+            width=1920,
+            height=1080,
+            codec="h264",
+            actual_start_ms=start_ms,
+            actual_end_ms=end_ms,
+            device="Apple|iPhone 15 Pro|",
+            taken=None,
+        )
 
 
 class FakeSemanticEncoder:
