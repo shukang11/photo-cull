@@ -1026,3 +1026,123 @@ def test_search_library_vector_cache_invalidation(
     third = semantic.search_library(db_path, query="蓝", encoder=encoder)
     assert rebuilds["n"] == 2, "新增向量后缓存签名失效并重建"
     assert [hit.photo_id for hit in third.hits] == [by_name["blue.jpg"]]
+
+
+def test_search_library_hybrid_fts_and_vector_fusion(tmp_path: Path) -> None:
+    """FTS5 召回 OCR/标签，且同时命中向量与 FTS5 的条目获得联合提权。"""
+    import struct
+
+    class _HybridEncoder:
+        kind = semantic.SIGLIP2_KIND
+        dim = 4
+
+        def is_available(self) -> bool:
+            return True
+
+        def encode_images(self, images: Sequence[Image.Image]) -> list[bytes]:
+            out: list[bytes] = []
+            for img in images:
+                r, g, _b = img.convert("RGB").getpixel((0, 0))  # type: ignore[misc]
+                if r > 200 and g > 200:
+                    vec = (0.95, 0.05, 0.0, 0.0)
+                elif r > 200:
+                    vec = (1.0, 0.0, 0.0, 0.0)
+                else:
+                    vec = (0.0, 1.0, 0.0, 0.0)
+                out.append(struct.pack("<4f", *vec))
+            return out
+
+        def encode_text(self, text: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0]
+
+    folder = tmp_path / "hybrid"
+    folder.mkdir()
+    _write_jpeg(folder / "vector_only.jpg", (240, 10, 10))
+    _write_jpeg(folder / "both.jpg", (240, 240, 10))
+    _write_jpeg(folder / "fts_only.jpg", (10, 240, 10))
+    db_path = tmp_path / "hybrid.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    encoder = _HybridEncoder()
+    semantic.index_semantic(
+        db_path, encoder=encoder, video_backend=FakeVideoBackend(), stages=("photos",)
+    )
+
+    with store.connect(db_path) as db:
+        store.upsert_photo_caption(
+            db,
+            by_name["both.jpg"],
+            model_kind="fake-vlm/1",
+            summary="街角咖啡店",
+            tags=("咖啡", "星巴克"),
+            scene="街景",
+            ocr_text="星巴克",
+            computed_at="2026-03-03T10:00:00+00:00",
+        )
+        store.upsert_photo_caption(
+            db,
+            by_name["fts_only.jpg"],
+            model_kind="fake-vlm/1",
+            summary="绿色招牌",
+            tags=("招牌",),
+            scene="街景",
+            ocr_text="星巴克",
+            computed_at="2026-03-03T10:00:00+00:00",
+        )
+        db.commit()
+
+    report = semantic.search_library(db_path, query="星巴克", encoder=encoder)
+    assert report.reason_code is None
+    assert report.total == 3
+    by_id = {hit.photo_id: hit for hit in report.hits}
+    both = by_id[by_name["both.jpg"]]
+    vector_only = by_id[by_name["vector_only.jpg"]]
+    fts_only = by_id[by_name["fts_only.jpg"]]
+
+    assert both.match_sources == ("vector", "fts")
+    assert both.caption_summary == "街角咖啡店"
+    assert both.caption_tags == ("咖啡", "星巴克")
+    assert vector_only.match_sources == ("vector",)
+    assert vector_only.caption_summary is None
+    assert vector_only.caption_tags == ()
+    # 仅命中 FTS5 的条目未过向量阈值仍被召回
+    assert fts_only.match_sources == ("fts",)
+    assert fts_only.score is None
+    assert fts_only.caption_summary == "绿色招牌"
+    # 同时命中两项的条目联合提权排第一
+    assert report.hits[0].photo_id == by_name["both.jpg"]
+    assert report.filtered_low_score_count == 0
+
+    # 子串「巴克」也能精准命中 OCR 文本
+    substring = semantic.search_library(db_path, query="巴克", encoder=encoder)
+    substring_ids = {hit.photo_id for hit in substring.hits}
+    assert {by_name["both.jpg"], by_name["fts_only.jpg"]} <= substring_ids
+
+    # 即使阈值极高，FTS5 命中仍不被低分过滤丢弃
+    strict = semantic.search_library(
+        db_path, query="星巴克", encoder=encoder, min_score=1.1
+    )
+    strict_ids = {hit.photo_id for hit in strict.hits}
+    assert {by_name["both.jpg"], by_name["fts_only.jpg"]} <= strict_ids
+    assert by_name["vector_only.jpg"] not in strict_ids
+    assert strict.filtered_low_score_count == 1
+
+    # 只有 caption 索引、没有任何向量时也不报 index_empty
+    vectorless_db = tmp_path / "vectorless.sqlite"
+    scan2 = index.scan_folder(folder, vectorless_db, video_backend=FakeVideoBackend())
+    pid = next(p.id for p in scan2.photos if Path(p.path).name == "both.jpg")
+    with store.connect(vectorless_db) as db:
+        store.upsert_photo_caption(
+            db,
+            pid,
+            model_kind="fake-vlm/1",
+            summary="只有文字索引",
+            tags=("星巴克",),
+            scene="",
+            ocr_text="",
+            computed_at="2026-03-03T10:00:00+00:00",
+        )
+        db.commit()
+    caption_only = semantic.search_library(vectorless_db, query="星巴克", encoder=encoder)
+    assert caption_only.reason_code != "index_empty"
+    assert [hit.photo_id for hit in caption_only.hits] == [pid]

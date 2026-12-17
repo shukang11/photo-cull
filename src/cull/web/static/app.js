@@ -2853,6 +2853,11 @@ function renderSearchIndexStatus(status) {
   const videosIndexed = Number(status.videos_indexed || 0);
   const videosTotal = Number(status.videos_total || 0);
   let text = `索引${labels[stateName] || stateName} · 地点 ${placesDone}/${placesTotal} · 照片 ${photosIndexed}/${photosTotal} · 视频 ${videosIndexed}/${videosTotal}`;
+  if (status.vlm_available) {
+    const captionsIndexed = Number(status.captions_indexed || 0);
+    const captionsTotal = Number(status.captions_total || 0);
+    text += ` · 理解 ${captionsIndexed}/${captionsTotal}`;
+  }
   if (stateName === "error" && status.error) text += ` · ${status.error}`;
   summary.textContent = text;
   const profile = status.profile || null;
@@ -3139,6 +3144,7 @@ function renderTimeline() {
       const card = photoCard(entry.group, entry.photo, entry.index, {
         bestOffsetMs: entry.item.best_offset_ms,
       });
+      renderSearchMatchMeta(entry.item, card.card);
       grid.append(card.card);
     }
     section.append(grid);
@@ -3284,6 +3290,41 @@ function renderPhotoCorners(container, photo) {
     pill.textContent = "★";
     container.append(pill);
   }
+}
+
+function renderSearchMatchMeta(item, card) {
+  const summary = String(item.caption_summary || "").trim();
+  const tags = Array.isArray(item.caption_tags)
+    ? item.caption_tags.map((tag) => String(tag || "").trim()).filter(Boolean)
+    : [];
+  const sources = Array.isArray(item.match_sources)
+    ? item.match_sources.map((source) => String(source || "").trim()).filter(Boolean)
+    : [];
+  if (!summary && !tags.length && !sources.length) return;
+  const box = document.createElement("div");
+  box.className = "photo-search-meta";
+  const sourceLabels = { vector: "语义", fts: "文字", place: "地点" };
+  for (const source of sources) {
+    const chip = document.createElement("span");
+    chip.className = "photo-search-source";
+    chip.dataset.source = source;
+    chip.textContent = sourceLabels[source] || source;
+    box.append(chip);
+  }
+  if (summary) {
+    const summaryEl = document.createElement("span");
+    summaryEl.className = "photo-search-summary";
+    summaryEl.textContent = summary;
+    summaryEl.title = summary;
+    box.append(summaryEl);
+  }
+  for (const tag of tags) {
+    const tagEl = document.createElement("span");
+    tagEl.className = "photo-search-tag";
+    tagEl.textContent = `#${tag}`;
+    box.append(tagEl);
+  }
+  card.append(box);
 }
 
 function photoCard(group, photo, index, opts = {}) {

@@ -5267,3 +5267,42 @@ body.launch-open .app-rail {
     transition: none !important;
   }
 }
+
+/* 搜索结果里的 VLM 轻量理解标签（无值时不渲染，不占空间） */
+.photo-search-meta {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 48px);
+  pointer-events: none;
+}
+.photo-search-source,
+.photo-search-tag,
+.photo-search-summary {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(10, 10, 11, 0.78);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.photo-search-source {
+  color: var(--accent-lock);
+  border-color: var(--accent-lock-ring);
+  font-weight: 600;
+}
+.photo-search-summary {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}

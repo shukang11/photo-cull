@@ -1,4 +1,4 @@
-"""后台全自动排队索引：按「地点 → 照片 → 视频」顺序增量执行，可暂停/断点续跑。
+"""后台全自动排队索引：按「地点 → 照片 → 视频 → 理解」顺序增量执行，可暂停/断点续跑。
 
 * 单工作线程、daemon、按图库路径隔离状态；
 * 每批照片 / 每条视频检查暂停信号，暂停只停在安全边界（已提交的 batch 不回滚）；
@@ -12,10 +12,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from cull import config, hardware, places, semantic, store, video
+from cull import config, hardware, places, semantic, store, video, vlm
 
 WorkerState = Literal["idle", "running", "paused", "done", "error"]
-WorkerStage = Literal["idle", "places", "photos", "videos", "done"]
+WorkerStage = Literal["idle", "places", "photos", "videos", "captions", "done"]
 
 
 class SearchIndexStatus(TypedDict):
@@ -29,10 +29,19 @@ class SearchIndexStatus(TypedDict):
     videos_total: int
     video_frames_indexed: int
     encoder_available: bool
+    captions_indexed: int
+    captions_total: int
+    vlm_available: bool
+    vlm_model_kind: str | None
     error: str | None
 
 
-def _idle_status(encoder_available: bool) -> SearchIndexStatus:
+def _idle_status(
+    encoder_available: bool,
+    *,
+    vlm_available: bool = False,
+    vlm_model_kind: str | None = None,
+) -> SearchIndexStatus:
     return {
         "state": "idle",
         "stage": "idle",
@@ -44,6 +53,10 @@ def _idle_status(encoder_available: bool) -> SearchIndexStatus:
         "videos_total": 0,
         "video_frames_indexed": 0,
         "encoder_available": encoder_available,
+        "captions_indexed": 0,
+        "captions_total": 0,
+        "vlm_available": vlm_available,
+        "vlm_model_kind": vlm_model_kind,
         "error": None,
     }
 
@@ -57,11 +70,13 @@ class SearchIndexWorker:
         video_backend: video.VideoBackend | None = None,
         profile_provider: Callable[[], hardware.VisionProfile] | None = None,
         model_dir: Path | None = None,
+        vlm_describer: vlm.VlmDescriber | None = None,
     ) -> None:
         self._encoder = encoder
         self._video_backend = video_backend
         self._profile_provider = profile_provider
         self._model_dir = model_dir
+        self._vlm_describer = vlm_describer
         self._lock = threading.Lock()
         self._statuses: dict[str, dict[str, object]] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -87,13 +102,36 @@ class SearchIndexWorker:
     def _kind(self) -> str:
         return self._active_encoder().kind
 
+    def _active_describer(
+        self, profile: hardware.VisionProfile | None = None
+    ) -> vlm.VlmDescriber | None:
+        if self._vlm_describer is not None:
+            return self._vlm_describer
+        active_profile = self._current_profile() if profile is None else profile
+        return vlm.default_describer(active_profile)
+
+    def _vlm_status(self) -> tuple[bool, str | None]:
+        profile = self._current_profile()
+        describer = self._active_describer(profile)
+        available = bool(
+            profile.vlm_model_kind is not None
+            and describer is not None
+            and describer.is_available()
+        )
+        return available, profile.vlm_model_kind
+
     def status(self, db_path: Path | str | None = None) -> SearchIndexStatus:
         key = self._key(db_path) if db_path is not None else self._active_key
         with self._lock:
             if key is not None and key in self._statuses:
                 payload = dict(self._statuses[key])
                 return cast(SearchIndexStatus, payload)
-        return _idle_status(self._encoder_available())
+        vlm_available, vlm_model_kind = self._vlm_status()
+        return _idle_status(
+            self._encoder_available(),
+            vlm_available=vlm_available,
+            vlm_model_kind=vlm_model_kind,
+        )
 
     def start(self, db_path: Path | str, scan_root: Path | None = None) -> SearchIndexStatus:
         resolved = Path(db_path).resolve()
@@ -117,7 +155,12 @@ class SearchIndexWorker:
         event = threading.Event()
         with self._lock:
             previous = self._statuses.get(key)
-            base = _idle_status(self._encoder_available())
+            vlm_available, vlm_model_kind = self._vlm_status()
+            base = _idle_status(
+                self._encoder_available(),
+                vlm_available=vlm_available,
+                vlm_model_kind=vlm_model_kind,
+            )
             if previous is not None and previous.get("state") == "paused":
                 for field in (
                     "places_done",
@@ -127,6 +170,8 @@ class SearchIndexWorker:
                     "videos_indexed",
                     "videos_total",
                     "video_frames_indexed",
+                    "captions_indexed",
+                    "captions_total",
                 ):
                     value = previous.get(field, 0)
                     if isinstance(value, int):
@@ -311,6 +356,55 @@ class SearchIndexWorker:
             )
             if video_report.paused or pause_event.is_set():
                 self._set_paused(key, "videos")
+                return
+
+            describer = self._active_describer(profile)
+            captions_enabled = bool(
+                profile.vlm_model_kind is not None
+                and describer is not None
+                and describer.is_available()
+            )
+            self._update(
+                key,
+                vlm_available=captions_enabled,
+                vlm_model_kind=profile.vlm_model_kind,
+            )
+            if not captions_enabled or describer is None:
+                self._update(key, state="done", stage="done", error=None)
+                return
+
+            with store.connect(db_path.resolve()) as db:
+                caption_stats = store.caption_index_stats(db)
+            self._update(
+                key,
+                stage="captions",
+                captions_indexed=caption_stats.indexed,
+                captions_total=caption_stats.total,
+            )
+            if pause_event.is_set():
+                self._set_paused(key, "captions")
+                return
+            caption_report = vlm.index_captions(
+                db_path,
+                describer=describer,
+                video_backend=self._video_backend,
+                thumbs_root=thumbs_root,
+                profile=profile,
+                should_stop=pause_event.is_set,
+                on_progress=lambda done, total: self._update(
+                    key, captions_indexed=done, captions_total=total
+                ),
+            )
+            with store.connect(db_path.resolve()) as db:
+                caption_stats = store.caption_index_stats(db)
+            self._update(
+                key,
+                captions_indexed=caption_stats.indexed,
+                captions_total=caption_stats.total,
+                vlm_available=caption_report.available,
+            )
+            if caption_report.paused or pause_event.is_set():
+                self._set_paused(key, "captions")
                 return
             self._update(key, state="done", stage="done", error=None)
         except Exception as exc:

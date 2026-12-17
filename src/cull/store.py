@@ -37,6 +37,8 @@ quarantine_companion（隔离批次里的伴生台账）。
 photo_place（GPS / 目录 / 手工场地标签）。
 版本 17 = v0.4 独立视频无损裁剪：video_trim（两阶段裁剪区间）与 quarantine_item
 的 action / derived_photo_id（decision_id 放宽为可空以承载 trim 隔离项）。
+版本 18 = v0.5 Phase 2B：photo_caption（VLM 结构化理解）与 photo_caption_fts
+（FTS5 中英文 1/2-gram 全文检索索引）。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -45,13 +47,14 @@ web 层不许写 SQL（模块契约第五节），所以读的形状在这里定
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from cull import signals, video
 from cull.cluster import TakenAt
@@ -458,6 +461,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_item_active
 PRAGMA foreign_keys = ON;
 """
 
+_CAPTION_DDL = """
+CREATE TABLE IF NOT EXISTS photo_caption (
+    photo_id      INTEGER PRIMARY KEY REFERENCES photo(id) ON DELETE CASCADE,
+    model_kind    TEXT    NOT NULL,
+    summary       TEXT    NOT NULL,
+    tags          TEXT    NOT NULL,
+    scene         TEXT    NOT NULL,
+    ocr_text      TEXT    NOT NULL,
+    search_tokens TEXT    NOT NULL,
+    computed_at   TEXT    NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS photo_caption_fts USING fts5(
+    photo_id UNINDEXED,
+    search_tokens
+);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -475,8 +496,10 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (15, _VIDEO_DDL),
     (16, _SEMANTIC_SEARCH_DDL),
     (17, _VIDEO_TRIM_DDL),
+    (18, _CAPTION_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
+SCHEMA_VERSION: Final = _LATEST_VERSION
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -2181,6 +2204,207 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         group_reason=group_reason,
         group_members=tuple(siblings),
         trim=trim,
+    )
+
+
+_FTS_TOKEN_RE: Final = re.compile(
+    r"[A-Za-z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+"
+)
+
+
+def tokenize_for_fts(text: str) -> str:
+    """纯 Python 中英文混合分词：英文/数字保留整词，中文生成 1-gram + 2-gram。
+
+    中文没有空格分词，FTS5 默认 unicode61 会把连续汉字当成一个超长词元，
+    导致任意子串（例如招牌 OCR 的「巴克」）都无法命中。这里把每个连续中文
+    片段拆成单字与相邻双字，以空格分隔写入 FTS，查询侧复用同一函数即可
+    做到零外部依赖的精准子串检索。
+    """
+    tokens: list[str] = []
+    for match in _FTS_TOKEN_RE.finditer(text):
+        piece = match.group(0)
+        if piece[0].isascii():
+            tokens.append(piece.lower())
+            continue
+        chars = list(piece)
+        tokens.extend(chars)
+        tokens.extend(chars[i] + chars[i + 1] for i in range(len(chars) - 1))
+    return " ".join(tokens)
+
+
+@dataclass(frozen=True)
+class PhotoCaption:
+    """一条 VLM 结构化理解记录。"""
+
+    photo_id: int
+    model_kind: str
+    summary: str
+    tags: tuple[str, ...]
+    scene: str
+    ocr_text: str
+    search_tokens: str
+    computed_at: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "photo_id": self.photo_id,
+            "model_kind": self.model_kind,
+            "summary": self.summary,
+            "tags": list(self.tags),
+            "scene": self.scene,
+            "ocr_text": self.ocr_text,
+            "computed_at": self.computed_at,
+        }
+
+
+@dataclass(frozen=True)
+class CaptionIndexStats:
+    """caption 索引覆盖统计（仅计活跃媒体）。"""
+
+    total: int
+    indexed: int
+    models: tuple[str, ...] = ()
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "total": self.total,
+            "indexed": self.indexed,
+            "models": list(self.models),
+        }
+
+
+def _parse_tags(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        return tuple(part.strip() for part in raw.replace("、", ",").split(",") if part.strip())
+    if isinstance(loaded, list):
+        return tuple(str(item).strip() for item in loaded if str(item).strip())
+    return ()
+
+
+def upsert_photo_caption(
+    db: sqlite3.Connection,
+    photo_id: int,
+    *,
+    model_kind: str,
+    summary: str,
+    tags: Iterable[str] | str,
+    scene: str,
+    ocr_text: str,
+    computed_at: str | None = None,
+) -> PhotoCaption:
+    """写入/更新单条 caption 并同步 FTS5 索引（调用方负责 commit）。"""
+    if isinstance(tags, str):
+        raw_tags: Iterable[str] = tags.replace("、", ",").split(",")
+    else:
+        raw_tags = tags
+    tag_tuple = tuple(dict.fromkeys(tag.strip() for tag in raw_tags if tag.strip()))
+    timestamp = computed_at or datetime.now(UTC).isoformat(timespec="seconds")
+    search_text = " ".join(part for part in (summary, scene, ocr_text, *tag_tuple) if part)
+    search_tokens = tokenize_for_fts(search_text)
+    tags_json = json.dumps(list(tag_tuple), ensure_ascii=False)
+    db.execute(
+        "INSERT INTO photo_caption"
+        " (photo_id, model_kind, summary, tags, scene, ocr_text, search_tokens, computed_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(photo_id) DO UPDATE SET"
+        " model_kind = excluded.model_kind,"
+        " summary = excluded.summary,"
+        " tags = excluded.tags,"
+        " scene = excluded.scene,"
+        " ocr_text = excluded.ocr_text,"
+        " search_tokens = excluded.search_tokens,"
+        " computed_at = excluded.computed_at",
+        (photo_id, model_kind, summary, tags_json, scene, ocr_text, search_tokens, timestamp),
+    )
+    db.execute("DELETE FROM photo_caption_fts WHERE photo_id = ?", (photo_id,))
+    db.execute(
+        "INSERT INTO photo_caption_fts (photo_id, search_tokens) VALUES (?, ?)",
+        (photo_id, search_tokens),
+    )
+    return PhotoCaption(
+        photo_id=photo_id,
+        model_kind=model_kind,
+        summary=summary,
+        tags=tag_tuple,
+        scene=scene,
+        ocr_text=ocr_text,
+        search_tokens=search_tokens,
+        computed_at=timestamp,
+    )
+
+
+def get_photo_caption(
+    db: sqlite3.Connection, photo_id: int
+) -> PhotoCaption | None:
+    """读取单条 caption；不存在返回 None。"""
+    row = db.execute(
+        "SELECT photo_id, model_kind, summary, tags, scene, ocr_text,"
+        " search_tokens, computed_at FROM photo_caption WHERE photo_id = ?",
+        (photo_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return PhotoCaption(
+        photo_id=int(row[0]),
+        model_kind=str(row[1]),
+        summary=str(row[2]),
+        tags=_parse_tags(row[3]),
+        scene=str(row[4]),
+        ocr_text=str(row[5]),
+        search_tokens=str(row[6]),
+        computed_at=str(row[7]),
+    )
+
+
+def search_captions_fts(
+    db: sqlite3.Connection, query: str, *, limit: int = 200
+) -> list[int]:
+    """在 caption FTS5 索引中检索，按 bm25 相关度返回活跃照片 id 列表。"""
+    terms = list(dict.fromkeys(tokenize_for_fts(query).split()))
+    if not terms or limit <= 0:
+        return []
+    match_expr = " AND ".join(f'"{term}"' for term in terms)
+    rows = db.execute(
+        "SELECT f.photo_id"
+        " FROM photo_caption_fts f"
+        " JOIN photo_caption c ON c.photo_id = f.photo_id"
+        " JOIN photo p ON p.id = f.photo_id"
+        " WHERE photo_caption_fts MATCH ? AND p.missing_at IS NULL"
+        " ORDER BY bm25(photo_caption_fts), f.photo_id"
+        " LIMIT ?",
+        (match_expr, limit),
+    ).fetchall()
+    return [int(row[0]) for row in rows]
+
+
+def caption_index_stats(db: sqlite3.Connection) -> CaptionIndexStats:
+    """统计活跃媒体的 caption 覆盖数与已用模型。"""
+    total_row = db.execute(
+        "SELECT COUNT(*) FROM photo WHERE missing_at IS NULL"
+    ).fetchone()
+    total = int(total_row[0]) if total_row is not None else 0
+    indexed_row = db.execute(
+        "SELECT COUNT(*)"
+        " FROM photo_caption c"
+        " JOIN photo p ON p.id = c.photo_id"
+        " WHERE p.missing_at IS NULL"
+    ).fetchone()
+    indexed = int(indexed_row[0]) if indexed_row is not None else 0
+    model_rows = db.execute(
+        "SELECT DISTINCT c.model_kind"
+        " FROM photo_caption c"
+        " JOIN photo p ON p.id = c.photo_id"
+        " WHERE p.missing_at IS NULL"
+        " ORDER BY c.model_kind"
+    ).fetchall()
+    return CaptionIndexStats(
+        total=total,
+        indexed=indexed,
+        models=tuple(str(row[0]) for row in model_rows),
     )
 
 

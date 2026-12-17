@@ -49,6 +49,7 @@ from cull import (
     thumbs,
     trials,
     video,
+    vlm,
 )
 from cull.thumbs import ThumbnailCache
 from cull.video import VideoTranscodeCache
@@ -563,6 +564,7 @@ def create_app(
     video_cache_root: Path | None = None,
     reveal_dir: Callable[[Path], tuple[bool, str]] | None = None,
     semantic_encoder: semantic.SemanticEncoder | None = None,
+    vlm_describer: vlm.VlmDescriber | None = None,
     auto_index_search: bool = True,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
@@ -584,6 +586,7 @@ def create_app(
         encoder=semantic_encoder,
         video_backend=active_video_backend,
         profile_provider=_profile_provider,
+        vlm_describer=vlm_describer,
     )
     active_reveal_dir = _default_reveal_dir if reveal_dir is None else reveal_dir
     if db_path is not None:
@@ -1005,6 +1008,25 @@ def create_app(
             if semantic_encoder is not None
             else semantic.default_encoder(profile).is_available()
         )
+        active_describer = (
+            vlm_describer
+            if vlm_describer is not None
+            else vlm.default_describer(profile)
+        )
+        payload["vlm_available"] = bool(
+            profile.vlm_model_kind is not None
+            and active_describer is not None
+            and active_describer.is_available()
+        )
+        payload["vlm_model_kind"] = profile.vlm_model_kind
+        with store.connect(database) as db:
+            caption_stats = store.caption_index_stats(db)
+        worker_indexed = payload.get("captions_indexed")
+        worker_total = payload.get("captions_total")
+        indexed_value = worker_indexed if isinstance(worker_indexed, int) else 0
+        total_value = worker_total if isinstance(worker_total, int) else 0
+        payload["captions_indexed"] = max(indexed_value, caption_stats.indexed)
+        payload["captions_total"] = caption_stats.total or total_value
         payload["profile"] = _vision_profile_payload(cfg, profile)
         return payload
 

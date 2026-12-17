@@ -185,6 +185,9 @@ class SearchHit:
     height: int | None = None
     duration_ms: int | None = None
     size: int = 0
+    caption_summary: str | None = None
+    caption_tags: tuple[str, ...] = ()
+    match_sources: tuple[str, ...] = ()
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -199,6 +202,9 @@ class SearchHit:
             "height": self.height,
             "duration_ms": self.duration_ms,
             "size": self.size,
+            "caption_summary": self.caption_summary,
+            "caption_tags": list(self.caption_tags),
+            "match_sources": list(self.match_sources),
         }
 
 
@@ -1524,12 +1530,24 @@ def search_library(
             else:
                 photo_ids.append(pid)
 
+        caption_cache: dict[int, store.PhotoCaption | None] = {}
+
+        def _caption_for(pid: int) -> store.PhotoCaption | None:
+            if pid not in caption_cache:
+                caption_cache[pid] = store.get_photo_caption(db, pid)
+            return caption_cache[pid]
+
         def _make_hit(
-            pid: int, *, score: float | None, best_offset_ms: int | None
+            pid: int,
+            *,
+            score: float | None,
+            best_offset_ms: int | None,
+            match_sources: tuple[str, ...] = (),
         ) -> SearchHit:
             mk, place_obj, path_str, taken_local, width, height, duration_ms, size = (
                 candidate_meta[pid]
             )
+            caption = _caption_for(pid)
             return SearchHit(
                 photo_id=pid,
                 media_kind=mk,
@@ -1542,12 +1560,20 @@ def search_library(
                 height=height,
                 duration_ms=duration_ms,
                 size=size,
+                caption_summary=None if caption is None else caption.summary,
+                caption_tags=() if caption is None else caption.tags,
+                match_sources=match_sources,
             )
 
         # 纯地点 / 纯媒体查询：无需语义权重即可工作
         if not parsed.semantic_query:
             hits = tuple(
-                _make_hit(pid, score=None, best_offset_ms=None)
+                _make_hit(
+                    pid,
+                    score=None,
+                    best_offset_ms=None,
+                    match_sources=("place",),
+                )
                 for pid in ordered_candidate_ids[:effective_limit]
             )
             return SearchReport(
@@ -1561,8 +1587,34 @@ def search_library(
                 hits=hits,
             )
 
-        # 需要语义打分但未就绪：优雅降级并返回清晰原因
+        caption_stats = store.caption_index_stats(db)
+        raw_fts_ids = store.search_captions_fts(db, parsed.semantic_query)
+        fts_ids = [pid for pid in raw_fts_ids if pid in candidate_meta]
+        fts_rank = {pid: rank + 1 for rank, pid in enumerate(fts_ids)}
+
         if not semantic_available:
+            if fts_ids:
+                fts_hits = tuple(
+                    _make_hit(
+                        pid,
+                        score=None,
+                        best_offset_ms=None,
+                        match_sources=("fts",),
+                    )
+                    for pid in fts_ids[:effective_limit]
+                )
+                return SearchReport(
+                    query=query,
+                    parsed=parsed,
+                    media=effective_media,
+                    place=effective_place,
+                    semantic_available=False,
+                    reason="语义模型未就绪，已返回文字理解索引命中",
+                    reason_code=None,
+                    total=len(fts_ids),
+                    hits=fts_hits,
+                )
+            # 需要语义打分但未就绪：优雅降级并返回清晰原因
             status = siglip2_status(model_dir)
             return SearchReport(
                 query=query,
@@ -1602,7 +1654,7 @@ def search_library(
             scope_indexed = indexed_frames_count
         else:
             scope_indexed = indexed_photos_count + indexed_frames_count
-        if scope_indexed == 0:
+        if scope_indexed == 0 and caption_stats.indexed == 0:
             return SearchReport(
                 query=query,
                 parsed=parsed,
@@ -1615,12 +1667,15 @@ def search_library(
                 hits=(),
             )
 
-        q_vec = _l2_normalize(active_encoder.encode_text(parsed.semantic_query))
-        np = _optional_numpy()
-
         scored: list[SearchHit] = []
+        if scope_indexed > 0:
+            q_vec = _l2_normalize(active_encoder.encode_text(parsed.semantic_query))
+            np = _optional_numpy()
+        else:
+            q_vec = []
+            np = None
 
-        if photo_ids:
+        if scope_indexed > 0 and photo_ids:
             if np is not None:
                 photo_matrix = _load_photo_vector_matrix(
                     db, db_path, np, active_kind, active_dim
@@ -1648,7 +1703,7 @@ def search_library(
                     for (pid, _), sc in zip(photo_embs, scores_list, strict=True):
                         scored.append(_make_hit(pid, score=round(sc, 6), best_offset_ms=None))
 
-        if video_ids:
+        if scope_indexed > 0 and video_ids:
             if np is not None:
                 video_matrix = _load_video_vector_matrix(
                     db, db_path, np, active_kind, active_dim
@@ -1688,17 +1743,61 @@ def search_library(
                             _make_hit(pid, score=round(best_sc, 6), best_offset_ms=best_offset)
                         )
 
-        scored.sort(key=lambda item: (-(item.score or 0.0), item.photo_id))
+        vector_by_id = {hit.photo_id: hit for hit in scored}
+        vector_ranked = sorted(
+            scored, key=lambda item: (-(item.score or 0.0), item.photo_id)
+        )
+        vector_rank = {hit.photo_id: rank + 1 for rank, hit in enumerate(vector_ranked)}
+
+        _rrf_k = 60.0
+        all_ids = set(vector_by_id) | set(fts_rank)
+
+        def _fusion_key(pid: int) -> tuple[float, int]:
+            vec_hit = vector_by_id.get(pid)
+            vec_score = 0.0 if vec_hit is None or vec_hit.score is None else vec_hit.score
+            fusion = 0.0
+            if pid in vector_rank:
+                fusion += 1.0 / (_rrf_k + vector_rank[pid])
+            if pid in fts_rank:
+                fusion += 1.0 / (_rrf_k + fts_rank[pid])
+            fusion += max(0.0, vec_score) * 0.05
+            return (-fusion, pid)
+
+        fused_hits: list[SearchHit] = []
         filtered_low_score_count = 0
-        if not include_weak and min_score is not None:
-            before_filter = len(scored)
-            scored = [
-                hit for hit in scored if (hit.score if hit.score is not None else 0.0) >= min_score
-            ]
-            filtered_low_score_count = before_filter - len(scored)
+        for pid in sorted(all_ids, key=_fusion_key):
+            vec_hit = vector_by_id.get(pid)
+            in_fts = pid in fts_rank
+            vec_score = None if vec_hit is None else vec_hit.score
+            passes_vector = (
+                vec_hit is not None
+                and (
+                    include_weak
+                    or min_score is None
+                    or (vec_score if vec_score is not None else 0.0) >= min_score
+                )
+            )
+            if not passes_vector and not in_fts:
+                filtered_low_score_count += 1
+                continue
+            sources: list[str] = []
+            if passes_vector:
+                sources.append("vector")
+            if in_fts:
+                sources.append("fts")
+            fused_hits.append(
+                _make_hit(
+                    pid,
+                    score=vec_score if passes_vector else None,
+                    best_offset_ms=None
+                    if not passes_vector or vec_hit is None
+                    else vec_hit.best_offset_ms,
+                    match_sources=tuple(sources),
+                )
+            )
         reason_code: str | None = None
         reason: str | None = None
-        if filtered_low_score_count > 0 and not scored:
+        if filtered_low_score_count > 0 and not fused_hits:
             reason_code = "low_score_filtered"
             reason = "低分结果已过滤，可显示更多弱相关结果"
         return SearchReport(
@@ -1709,7 +1808,7 @@ def search_library(
             semantic_available=True,
             reason=reason,
             reason_code=reason_code,
-            total=len(scored),
+            total=len(fused_hits),
             filtered_low_score_count=filtered_low_score_count,
-            hits=tuple(scored[:effective_limit]),
+            hits=tuple(fused_hits[:effective_limit]),
         )

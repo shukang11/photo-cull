@@ -2037,3 +2037,88 @@ def test_search_profile_status_and_switch(
         invalid = tc.post("/api/search/profile", json={"vision_tier": "turbo"})
         assert invalid.status_code == 422
         assert config.load(cfg_file).vision_tier == "high"
+
+
+def test_search_status_vlm_fields_and_captions_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import config, vlm
+
+    cfg_file = tmp_path / "vlm-config.json"
+    monkeypatch.setenv(config.CONFIG_ENV, str(cfg_file))
+    config.save(config.CullConfig(vision_tier="high"), cfg_file)
+
+    class _CaptionsDescriber:
+        kind = "qwen2.5-vl-7b-instruct-4bit"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def describe_image(
+            self, image: Image.Image, *, is_contact_sheet: bool = False
+        ) -> vlm.CaptionResult:
+            self.calls += 1
+            return vlm.CaptionResult(
+                summary="街角咖啡店招牌",
+                tags=("咖啡", "星巴克"),
+                scene="街景",
+                ocr_text="星巴克",
+            )
+
+    folder = tmp_path / "captions-album"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    db = tmp_path / "captions.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db, window_s=10)
+    encoder = _HttpFakeEncoder(available=True)
+    describer = _CaptionsDescriber()
+
+    with TestClient(
+        create_app(
+            db,
+            tmp_path / "captions-thumbs",
+            semantic_encoder=encoder,
+            vlm_describer=describer,
+            auto_index_search=False,
+        )
+    ) as tc:
+        initial = tc.get("/api/search/status").json()
+        assert initial["captions_indexed"] == 0
+        assert initial["captions_total"] == 1
+        assert initial["vlm_available"] is True
+        assert initial["vlm_model_kind"] == "qwen2.5-vl-7b-instruct-4bit"
+
+        assert tc.post("/api/search/index").status_code == 200
+        status = _wait_for_index_state(tc, {"done", "error", "paused"})
+        assert status["state"] == "done"
+        assert status["stage"] == "done"
+        assert status["captions_indexed"] == 1
+        assert status["captions_total"] == 1
+        assert status["vlm_available"] is True
+        assert status["vlm_model_kind"] == "qwen2.5-vl-7b-instruct-4bit"
+        assert describer.calls == 1
+
+        status_again = tc.get("/api/search/status").json()
+        assert status_again["captions_indexed"] == 1
+        assert status_again["captions_total"] == 1
+        assert status_again["vlm_available"] is True
+
+        body = tc.get("/api/search", params={"q": "星巴克"}).json()
+        assert body["total"] == 1
+        item = body["items"][0]
+        assert item["caption_summary"] == "街角咖啡店招牌"
+        assert item["caption_tags"] == ["咖啡", "星巴克"]
+        assert "fts" in item["match_sources"]
+
+    # 切到 light 档位：profile 下没有 VLM 模型，vlm 字段如实报告不可用
+    config.save(config.CullConfig(vision_tier="light"), cfg_file)
+    with TestClient(create_app(db, tmp_path / "light-thumbs", auto_index_search=False)) as tc:
+        light_status = tc.get("/api/search/status").json()
+        assert light_status["vlm_available"] is False
+        assert light_status["vlm_model_kind"] is None
+        assert light_status["captions_indexed"] == 1
+        assert light_status["captions_total"] == 1
