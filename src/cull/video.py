@@ -48,6 +48,10 @@ _CREATION_TIME_RE = re.compile(r"creation_time\s*:\s*([0-9T:\-+Z.]+)")
 _MAKE_RE = re.compile(r"(?:com\.apple\.quicktime\.make|^\s*make)\s*:\s*(.+)", re.IGNORECASE)
 _MODEL_RE = re.compile(r"(?:com\.apple\.quicktime\.model|^\s*model)\s*:\s*(.+)", re.IGNORECASE)
 
+_HWACCEL_CACHE: dict[str, bool] = {}
+_HWACCEL_LOCK = threading.Lock()
+
+
 
 class VideoUnavailableError(RuntimeError):
     """未安装 ``video`` 可选扩展（``imageio-ffmpeg``）。"""
@@ -294,6 +298,47 @@ def plan_keyframe_offsets_ms(
     return [int(i * duration_ms / cap) for i in range(cap)]
 
 
+def clear_hwaccel_cache() -> None:
+    """清空进程内 ffmpeg 硬件加速探测缓存（仅供测试隔离）。"""
+    with _HWACCEL_LOCK:
+        _HWACCEL_CACHE.clear()
+
+
+def _probe_videotoolbox(exe: str) -> bool:
+    """探测 ffmpeg 是否支持 VideoToolbox；仅 macOS 尝试，并缓存结果。"""
+    if sys.platform != "darwin":
+        return False
+    with _HWACCEL_LOCK:
+        cached = _HWACCEL_CACHE.get(exe)
+        if cached is not None:
+            return cached
+    supported = False
+    try:
+        completed = subprocess.run(
+            [exe, "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+        )
+        raw_out: object = completed.stdout
+        output = (
+            raw_out.decode("utf-8", errors="replace")
+            if isinstance(raw_out, bytes)
+            else str(raw_out)
+        )
+        supported = completed.returncode == 0 and any(
+            line.strip().lower() == "videotoolbox" for line in output.splitlines()
+        )
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    with _HWACCEL_LOCK:
+        _HWACCEL_CACHE[exe] = supported
+    return supported
+
+
 def _split_jpeg_stream(stream: bytes) -> list[bytes]:
     """从 ffmpeg ``image2pipe -vcodec mjpeg`` 输出流切分出单帧 JPEG 字节块。"""
     frames: list[bytes] = []
@@ -317,6 +362,7 @@ def _build_keyframe_ffmpeg_cmd(
     offsets: Sequence[int],
     *,
     skip_non_key: bool = True,
+    hwaccel: str | None = None,
 ) -> list[str]:
     """构造单进程关键帧抽取命令；``skip_non_key`` 将 ``-skip_frame nokey`` 置于 ``-i`` 前。"""
     edge = _KEYFRAME_MAX_EDGE
@@ -330,6 +376,8 @@ def _build_keyframe_ffmpeg_cmd(
         frame_count = len(offsets)
 
     cmd = [exe, "-hide_banner", "-loglevel", "error"]
+    if hwaccel is not None:
+        cmd.extend(["-hwaccel", hwaccel])
     if skip_non_key:
         cmd.extend(["-skip_frame", "nokey"])
     cmd.extend(
@@ -553,38 +601,70 @@ class FfmpegVideoBackend:
         offsets = plan_keyframe_offsets_ms(duration_ms, max_frames=max_frames)
         timeout_s = 240 if (duration_ms is not None and duration_ms > 180_000) else 120
 
-        # 优先仅解码 I-frame 关键帧，避免超长 4K HEVC 全帧软解超时
-        cmd = _build_keyframe_ffmpeg_cmd(exe, path, offsets, skip_non_key=True)
-        try:
-            completed = subprocess.run(
-                cmd,
-                capture_output=True,
-                check=False,
+        def _run_keyframe_cmd(
+            candidate_offsets: Sequence[int],
+            *,
+            skip_non_key: bool,
+            hwaccel: str | None,
+            timeout: int,
+        ) -> tuple[subprocess.CompletedProcess[bytes] | None, list[bytes]]:
+            cmd = _build_keyframe_ffmpeg_cmd(
+                exe,
+                path,
+                candidate_offsets,
+                skip_non_key=skip_non_key,
+                hwaccel=hwaccel,
+            )
+            try:
+                completed_proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None, []
+            frames = _split_jpeg_stream(completed_proc.stdout)
+            if completed_proc.returncode != 0:
+                return completed_proc, []
+            return completed_proc, frames
+
+        raw_frames: list[bytes] = []
+        completed: subprocess.CompletedProcess[bytes] | None = None
+
+        # macOS 优先尝试 VideoToolbox 硬件解码；任何异常/非零/空输出都回落纯软件
+        if _probe_videotoolbox(exe):
+            completed, raw_frames = _run_keyframe_cmd(
+                offsets,
+                skip_non_key=True,
+                hwaccel="videotoolbox",
                 timeout=timeout_s,
             )
-            raw_frames = _split_jpeg_stream(completed.stdout)
-        except (OSError, subprocess.SubprocessError):
-            raw_frames = []
-            completed = None
+
+        # 优先仅解码 I-frame 关键帧，避免超长 4K HEVC 全帧软解超时
+        if not raw_frames:
+            completed, raw_frames = _run_keyframe_cmd(
+                offsets,
+                skip_non_key=True,
+                hwaccel=None,
+                timeout=timeout_s,
+            )
 
         # 若仅关键帧解码返回 0 帧或超时，回退到不带 -skip_frame 的单帧首帧提取
         if not raw_frames:
-            fallback_cmd = _build_keyframe_ffmpeg_cmd(exe, path, [0], skip_non_key=False)
-            try:
-                fallback = subprocess.run(
-                    fallback_cmd,
-                    capture_output=True,
-                    check=False,
-                    timeout=60,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise UnreadableVideoError("corrupt-video", str(exc)) from exc
-            raw_frames = _split_jpeg_stream(fallback.stdout)
+            fallback, raw_frames = _run_keyframe_cmd(
+                [0],
+                skip_non_key=False,
+                hwaccel=None,
+                timeout=60,
+            )
             if not raw_frames:
-                err_source = fallback if fallback.returncode != 0 else completed
+                if fallback is None and completed is None:
+                    raise UnreadableVideoError("corrupt-video", "无法抽取视频关键帧")
+                err_source = fallback if fallback is not None else completed
                 err = (
                     err_source.stderr.decode("utf-8", errors="replace").strip()
-                    if err_source is not None
+                    if err_source is not None and err_source.stderr
                     else ""
                 )
                 raise UnreadableVideoError("corrupt-video", err or "无法抽取视频关键帧")

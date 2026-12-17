@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, TextIO
 
-from cull import cluster, embed
+from cull import cluster, embed, hardware
 
 CONFIG_ENV: Final = "CULL_CONFIG"
 DEFAULT_PORT: Final = 8765
@@ -37,6 +37,7 @@ class CullConfig:
     phash_threshold: int = cluster.DEFAULT_PHASH_THRESHOLD
     visual_threshold: float = cluster.DEFAULT_VISUAL_THRESHOLD
     max_group_size: int = cluster.DEFAULT_MAX_GROUP_SIZE
+    vision_tier: hardware.VisionTier = "auto"
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -48,6 +49,7 @@ class CullConfig:
             "phash_threshold": self.phash_threshold,
             "visual_threshold": self.visual_threshold,
             "max_group_size": self.max_group_size,
+            "vision_tier": self.vision_tier,
         }
 
 
@@ -120,6 +122,7 @@ def load(path: Path | None = None) -> CullConfig:
         max_group_size=_coerce_int(
             raw.get("max_group_size"), defaults.max_group_size, low=2, high=200
         ),
+        vision_tier=hardware.coerce_vision_tier(raw.get("vision_tier"), defaults.vision_tier),
     )
 
 

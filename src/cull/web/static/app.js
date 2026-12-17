@@ -2835,6 +2835,8 @@ function renderSearchIndexStatus(status) {
   const box = el("search-index-status");
   const summary = el("search-index-summary");
   const toggle = el("search-index-toggle");
+  const profileLabel = el("search-profile-label");
+  const profileSelect = el("search-profile-select");
   if (!box || !summary || !toggle) return;
   state.searchIndexStatus = status || null;
   if (!status) {
@@ -2853,6 +2855,28 @@ function renderSearchIndexStatus(status) {
   let text = `索引${labels[stateName] || stateName} · 地点 ${placesDone}/${placesTotal} · 照片 ${photosIndexed}/${photosTotal} · 视频 ${videosIndexed}/${videosTotal}`;
   if (stateName === "error" && status.error) text += ` · ${status.error}`;
   summary.textContent = text;
+  const profile = status.profile || null;
+  if (profileLabel) {
+    if (profile) {
+      const backend = String(profile.backend || "onnx").toUpperCase();
+      const effectiveTier = String(profile.effective_tier || "light");
+      profileLabel.textContent = `${backend} · ${effectiveTier}`;
+      profileLabel.title = String(profile.hardware_summary || "");
+      profileLabel.hidden = false;
+    } else {
+      profileLabel.textContent = "";
+      profileLabel.hidden = true;
+    }
+  }
+  if (profileSelect) {
+    if (profile) {
+      profileSelect.value = String(profile.configured_tier || "auto");
+      profileSelect.hidden = false;
+      profileSelect.disabled = stateName === "running";
+    } else {
+      profileSelect.hidden = true;
+    }
+  }
   if (stateName === "running") {
     toggle.textContent = "暂停";
     toggle.dataset.action = "pause";
@@ -2914,6 +2938,24 @@ async function pauseSearchIndex() {
     renderSearchIndexStatus(status);
   } catch {
     // 忽略暂停失败，状态条会在下次轮询中恢复
+  }
+}
+
+async function updateSearchProfile(visionTier) {
+  try {
+    await api("/api/search/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vision_tier: visionTier }),
+    });
+    await fetchSearchIndexStatus();
+  } catch (error) {
+    const noteEl = el("album-search-note");
+    if (noteEl) {
+      noteEl.textContent = error.message || "档位切换失败";
+      noteEl.hidden = false;
+    }
+    await fetchSearchIndexStatus();
   }
 }
 
@@ -7309,6 +7351,11 @@ el("search-index-toggle")?.addEventListener("click", async () => {
   const toggle = el("search-index-toggle");
   if (toggle && toggle.dataset.action === "pause") await pauseSearchIndex();
   else await startSearchIndex();
+});
+el("search-profile-select")?.addEventListener("change", async (event) => {
+  const select = event.currentTarget;
+  if (!select) return;
+  await updateSearchProfile(String(select.value || "auto"));
 });
 el("pick-undo-btn")?.addEventListener("click", () => {
   recordInteraction("ui_click", { action: "undo_pick" });

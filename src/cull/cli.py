@@ -31,6 +31,7 @@ from cull import (
     embed,
     group,
     group_review,
+    hardware,
     index,
     marks,
     places,
@@ -735,8 +736,16 @@ def _run_index_search(args: argparse.Namespace, fmt: OutputFormat, started: floa
         places_updated = places.backfill_places(db)
         db.commit()
     bar = _progress_bar("语义索引", fmt)
+    profile = hardware.resolve_vision_profile(config.load().vision_tier)
     try:
-        report_obj = semantic.index_semantic(db_path, on_progress=bar)
+        report_obj = semantic.index_semantic(
+            db_path,
+            profile=profile,
+            thumbs_root=db_path.parent / "thumbs",
+            decode_workers=profile.decode_workers,
+            video_extract_workers=profile.video_extract_workers,
+            on_progress=bar,
+        )
     finally:
         if bar is not None:
             bar.close()

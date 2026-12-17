@@ -37,6 +37,7 @@ from cull import (
     feedback,
     group,
     group_review,
+    hardware,
     index,
     marks,
     places,
@@ -171,6 +172,14 @@ class ConfigUpdateRequest(BaseModel):
     phash_threshold: int | None = Field(default=None, ge=0, le=64)
     visual_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_group_size: int | None = Field(default=None, ge=2, le=200)
+    vision_tier: hardware.VisionTier | None = None
+
+
+class SearchProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vision_tier: hardware.VisionTier | None = None
+    tier: hardware.VisionTier | None = None
 
 
 class GroupRebuildRequest(BaseModel):
@@ -505,6 +514,21 @@ def _cache_info(workspace: _WorkspaceState) -> dict[str, object] | None:
     }
 
 
+def _vision_profile_payload(
+    cfg: config.CullConfig,
+    profile: hardware.VisionProfile | None = None,
+) -> dict[str, object]:
+    active = hardware.resolve_vision_profile(cfg.vision_tier) if profile is None else profile
+    return {
+        "configured_tier": cfg.vision_tier,
+        "effective_tier": active.tier,
+        "backend": active.semantic_backend,
+        "hardware_summary": active.hardware_summary,
+        "decode_workers": active.decode_workers,
+        "video_extract_workers": active.video_extract_workers,
+    }
+
+
 def _default_reveal_dir(target: Path) -> tuple[bool, str]:
     if not target.is_dir():
         return False, f"缓存目录不存在：{target}"
@@ -553,9 +577,13 @@ def create_app(
     active_video_backend = (
         video.default_backend() if video_backend is None else video_backend
     )
+    def _profile_provider() -> hardware.VisionProfile:
+        return hardware.resolve_vision_profile(config.load().vision_tier)
+
     index_worker = search_worker.SearchIndexWorker(
         encoder=semantic_encoder,
         video_backend=active_video_backend,
+        profile_provider=_profile_provider,
     )
     active_reveal_dir = _default_reveal_dir if reveal_dir is None else reveal_dir
     if db_path is not None:
@@ -721,6 +749,9 @@ def create_app(
             ),
             max_group_size=(
                 current.max_group_size if request.max_group_size is None else request.max_group_size
+            ),
+            vision_tier=(
+                current.vision_tier if request.vision_tier is None else request.vision_tier
             ),
         )
         saved_path = config.save(updated, cfg_file)
@@ -923,18 +954,23 @@ def create_app(
         include_weak: bool = False,
     ) -> dict[str, object]:
         database, _ = workspace.require_loaded()
+        cfg = config.load()
+        profile = hardware.resolve_vision_profile(cfg.vision_tier)
+        active_encoder = (
+            semantic_encoder
+            if semantic_encoder is not None
+            else semantic.default_encoder(profile)
+        )
         report_obj = semantic.search_library(
             database,
             query=q,
             media=media,
             place=place,
             limit=limit,
-            encoder=semantic_encoder,
+            encoder=active_encoder,
             include_weak=include_weak,
         )
-        active_kind = (
-            semantic.SIGLIP2_KIND if semantic_encoder is None else semantic_encoder.kind
-        )
+        active_kind = active_encoder.kind
         with store.connect(database) as db:
             known_places = store.list_known_places(db)
             stats = store.semantic_index_stats(db, active_kind)
@@ -961,13 +997,32 @@ def create_app(
     @app.get("/api/search/status", response_model=None)
     def search_index_status() -> dict[str, object]:
         database, _ = workspace.require_loaded()
+        cfg = config.load()
+        profile = hardware.resolve_vision_profile(cfg.vision_tier)
         payload: dict[str, object] = dict(index_worker.status(database))
         payload["encoder_available"] = (
             semantic_encoder.is_available()
             if semantic_encoder is not None
-            else semantic.siglip2_status().available
+            else semantic.default_encoder(profile).is_available()
         )
+        payload["profile"] = _vision_profile_payload(cfg, profile)
         return payload
+
+    @app.post("/api/search/profile", response_model=None)
+    def update_search_profile(request: SearchProfileRequest) -> dict[str, object]:
+        selected_tier = (
+            request.vision_tier if request.vision_tier is not None else request.tier
+        )
+        if selected_tier is None:
+            raise HTTPException(status_code=400, detail="请选择视觉性能档位")
+        cfg_file = config.config_path()
+        updated = replace(config.load(cfg_file), vision_tier=selected_tier)
+        config.save(updated, cfg_file)
+        profile = hardware.resolve_vision_profile(updated.vision_tier)
+        return {
+            "profile": _vision_profile_payload(updated, profile),
+            "config": updated.as_payload(),
+        }
 
     @app.post("/api/photos/{photo_id}/place", response_model=None)
     def update_photo_place(photo_id: int, request: PhotoPlaceRequest) -> dict[str, object]:

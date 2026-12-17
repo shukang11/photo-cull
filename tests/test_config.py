@@ -356,3 +356,74 @@ def test_http_model_setup_returns_503_when_install_fails(
     assert config.load(cfg_file).vision_enabled is False
 
 
+
+
+def test_vision_profile_auto_and_override(tmp_path: Path) -> None:
+    from cull import hardware
+
+    gib = 1024**3
+
+    def hw(system: str, machine: str, mem_gb: int, mlx: bool) -> hardware.HardwareInfo:
+        return hardware.HardwareInfo(
+            system=system,
+            machine=machine,
+            memory_bytes=mem_gb * gib,
+            mlx_available=mlx,
+        )
+
+    # auto 按内存与 Apple Silicon 分档，并在 Apple Silicon + MLX 时选择 mlx 后端
+    p8 = hardware.resolve_vision_profile("auto", hardware=hw("Darwin", "arm64", 8, True))
+    assert (p8.tier, p8.semantic_backend) == ("light", "mlx")
+    assert (p8.decode_workers, p8.video_extract_workers) == (2, 2)
+    assert (p8.photo_batch_size, p8.video_batch_size) == (16, 16)
+    assert p8.semantic_model_kind == "siglip2-b16-224/1"
+    assert p8.vlm_model_kind is None
+    assert "MLX" in p8.hardware_summary
+
+    p16 = hardware.resolve_vision_profile("auto", hardware=hw("Darwin", "arm64", 16, True))
+    assert (p16.tier, p16.semantic_backend) == ("balanced", "mlx")
+    assert (p16.decode_workers, p16.photo_batch_size) == (4, 32)
+
+    p32 = hardware.resolve_vision_profile("auto", hardware=hw("Darwin", "arm64", 32, True))
+    assert (p32.tier, p32.semantic_backend) == ("high", "mlx")
+    assert (p32.decode_workers, p32.video_extract_workers) == (6, 6)
+    assert (p32.photo_batch_size, p32.video_batch_size) == (64, 64)
+    assert p32.vlm_model_kind is not None
+    assert "32GB" in p32.hardware_summary and "MLX" in p32.hardware_summary
+
+    p16_onnx = hardware.resolve_vision_profile(
+        "auto", hardware=hw("Darwin", "arm64", 16, False)
+    )
+    assert (p16_onnx.tier, p16_onnx.semantic_backend) == ("balanced", "onnx")
+    assert (p16_onnx.decode_workers, p16_onnx.photo_batch_size) == (4, 16)
+    assert "ONNX" in p16_onnx.hardware_summary
+
+    p_x86 = hardware.resolve_vision_profile("auto", hardware=hw("Darwin", "x86_64", 64, True))
+    assert (p_x86.tier, p_x86.semantic_backend) == ("light", "onnx")
+    p_linux = hardware.resolve_vision_profile("auto", hardware=hw("Linux", "x86_64", 64, False))
+    assert (p_linux.tier, p_linux.semantic_backend) == ("light", "onnx")
+
+    # 手动覆盖档位：仍按硬件决定 MLX 是否可用
+    ov_light = hardware.resolve_vision_profile("light", hardware=hw("Darwin", "arm64", 32, True))
+    assert (ov_light.tier, ov_light.semantic_backend) == ("light", "mlx")
+    assert (ov_light.decode_workers, ov_light.photo_batch_size) == (2, 16)
+    ov_high = hardware.resolve_vision_profile("high", hardware=hw("Darwin", "arm64", 16, False))
+    assert (ov_high.tier, ov_high.semantic_backend) == ("high", "onnx")
+    assert (ov_high.decode_workers, ov_high.photo_batch_size) == (6, 16)
+
+    # 配置持久化：旧 config.json 缺 vision_tier 时向后兼容为 auto
+    cfg_file = tmp_path / "cull" / "config.json"
+    cfg_file.parent.mkdir(parents=True)
+    cfg_file.write_text(json.dumps({"port": 8765}), encoding="utf-8")
+    legacy = config.load(cfg_file)
+    assert legacy.vision_tier == "auto"
+    assert legacy.as_payload()["vision_tier"] == "auto"
+
+    config.save(
+        config.CullConfig(vision_tier="balanced", port=9100, open_browser=False),
+        cfg_file,
+    )
+    assert config.load(cfg_file).vision_tier == "balanced"
+
+    cfg_file.write_text(json.dumps({"vision_tier": "turbo"}), encoding="utf-8")
+    assert config.load(cfg_file).vision_tier == "auto"

@@ -69,9 +69,20 @@ class ThumbnailCache:
         return payload
 
     def _target(self, path: Path, mtime_ns: int, size_on_disk: int, thumb_size: int | str) -> Path:
-        key = f"{path}|{mtime_ns}|{size_on_disk}|{thumb_size}".encode()
-        digest = hashlib.sha256(key).hexdigest()
-        return self._root / digest[:2] / f"{digest}.jpg"
+        return cache_target(self._root, path, mtime_ns, size_on_disk, thumb_size)
+
+
+def cache_target(
+    root: Path,
+    path: Path,
+    mtime_ns: int,
+    size_on_disk: int,
+    thumb_size: int | str,
+) -> Path:
+    """按缓存键规则返回缩略图目标路径（不创建目录、不读盘）。"""
+    key = f"{path}|{mtime_ns}|{size_on_disk}|{thumb_size}".encode()
+    digest = hashlib.sha256(key).hexdigest()
+    return root / digest[:2] / f"{digest}.jpg"
 
 
 def get_or_create_filmstrip(

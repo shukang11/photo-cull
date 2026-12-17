@@ -624,3 +624,254 @@ def test_index_semantic_stages_and_pause(tmp_path: Path) -> None:
     assert partial.paused is True
     assert partial.photos_computed == 1
     assert partial.videos_computed == 0
+
+
+def _write_sized_jpeg(path: Path, rgb: tuple[int, int, int], dims: tuple[int, int]) -> None:
+    buf = io.BytesIO()
+    _solid_image(rgb, dims).save(buf, format="JPEG", quality=95)
+    path.write_bytes(buf.getvalue())
+
+
+def test_index_semantic_prefers_thumbs_and_parallel_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from cull import thumbs
+
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    names = ["a_thumbed.jpg", "b_small_thumb.jpg", "c_plain.jpg", "d_plain.jpg"]
+    for name in names:
+        _write_sized_jpeg(folder / name, (240, 10, 10), (320, 240))
+
+    thumbs_root = tmp_path / "thumbs"
+    thumbed = folder / names[0]
+    stat = thumbed.stat()
+    target = thumbs.cache_target(
+        thumbs_root, thumbed, stat.st_mtime_ns, stat.st_size, 320
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _solid_image((10, 240, 10), (320, 320)).save(target, format="JPEG", quality=90)
+
+    small = folder / names[1]
+    small_stat = small.stat()
+    small_target = thumbs.cache_target(
+        thumbs_root, small, small_stat.st_mtime_ns, small_stat.st_size, 320
+    )
+    small_target.parent.mkdir(parents=True, exist_ok=True)
+    # 边长 <224 的缓存图不能冒充语义缩略图，应回落原图红色
+    _solid_image((10, 10, 240), (200, 200)).save(small_target, format="JPEG", quality=90)
+
+    db_path = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+
+    real_open = semantic._open_photo_for_semantic
+    seen_threads: set[str] = set()
+    lock = threading.Lock()
+
+    def tracked_open(path: Path, **kwargs: object) -> Image.Image | None:
+        with lock:
+            seen_threads.add(threading.current_thread().name)
+        time.sleep(0.01)
+        return real_open(path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(semantic, "_open_photo_for_semantic", tracked_open)
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    report = semantic.index_semantic(
+        db_path,
+        encoder=encoder,
+        video_backend=FakeVideoBackend(),
+        batch_size=1,
+        stages=("photos",),
+        thumbs_root=thumbs_root,
+        decode_workers=2,
+    )
+    assert report.photos_computed == 4
+    assert seen_threads
+    assert all(name.startswith("cull-decode") for name in seen_threads)
+
+    with store.connect(db_path) as db:
+        parallel_rows = db.execute(
+            "SELECT p.path, e.vec FROM embedding e JOIN photo p ON p.id = e.photo_id"
+            " ORDER BY p.path"
+        ).fetchall()
+    vectors = {Path(str(row[0])).name: semantic.unpack_f32(bytes(row[1])) for row in parallel_rows}
+    assert set(vectors) == set(names)
+    green_vec = vectors[names[0]]
+    assert green_vec[1] > 0.9 and green_vec[0] < 0.1
+    red_vec = vectors[names[1]]
+    assert red_vec[0] > 0.9 and red_vec[2] < 0.1
+    for name in names[2:]:
+        assert vectors[name][0] > 0.9 and vectors[name][2] < 0.1
+
+    # 顺序解码结果必须与并行预取完全一致（顺序与向量逐项对齐）
+    db_seq = tmp_path / "seq.sqlite"
+    index.scan_folder(folder, db_seq, video_backend=FakeVideoBackend())
+    semantic.index_semantic(
+        db_seq,
+        encoder=FakeSemanticEncoder(available=True, dim=4),
+        video_backend=FakeVideoBackend(),
+        batch_size=1,
+        stages=("photos",),
+        thumbs_root=thumbs_root,
+        decode_workers=1,
+    )
+    with store.connect(db_seq) as db:
+        seq_rows = db.execute(
+            "SELECT p.path, e.vec FROM embedding e JOIN photo p ON p.id = e.photo_id"
+            " ORDER BY p.path"
+        ).fetchall()
+    seq_vectors = {Path(str(row[0])).name: semantic.unpack_f32(bytes(row[1])) for row in seq_rows}
+    for name in names:
+        assert seq_vectors[name] == pytest.approx(vectors[name])
+
+
+def test_index_semantic_parallel_video_and_pause(tmp_path: Path) -> None:
+    import time
+
+    class _SlowParallelBackend(FakeVideoBackend):
+        def __init__(self, *, delay_s: float = 0.05) -> None:
+            super().__init__()
+            self.delay_s = delay_s
+            self.active = 0
+            self.max_active = 0
+            self.lock = threading.Lock()
+
+        def extract_keyframes(
+            self,
+            path: Path,
+            *,
+            duration_ms: int | None,
+            max_frames: int = video.DEFAULT_MAX_KEYFRAMES,
+        ) -> list[tuple[int, Image.Image]]:
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(self.delay_s)
+                self.keyframe_calls.append((path.name, duration_ms, max_frames))
+                return [
+                    (0, _solid_image((240, 10, 10))),
+                    (1_000, _solid_image((10, 10, 240))),
+                ]
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    for name in ("v1.mov", "v2.mov", "v3.mov", "v4.mov"):
+        (folder / name).write_bytes(b"fake-video-" + name.encode())
+
+    db_path = tmp_path / "parallel-videos.sqlite"
+    backend = _SlowParallelBackend()
+    index.scan_folder(folder, db_path, video_backend=backend)
+    report = semantic.index_semantic(
+        db_path,
+        encoder=FakeSemanticEncoder(available=True, dim=4),
+        video_backend=backend,
+        batch_size=2,
+        stages=("videos",),
+        video_extract_workers=3,
+    )
+    assert report.videos_computed == 4
+    assert report.video_frames_written == 8
+    assert backend.max_active >= 2, "多条视频关键帧應并发抽取"
+
+    # 并行抽帧 + 暂停：首个视频提交后暂停，剩余视频未落库，续跑补齐不丢数据
+    pause_folder = tmp_path / "pause-videos"
+    pause_folder.mkdir()
+    for name in ("p1.mov", "p2.mov", "p3.mov", "p4.mov"):
+        (pause_folder / name).write_bytes(b"fake-video-" + name.encode())
+    pause_db = tmp_path / "paused-videos.sqlite"
+    pause_backend = _SlowParallelBackend(delay_s=0.03)
+    index.scan_folder(pause_folder, pause_db, video_backend=pause_backend)
+    stop_flag = threading.Event()
+
+    def on_progress(done: int, _total: int) -> None:
+        if done >= 1:
+            stop_flag.set()
+
+    partial = semantic.index_semantic(
+        pause_db,
+        encoder=FakeSemanticEncoder(available=True, dim=4),
+        video_backend=pause_backend,
+        batch_size=2,
+        stages=("videos",),
+        video_extract_workers=3,
+        on_progress=on_progress,
+        should_stop=stop_flag.is_set,
+    )
+    assert partial.paused is True
+    assert partial.videos_computed == 1
+    assert partial.video_frames_written == 2
+
+    resumed = semantic.index_semantic(
+        pause_db,
+        encoder=FakeSemanticEncoder(available=True, dim=4),
+        video_backend=pause_backend,
+        batch_size=2,
+        stages=("videos",),
+        video_extract_workers=3,
+    )
+    assert resumed.paused is False
+    assert resumed.videos_reused == 1
+    assert resumed.videos_computed == 3
+    assert resumed.video_frames_written == 6
+
+    with store.connect(pause_db) as db:
+        video_count, frame_count = db.execute(
+            "SELECT COUNT(DISTINCT photo_id), COUNT(*) FROM video_frame_embedding"
+        ).fetchone()
+    assert (int(video_count), int(frame_count)) == (4, 8)
+
+
+def test_mlx_onnx_encoder_parity_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import hardware, semantic_mlx
+
+    gib = 1024**3
+    mlx_profile = hardware.resolve_vision_profile(
+        "auto",
+        hardware=hardware.HardwareInfo("Darwin", "arm64", 32 * gib, True),
+    )
+    onnx_profile = hardware.resolve_vision_profile(
+        "auto",
+        hardware=hardware.HardwareInfo("Darwin", "arm64", 32 * gib, False),
+    )
+    assert mlx_profile.semantic_backend == "mlx"
+    assert onnx_profile.semantic_backend == "onnx"
+
+    models = tmp_path / "models"
+    models.mkdir()
+    mlx_encoder = semantic_mlx.MlxSiglip2Encoder(model_dir=models)
+    assert mlx_encoder.kind == semantic.SIGLIP2_KIND
+    assert mlx_encoder.dim == semantic.SIGLIP2_DIM
+    assert mlx_encoder.is_available() is False
+
+    fallback = semantic.default_encoder(mlx_profile, models)
+    assert isinstance(fallback, semantic.OnnxSiglip2Encoder)
+    assert isinstance(
+        semantic.default_encoder(onnx_profile, models), semantic.OnnxSiglip2Encoder
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(semantic_mlx.MlxSiglip2Encoder, "is_available", lambda self: True)
+        selected = semantic.default_encoder(mlx_profile, models)
+        assert isinstance(selected, semantic_mlx.MlxSiglip2Encoder)
+
+    # 本机同时具备 MLX 与 ONNX 权重时，要求同权重向量余弦相似度 >= 0.99
+    real_mlx = semantic_mlx.MlxSiglip2Encoder(model_dir=models)
+    real_onnx = semantic.OnnxSiglip2Encoder(model_dir=models)
+    if real_mlx.is_available() and real_onnx.is_available():
+        image = _solid_image((200, 100, 50), (64, 64))
+        mlx_vec = semantic.unpack_f32(real_mlx.encode_images([image])[0])
+        onnx_vec = semantic.unpack_f32(real_onnx.encode_images([image])[0])
+        image_cos = sum(a * b for a, b in zip(mlx_vec, onnx_vec, strict=True))
+        assert image_cos >= 0.99
+        mlx_text = real_mlx.encode_text("a beach at sunset")
+        onnx_text = real_onnx.encode_text("a beach at sunset")
+        text_cos = sum(a * b for a, b in zip(mlx_text, onnx_text, strict=True))
+        assert text_cos >= 0.99

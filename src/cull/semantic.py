@@ -20,6 +20,7 @@ import re
 import sqlite3
 import struct
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any, Final, Protocol
 
 from PIL import Image
 
-from cull import imaging, places, store, video
+from cull import hardware, imaging, places, store, thumbs, video
 
 SIGLIP2_KIND: Final = "siglip2-b16-224/1"
 DEFAULT_MIN_SCORE: Final = 0.08
@@ -54,6 +55,8 @@ _PHOTO_EN_RE = re.compile(r"(?<![A-Za-z0-9])photos?(?![A-Za-z0-9])", re.IGNORECA
 _CONNECTOR_TOKENS: Final = frozenset({"的", "在", "里"})
 _EDGE_PUNCT: Final = " \t\r\n,，、/|\\-—_:：;；。!！?？"
 _SQL_CHUNK_SIZE: Final = 400
+_SEMANTIC_THUMB_SIZES: Final = (224, 256, 320, 384, 512, 640, 960, 1280, 1600)
+_FAST_PHOTO_SUFFIXES: Final = frozenset({".jpg", ".jpeg", ".heic", ".heif"})
 
 
 class SemanticUnavailableError(RuntimeError):
@@ -574,12 +577,120 @@ def _file_unchanged(path: Path, size: int, mtime_ns: int) -> bool:
     return stat.st_size == size and stat.st_mtime_ns == mtime_ns
 
 
-def _open_photo_for_semantic(path: Path) -> Image.Image | None:
+def _open_photo_fast(path: Path) -> Image.Image | None:
+    """JPEG draft 模式 / HEIF 快速打开；失败时返回 None 让调用方回落原图解码。"""
+    if path.suffix.lower() not in _FAST_PHOTO_SUFFIXES:
+        return None
+    try:
+        with Image.open(path) as image:
+            image.draft("RGB", (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE))
+            image.load()
+            rgb = image.convert("RGB")
+            if max(rgb.size) > 512:
+                rgb.thumbnail((512, 512), Image.Resampling.BILINEAR)
+            return rgb.copy()
+    except (OSError, ValueError):
+        return None
+
+
+def _open_photo_for_semantic(
+    path: Path,
+    *,
+    thumbs_root: Path | None = None,
+    mtime_ns: int | None = None,
+    size: int | None = None,
+) -> Image.Image | None:
+    """优先复用缩略图缓存，其次 JPEG draft / HEIF 快速打开，最后回落原图解码。"""
+    if thumbs_root is not None and path.suffix.lower() not in {".mov", ".mp4", ".m4v"}:
+        resolved_mtime = mtime_ns
+        resolved_size = size
+        if resolved_mtime is None or resolved_size is None:
+            try:
+                stat = path.stat()
+            except OSError:
+                stat = None
+            if stat is not None:
+                if resolved_mtime is None:
+                    resolved_mtime = stat.st_mtime_ns
+                if resolved_size is None:
+                    resolved_size = stat.st_size
+        if resolved_mtime is not None and resolved_size is not None:
+            for thumb_size in _SEMANTIC_THUMB_SIZES:
+                target = thumbs.cache_target(
+                    thumbs_root, path, resolved_mtime, resolved_size, thumb_size
+                )
+                if not target.is_file():
+                    continue
+                try:
+                    with Image.open(target) as cached:
+                        if max(cached.size) < SIGLIP2_INPUT_SIZE:
+                            continue
+                        return cached.convert("RGB").copy()
+                except (OSError, ValueError):
+                    continue
+    fast = _open_photo_fast(path)
+    if fast is not None:
+        return fast
     try:
         with imaging.open_normalized(path, long_edge=512) as img:
             return img.copy()
     except (OSError, imaging.UnreadableImageError, ValueError):
         return None
+
+
+def _decode_photo_chunk(
+    chunk: Sequence[tuple[int, Path, int, int]],
+    thumbs_root: Path | None,
+) -> list[tuple[int, Image.Image | None]]:
+    return [
+        (
+            pid,
+            _open_photo_for_semantic(
+                path,
+                thumbs_root=thumbs_root,
+                mtime_ns=mtime_ns,
+                size=size,
+            ),
+        )
+        for pid, path, mtime_ns, size in chunk
+    ]
+
+
+def _extract_video_keyframes(
+    backend: video.VideoBackend,
+    path: Path,
+    duration_ms: int | None,
+    max_frames: int,
+) -> tuple[bool, list[tuple[int, Image.Image]]]:
+    try:
+        keyframes = backend.extract_keyframes(
+            path,
+            duration_ms=duration_ms,
+            max_frames=max_frames,
+        )
+    except (video.VideoUnavailableError, video.UnreadableVideoError, OSError):
+        return False, []
+    return True, keyframes
+
+
+def _close_keyframes(keyframes: Sequence[tuple[int, Image.Image]]) -> None:
+    for _, image in keyframes:
+        image.close()
+
+
+def default_encoder(
+    profile: hardware.VisionProfile | None = None,
+    model_dir: Path | None = None,
+) -> SemanticEncoder:
+    """按性能档位选择 MLX 或 ONNX SigLIP2 编码器；MLX 不可用时平滑回落 ONNX。"""
+    active_profile = hardware.resolve_vision_profile("auto") if profile is None else profile
+    if active_profile.semantic_backend == "mlx":
+        from cull.semantic_mlx import MlxSiglip2Encoder
+
+        mlx_encoder = MlxSiglip2Encoder(model_dir=model_dir)
+        if mlx_encoder.is_available():
+            return mlx_encoder
+    return OnnxSiglip2Encoder(model_dir=model_dir)
 
 
 def index_semantic(
@@ -593,13 +704,19 @@ def index_semantic(
     on_progress: Callable[[int, int], None] | None = None,
     stages: tuple[str, ...] = ("photos", "videos"),
     should_stop: Callable[[], bool] | None = None,
+    thumbs_root: Path | None = None,
+    decode_workers: int | None = None,
+    video_extract_workers: int | None = None,
+    profile: hardware.VisionProfile | None = None,
 ) -> SemanticIndexReport:
     """增量编码库内活跃照片与视频关键帧，分别写入 ``embedding`` 与 ``video_frame_embedding``。
 
     无本地权重时返回 ``available=False`` 及明确指引，绝不静默联网（P3）。
+    照片解码通过线程池预取并与当前批编码重叠；视频关键帧在 >1 worker 时并行抽取，
+    主线程统一按批编码落库。
     """
     active_encoder: SemanticEncoder = (
-        OnnxSiglip2Encoder(model_dir=model_dir) if encoder is None else encoder
+        default_encoder(profile, model_dir) if encoder is None else encoder
     )
     active_video: video.VideoBackend = (
         video.default_backend() if video_backend is None else video_backend
@@ -626,7 +743,22 @@ def index_semantic(
 
     active_kind = active_encoder.kind
     active_dim = active_encoder.dim
-    effective_batch = max(1, batch_size)
+    if profile is not None and batch_size == 16:
+        photo_batch = max(1, profile.photo_batch_size)
+        video_batch = max(1, profile.video_batch_size)
+    else:
+        photo_batch = max(1, batch_size)
+        video_batch = max(1, batch_size)
+    effective_decode_workers = (
+        max(1, decode_workers)
+        if decode_workers is not None
+        else (profile.decode_workers if profile is not None else 1)
+    )
+    effective_video_workers = (
+        max(1, video_extract_workers)
+        if video_extract_workers is not None
+        else (profile.video_extract_workers if profile is not None else 1)
+    )
     selected_stages = set(stages)
     include_photos = "photos" in selected_stages
     include_videos = "videos" in selected_stages
@@ -674,7 +806,7 @@ def index_semantic(
         )
 
         total_items = len(photo_rows) + len(video_rows)
-        photos_todo: list[tuple[int, Path]] = []
+        photos_todo: list[tuple[int, Path, int, int]] = []
         photos_reused = 0
         for row in photo_rows:
             pid = int(row[0])
@@ -691,7 +823,7 @@ def index_semantic(
             ):
                 photos_reused += 1
                 continue
-            photos_todo.append((pid, path))
+            photos_todo.append((pid, path, mtime_ns, size))
 
         videos_todo: list[tuple[int, Path, int | None]] = []
         videos_reused = 0
@@ -723,106 +855,217 @@ def index_semantic(
         unreadable = 0
         paused = False
 
-        for start in range(0, len(photos_todo), effective_batch):
-            if should_stop is not None and should_stop():
-                paused = True
-                break
-            chunk = photos_todo[start : start + effective_batch]
-            loaded_ids: list[int] = []
-            loaded_images: list[Image.Image] = []
-            for pid, path in chunk:
-                img = _open_photo_for_semantic(path)
-                if img is None:
-                    unreadable += 1
-                else:
-                    loaded_ids.append(pid)
-                    loaded_images.append(img)
-
-            if loaded_images:
-                blobs = active_encoder.encode_images(loaded_images)
-                for img in loaded_images:
-                    img.close()
-                for pid, raw_blob in zip(loaded_ids, blobs, strict=True):
-                    vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
-                    f32_blob = pack_f32(vec)
-                    db.execute(
-                        "INSERT INTO embedding (photo_id, kind, dim, vec, computed_at)"
-                        " VALUES (?, ?, ?, ?, ?)"
-                        " ON CONFLICT(photo_id, kind) DO UPDATE SET"
-                        " dim = excluded.dim, vec = excluded.vec,"
-                        " computed_at = excluded.computed_at",
-                        (pid, active_kind, len(vec), f32_blob, now),
-                    )
-                    photos_computed += 1
-                db.commit()
-
-            done += len(chunk)
-            if on_progress is not None:
-                on_progress(done, total_items)
-
-        for pid, path, duration_ms in videos_todo:
-            if should_stop is not None and should_stop():
-                paused = True
-                break
-            if not active_video.is_available():
-                unreadable += 1
-                done += 1
-                if on_progress is not None:
-                    on_progress(done, total_items)
-                continue
-            try:
-                keyframes = active_video.extract_keyframes(
-                    path,
-                    duration_ms=duration_ms,
-                    max_frames=max_video_frames,
+        if photos_todo:
+            photo_chunks = [
+                photos_todo[i : i + photo_batch]
+                for i in range(0, len(photos_todo), photo_batch)
+            ]
+            photo_executor: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(
+                    max_workers=effective_decode_workers,
+                    thread_name_prefix="cull-decode",
                 )
-            except (video.VideoUnavailableError, video.UnreadableVideoError, OSError):
-                unreadable += 1
-                done += 1
-                if on_progress is not None:
-                    on_progress(done, total_items)
-                continue
-
-            if not keyframes:
-                unreadable += 1
-                done += 1
-                if on_progress is not None:
-                    on_progress(done, total_items)
-                continue
-
-            db.execute(
-                "DELETE FROM video_frame_embedding WHERE photo_id = ? AND kind = ?",
-                (pid, active_kind),
+                if effective_decode_workers > 1
+                else None
             )
-            frames_for_video = 0
-            for start in range(0, len(keyframes), effective_batch):
-                frame_chunk = keyframes[start : start + effective_batch]
-                offsets = [item[0] for item in frame_chunk]
-                imgs = [item[1] for item in frame_chunk]
-                blobs = active_encoder.encode_images(imgs)
-                for img in imgs:
-                    img.close()
-                for offset_ms, raw_blob in zip(offsets, blobs, strict=True):
-                    vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
-                    f16_blob = pack_f16(vec)
-                    db.execute(
-                        "INSERT INTO video_frame_embedding"
-                        " (photo_id, offset_ms, kind, dim, vec, computed_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?)"
-                        " ON CONFLICT(photo_id, offset_ms, kind) DO UPDATE SET"
-                        " dim = excluded.dim, vec = excluded.vec,"
-                        " computed_at = excluded.computed_at",
-                        (pid, int(offset_ms), active_kind, len(vec), f16_blob, now),
+            next_photo_future: Future[list[tuple[int, Image.Image | None]]] | None = None
+            try:
+                if photo_executor is not None:
+                    next_photo_future = photo_executor.submit(
+                        _decode_photo_chunk, photo_chunks[0], thumbs_root
                     )
-                    frames_for_video += 1
-            db.commit()
-            if frames_for_video > 0:
-                videos_computed += 1
-                video_frames_written += frames_for_video
+                for chunk_index, chunk in enumerate(photo_chunks):
+                    if should_stop is not None and should_stop():
+                        paused = True
+                        break
+                    if photo_executor is not None:
+                        if next_photo_future is None:
+                            next_photo_future = photo_executor.submit(
+                                _decode_photo_chunk, chunk, thumbs_root
+                            )
+                        decoded = next_photo_future.result()
+                        next_photo_future = None
+                        if chunk_index + 1 < len(photo_chunks):
+                            next_photo_future = photo_executor.submit(
+                                _decode_photo_chunk,
+                                photo_chunks[chunk_index + 1],
+                                thumbs_root,
+                            )
+                    else:
+                        decoded = _decode_photo_chunk(chunk, thumbs_root)
+                    loaded_ids: list[int] = []
+                    loaded_images: list[Image.Image] = []
+                    for pid, maybe_image in decoded:
+                        if maybe_image is None:
+                            unreadable += 1
+                        else:
+                            loaded_ids.append(pid)
+                            loaded_images.append(maybe_image)
+                    if loaded_images:
+                        try:
+                            blobs = active_encoder.encode_images(loaded_images)
+                        finally:
+                            for img in loaded_images:
+                                img.close()
+                        for pid, raw_blob in zip(loaded_ids, blobs, strict=True):
+                            vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
+                            f32_blob = pack_f32(vec)
+                            db.execute(
+                                "INSERT INTO embedding (photo_id, kind, dim, vec, computed_at)"
+                                " VALUES (?, ?, ?, ?, ?)"
+                                " ON CONFLICT(photo_id, kind) DO UPDATE SET"
+                                " dim = excluded.dim, vec = excluded.vec,"
+                                " computed_at = excluded.computed_at",
+                                (pid, active_kind, len(vec), f32_blob, now),
+                            )
+                            photos_computed += 1
+                        db.commit()
+                    done += len(chunk)
+                    if on_progress is not None:
+                        on_progress(done, total_items)
+            finally:
+                if next_photo_future is not None:
+                    if next_photo_future.cancel():
+                        next_photo_future = None
+                    else:
+                        try:
+                            leftover_photos = next_photo_future.result()
+                        except Exception:
+                            leftover_photos = []
+                        for _, leftover_img in leftover_photos:
+                            if leftover_img is not None:
+                                leftover_img.close()
+                if photo_executor is not None:
+                    photo_executor.shutdown(wait=True, cancel_futures=True)
 
-            done += 1
-            if on_progress is not None:
-                on_progress(done, total_items)
+        if videos_todo:
+            def _persist_video_frames(
+                pid: int, keyframes: list[tuple[int, Image.Image]]
+            ) -> int:
+                db.execute(
+                    "DELETE FROM video_frame_embedding WHERE photo_id = ? AND kind = ?",
+                    (pid, active_kind),
+                )
+                frames_for_video = 0
+                try:
+                    for start in range(0, len(keyframes), video_batch):
+                        frame_chunk = keyframes[start : start + video_batch]
+                        offsets = [item[0] for item in frame_chunk]
+                        imgs = [item[1] for item in frame_chunk]
+                        try:
+                            frame_blobs = active_encoder.encode_images(imgs)
+                        finally:
+                            for img in imgs:
+                                img.close()
+                        for offset_ms, raw_blob in zip(offsets, frame_blobs, strict=True):
+                            vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
+                            f16_blob = pack_f16(vec)
+                            db.execute(
+                                "INSERT INTO video_frame_embedding"
+                                " (photo_id, offset_ms, kind, dim, vec, computed_at)"
+                                " VALUES (?, ?, ?, ?, ?, ?)"
+                                " ON CONFLICT(photo_id, offset_ms, kind) DO UPDATE SET"
+                                " dim = excluded.dim, vec = excluded.vec,"
+                                " computed_at = excluded.computed_at",
+                                (pid, int(offset_ms), active_kind, len(vec), f16_blob, now),
+                            )
+                            frames_for_video += 1
+                    db.commit()
+                finally:
+                    _close_keyframes(keyframes)
+                return frames_for_video
+
+            def _process_video_result(
+                pid: int,
+                ok: bool,
+                keyframes: list[tuple[int, Image.Image]],
+            ) -> None:
+                nonlocal unreadable, videos_computed, video_frames_written
+                if not ok or not keyframes:
+                    _close_keyframes(keyframes)
+                    unreadable += 1
+                    return
+                frames_written = _persist_video_frames(pid, keyframes)
+                if frames_written > 0:
+                    videos_computed += 1
+                    video_frames_written += frames_written
+
+            if not active_video.is_available():
+                for _pid, _path, _duration_ms in videos_todo:
+                    if should_stop is not None and should_stop():
+                        paused = True
+                        break
+                    unreadable += 1
+                    done += 1
+                    if on_progress is not None:
+                        on_progress(done, total_items)
+            elif effective_video_workers > 1 and len(videos_todo) > 1:
+                video_executor = ThreadPoolExecutor(
+                    max_workers=effective_video_workers,
+                    thread_name_prefix="cull-video",
+                )
+                pending_videos: dict[
+                    int, Future[tuple[bool, list[tuple[int, Image.Image]]]]
+                ] = {}
+                next_submit = 0
+                window = max(1, effective_video_workers)
+
+                def _fill_video_window() -> None:
+                    nonlocal next_submit
+                    while next_submit < len(videos_todo) and len(pending_videos) < window:
+                        _vpid, vpath, vduration = videos_todo[next_submit]
+                        pending_videos[next_submit] = video_executor.submit(
+                            _extract_video_keyframes,
+                            active_video,
+                            vpath,
+                            vduration,
+                            max_video_frames,
+                        )
+                        next_submit += 1
+
+                try:
+                    _fill_video_window()
+                    for index, (pid, _vpath, _vduration) in enumerate(videos_todo):
+                        if should_stop is not None and should_stop():
+                            paused = True
+                            break
+                        pending_future = pending_videos.pop(index, None)
+                        if pending_future is None:
+                            _vpid, vpath, vduration = videos_todo[index]
+                            ok, keyframes = _extract_video_keyframes(
+                                active_video, vpath, vduration, max_video_frames
+                            )
+                        else:
+                            ok, keyframes = pending_future.result()
+                        _fill_video_window()
+                        _process_video_result(pid, ok, keyframes)
+                        done += 1
+                        if on_progress is not None:
+                            on_progress(done, total_items)
+                finally:
+                    for future in pending_videos.values():
+                        future.cancel()
+                    video_executor.shutdown(wait=True, cancel_futures=True)
+                    for future in pending_videos.values():
+                        if future.cancelled():
+                            continue
+                        try:
+                            _, leftover_frames = future.result()
+                        except Exception:
+                            continue
+                        _close_keyframes(leftover_frames)
+            else:
+                for pid, path, duration_ms in videos_todo:
+                    if should_stop is not None and should_stop():
+                        paused = True
+                        break
+                    ok, keyframes = _extract_video_keyframes(
+                        active_video, path, duration_ms, max_video_frames
+                    )
+                    _process_video_result(pid, ok, keyframes)
+                    done += 1
+                    if on_progress is not None:
+                        on_progress(done, total_items)
 
     return SemanticIndexReport(
         indexed_at=now,
@@ -930,7 +1173,7 @@ def search_library(
     * 结果严格按相关性降序返回（不做美学打分，守 P1）。
     """
     active_encoder: SemanticEncoder = (
-        OnnxSiglip2Encoder(model_dir=model_dir) if encoder is None else encoder
+        default_encoder(model_dir=model_dir) if encoder is None else encoder
     )
     semantic_available = active_encoder.is_available()
     effective_limit = max(1, limit)

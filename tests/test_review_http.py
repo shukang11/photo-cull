@@ -1987,3 +1987,53 @@ def test_search_index_auto_queue_and_pause_resume(tmp_path: Path) -> None:
         assert weak["total"] == 2
         assert weak["filtered_low_score_count"] == 0
         assert weak["include_weak"] is True
+
+
+def test_search_profile_status_and_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import config, hardware
+
+    cfg_file = tmp_path / "config.json"
+    monkeypatch.setenv(config.CONFIG_ENV, str(cfg_file))
+    folder = tmp_path / "profile-album"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    db = tmp_path / "profile.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db, window_s=10)
+
+    with TestClient(
+        create_app(db, tmp_path / "profile-thumbs", auto_index_search=False)
+    ) as tc:
+        status = tc.get("/api/search/status")
+        assert status.status_code == 200
+        profile = status.json()["profile"]
+        expected = hardware.resolve_vision_profile("auto")
+        assert profile["configured_tier"] == "auto"
+        assert profile["effective_tier"] == expected.tier
+        assert profile["backend"] == expected.semantic_backend
+        assert profile["hardware_summary"]
+        assert profile["decode_workers"] == expected.decode_workers
+        assert profile["video_extract_workers"] == expected.video_extract_workers
+
+        switched = tc.post("/api/search/profile", json={"vision_tier": "light"})
+        assert switched.status_code == 200
+        switched_body = switched.json()
+        assert switched_body["profile"]["configured_tier"] == "light"
+        assert switched_body["profile"]["effective_tier"] == "light"
+        assert switched_body["profile"]["decode_workers"] == 2
+        assert config.load(cfg_file).vision_tier == "light"
+
+        status_after = tc.get("/api/search/status").json()["profile"]
+        assert status_after["configured_tier"] == "light"
+        assert status_after["effective_tier"] == "light"
+
+        high = tc.post("/api/search/profile", json={"vision_tier": "high"})
+        assert high.status_code == 200
+        assert high.json()["profile"]["effective_tier"] == "high"
+        assert high.json()["profile"]["decode_workers"] == 6
+
+        invalid = tc.post("/api/search/profile", json={"vision_tier": "turbo"})
+        assert invalid.status_code == 422
+        assert config.load(cfg_file).vision_tier == "high"

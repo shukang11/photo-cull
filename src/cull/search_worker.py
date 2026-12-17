@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from cull import places, semantic, store, video
+from cull import config, hardware, places, semantic, store, video
 
 WorkerState = Literal["idle", "running", "paused", "done", "error"]
 WorkerStage = Literal["idle", "places", "photos", "videos", "done"]
@@ -54,24 +55,37 @@ class SearchIndexWorker:
         self,
         encoder: semantic.SemanticEncoder | None = None,
         video_backend: video.VideoBackend | None = None,
+        profile_provider: Callable[[], hardware.VisionProfile] | None = None,
+        model_dir: Path | None = None,
     ) -> None:
         self._encoder = encoder
         self._video_backend = video_backend
+        self._profile_provider = profile_provider
+        self._model_dir = model_dir
         self._lock = threading.Lock()
         self._statuses: dict[str, dict[str, object]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._pause_events: dict[str, threading.Event] = {}
         self._active_key: str | None = None
 
-    def _encoder_available(self) -> bool:
+    def _current_profile(self) -> hardware.VisionProfile:
+        if self._profile_provider is not None:
+            return self._profile_provider()
+        return hardware.resolve_vision_profile(config.load().vision_tier)
+
+    def _active_encoder(
+        self, profile: hardware.VisionProfile | None = None
+    ) -> semantic.SemanticEncoder:
         if self._encoder is not None:
-            return self._encoder.is_available()
-        return semantic.siglip2_status().available
+            return self._encoder
+        active_profile = self._current_profile() if profile is None else profile
+        return semantic.default_encoder(active_profile, self._model_dir)
+
+    def _encoder_available(self) -> bool:
+        return self._active_encoder().is_available()
 
     def _kind(self) -> str:
-        if self._encoder is not None:
-            return self._encoder.kind
-        return semantic.SIGLIP2_KIND
+        return self._active_encoder().kind
 
     def status(self, db_path: Path | str | None = None) -> SearchIndexStatus:
         key = self._key(db_path) if db_path is not None else self._active_key
@@ -225,6 +239,9 @@ class SearchIndexWorker:
                 places_total=photos_total + videos_total,
             )
 
+            profile = self._current_profile()
+            active_encoder = self._active_encoder(profile)
+            thumbs_root = db_path.parent / "thumbs"
             self._update(key, stage="photos")
             photos_indexed, videos_indexed, frames_indexed = self._coverage(db_path)
             self._update(
@@ -238,10 +255,16 @@ class SearchIndexWorker:
                 return
             photo_report = semantic.index_semantic(
                 db_path,
-                encoder=self._encoder,
+                encoder=active_encoder,
                 video_backend=self._video_backend,
+                model_dir=self._model_dir,
+                batch_size=profile.photo_batch_size,
                 stages=("photos",),
                 should_stop=pause_event.is_set,
+                thumbs_root=thumbs_root,
+                decode_workers=profile.decode_workers,
+                video_extract_workers=profile.video_extract_workers,
+                profile=profile,
                 on_progress=lambda done, total: self._update(
                     key, photos_indexed=done, photos_total=total
                 ),
@@ -264,10 +287,16 @@ class SearchIndexWorker:
                 return
             video_report = semantic.index_semantic(
                 db_path,
-                encoder=self._encoder,
+                encoder=active_encoder,
                 video_backend=self._video_backend,
+                model_dir=self._model_dir,
+                batch_size=profile.video_batch_size,
                 stages=("videos",),
                 should_stop=pause_event.is_set,
+                thumbs_root=thumbs_root,
+                decode_workers=profile.decode_workers,
+                video_extract_workers=profile.video_extract_workers,
+                profile=profile,
                 on_progress=lambda done, total: self._update(
                     key, videos_indexed=done, videos_total=total
                 ),

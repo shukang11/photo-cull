@@ -5139,6 +5139,21 @@ body.launch-open .app-rail {
   padding: 1px 8px;
   font-size: 11px;
 }
+.search-profile-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.search-profile-select {
+  min-height: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
 .search-empty-card,
 .search-empty-filtered {
   display: flex;

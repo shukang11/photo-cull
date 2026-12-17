@@ -603,3 +603,63 @@ def test_filmstrip_cache_writes_atomically_and_hits_without_backend(
     )
     assert custom == cache_dir / "filmstrip" / digest[:2] / f"{digest}_8x48.jpg"
     assert len(backend.filmstrip_calls) == 2
+
+
+def test_extract_keyframes_videotoolbox_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clip = tmp_path / "clip.mov"
+    clip.write_bytes(b"video")
+    frame_a = _test_jpeg((240, 10, 10))
+    frame_b = _test_jpeg((10, 240, 10))
+    stream = frame_a + frame_b
+    calls: list[list[str]] = []
+    probe_calls = 0
+    hw_mode = {"nonzero": True}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal probe_calls
+        calls.append(list(cmd))
+        if "-hwaccels" in cmd:
+            probe_calls += 1
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=b"Hardware acceleration methods:\nvideotoolbox\n", stderr=b""
+            )
+        if "-hwaccel" in cmd:
+            if hw_mode["nonzero"]:
+                hw_mode["nonzero"] = False
+                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"hw failed")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"hw empty")
+        return subprocess.CompletedProcess(cmd, 0, stdout=stream, stderr=b"")
+
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(video, "_ffmpeg_executable", lambda: "ffmpeg")
+    monkeypatch.setattr(video.sys, "platform", "darwin")
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+    video.clear_hwaccel_cache()
+    try:
+        result = video.FfmpegVideoBackend().extract_keyframes(clip, duration_ms=4_000)
+        assert [offset for offset, _ in result] == [0, 2_000]
+        hw_cmds = [cmd for cmd in calls if "-hwaccel" in cmd]
+        assert len(hw_cmds) == 1
+        hw_cmd = hw_cmds[0]
+        assert hw_cmd[hw_cmd.index("-hwaccel") + 1] == "videotoolbox"
+        assert hw_cmd.index("-hwaccel") < hw_cmd.index("-i")
+        software_cmds = [
+            cmd for cmd in calls if "-hwaccels" not in cmd and "-hwaccel" not in cmd
+        ]
+        assert software_cmds
+        assert all("-hwaccel" not in cmd for cmd in software_cmds)
+
+        # 第二次：缓存探测结果不再调用 -hwaccels；硬解返回 0 帧仍回落软件解码
+        calls.clear()
+        result2 = video.FfmpegVideoBackend().extract_keyframes(clip, duration_ms=4_000)
+        assert [offset for offset, _ in result2] == [0, 2_000]
+        assert probe_calls == 1
+        assert not any("-hwaccels" in cmd for cmd in calls)
+        assert any("-hwaccel" in cmd for cmd in calls)
+        assert any(
+            "-hwaccel" not in cmd and "-hwaccels" not in cmd for cmd in calls
+        )
+    finally:
+        video.clear_hwaccel_cache()

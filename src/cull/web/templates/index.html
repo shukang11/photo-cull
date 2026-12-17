@@ -570,6 +570,13 @@
             </form>
             <div id="search-index-status" class="search-index-status" hidden>
               <span id="search-index-summary" class="search-index-summary">索引未建立</span>
+              <span id="search-profile-label" class="search-profile-label"></span>
+              <select id="search-profile-select" class="search-profile-select" aria-label="视觉性能档位" title="视觉性能档位">
+                <option value="auto">自动</option>
+                <option value="light">轻量</option>
+                <option value="balanced">均衡</option>
+                <option value="high">高性能</option>
+              </select>
               <button type="button" id="search-index-toggle" class="ghost-btn search-index-toggle" data-action="start">开始索引</button>
             </div>
             <div id="album-search-badges" class="album-search-badges" hidden></div>
