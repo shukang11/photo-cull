@@ -5123,6 +5123,48 @@ body.launch-open .app-rail {
   font-weight: 600;
   pointer-events: none;
 }
+.search-index-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.search-index-toggle {
+  min-height: 22px;
+  padding: 1px 8px;
+  font-size: 11px;
+}
+.search-empty-card,
+.search-empty-filtered {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 18px auto;
+  padding: 18px 20px;
+  max-width: 520px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+.search-empty-card h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.search-empty-card p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.search-weak-btn {
+  margin-top: 10px;
+  font-size: 12px;
+}
 .search-results-section .cluster-head {
   margin-bottom: 8px;
 }

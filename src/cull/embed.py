@@ -29,6 +29,8 @@ from cull import imaging, store
 
 DEFAULT_MODEL_KIND: Final = "dinov2-small/1"
 DEFAULT_MODEL_DIM: Final = 384
+SIGLIP2_MODEL_KIND: Final = "siglip2-b16-224/1"
+_SIGLIP2_HF_REPO: Final = "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main"
 
 OK: Final = 0
 PARTIAL: Final = 1
@@ -57,6 +59,16 @@ class Embedder(Protocol):
 
 
 @dataclass(frozen=True)
+class ModelFileSpec:
+    """多文件模型包里的单个文件。"""
+
+    filename: str
+    default_url: str
+    size_bytes: int | None = None
+    sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     kind: str
     label: str
@@ -64,6 +76,12 @@ class ModelSpec:
     filename: str
     default_url: str
     input_size: int = 224
+    files: tuple[ModelFileSpec, ...] = ()
+    subdir: str | None = None
+
+    @property
+    def is_multifile(self) -> bool:
+        return bool(self.files)
 
 
 _MODEL_REGISTRY: Final[dict[str, ModelSpec]] = {
@@ -77,6 +95,29 @@ _MODEL_REGISTRY: Final[dict[str, ModelSpec]] = {
             "resolve/main/onnx/model.onnx"
         ),
         input_size=224,
+    ),
+    SIGLIP2_MODEL_KIND: ModelSpec(
+        kind=SIGLIP2_MODEL_KIND,
+        label="SigLIP2-base（本地语义检索）",
+        dim=768,
+        filename="siglip2-b16-224",
+        default_url="",
+        input_size=224,
+        subdir="siglip2-b16-224",
+        files=(
+            ModelFileSpec(
+                filename="vision_model_fp16.onnx",
+                default_url=f"{_SIGLIP2_HF_REPO}/onnx/vision_model_fp16.onnx",
+            ),
+            ModelFileSpec(
+                filename="text_model_int8.onnx",
+                default_url=f"{_SIGLIP2_HF_REPO}/onnx/text_model_int8.onnx",
+            ),
+            ModelFileSpec(
+                filename="tokenizer.json",
+                default_url=f"{_SIGLIP2_HF_REPO}/tokenizer.json",
+            ),
+        ),
     ),
 }
 
@@ -170,6 +211,29 @@ def get_model_spec(kind: str) -> ModelSpec:
     return spec
 
 
+def _runtime_installed(spec: ModelSpec) -> bool:
+    if spec.kind.startswith("siglip2"):
+        return (
+            vision_installed()
+            and importlib.util.find_spec("tokenizers") is not None
+        )
+    return vision_installed()
+
+
+def resolve_model_files(
+    kind: str = DEFAULT_MODEL_KIND,
+    *,
+    model_dir: Path | None = None,
+) -> tuple[Path, ...]:
+    """返回模型包需要检查/下载的全部文件路径（单文件模型返回单元素元组）。"""
+    spec = get_model_spec(kind)
+    base = default_model_dir() if model_dir is None else model_dir.expanduser().resolve()
+    if spec.files:
+        root = base / (spec.subdir or spec.filename)
+        return tuple(root / item.filename for item in spec.files)
+    return (base / spec.filename,)
+
+
 def resolve_weights_path(
     kind: str = DEFAULT_MODEL_KIND,
     *,
@@ -180,20 +244,26 @@ def resolve_weights_path(
         return model_path.expanduser().resolve()
     spec = get_model_spec(kind)
     base = default_model_dir() if model_dir is None else model_dir.expanduser().resolve()
+    if spec.files:
+        return base / (spec.subdir or spec.filename)
     return base / spec.filename
 
 
+def _files_present(paths: Sequence[Path]) -> bool:
+    return bool(paths) and all(path.is_file() and path.stat().st_size > 0 for path in paths)
+
+
 def list_models(model_dir: Path | None = None) -> list[ModelStatus]:
-    installed = vision_installed()
     statuses: list[ModelStatus] = []
     for spec in _MODEL_REGISTRY.values():
+        installed = _runtime_installed(spec)
         path = resolve_weights_path(spec.kind, model_dir=model_dir)
-        present = path.is_file() and path.stat().st_size > 0
+        present = _files_present(resolve_model_files(spec.kind, model_dir=model_dir))
         reason: str | None = None
         if not installed:
             reason = "尚未安装画面识别组件，请运行：uv sync"
         elif not present:
-            reason = "尚未下载本地模型，请运行：uv run cull model pull"
+            reason = f"尚未下载本地模型，请运行：uv run cull model pull --model {spec.kind}"
         statuses.append(
             ModelStatus(
                 kind=spec.kind,
@@ -216,14 +286,17 @@ def model_status(
     model_path: Path | None = None,
 ) -> ModelStatus:
     spec = get_model_spec(kind)
-    installed = vision_installed()
+    installed = _runtime_installed(spec)
     path = resolve_weights_path(kind, model_dir=model_dir, model_path=model_path)
-    present = path.is_file() and path.stat().st_size > 0
+    if model_path is not None:
+        present = path.is_file() and path.stat().st_size > 0
+    else:
+        present = _files_present(resolve_model_files(kind, model_dir=model_dir))
     reason: str | None = None
     if not installed:
         reason = "尚未安装画面识别组件，请运行：uv sync"
     elif not present:
-        reason = "尚未下载本地模型，请运行：uv run cull model pull"
+        reason = f"尚未下载本地模型，请运行：uv run cull model pull --model {spec.kind}"
     return ModelStatus(
         kind=spec.kind,
         label=spec.label,
@@ -243,35 +316,62 @@ def pull_model(
     url: str | None = None,
     progress_cb: Callable[[int, int | None], None] | None = None,
 ) -> PullResult:
-    """显式从公开镜像下载 ONNX 权重到本地缓存，并计算 SHA-256。"""
+    """显式从公开镜像下载 ONNX 权重（支持单文件与多文件模型包），并计算 SHA-256。"""
     spec = get_model_spec(kind)
-    target = resolve_weights_path(kind, model_dir=model_dir)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    source_url = spec.default_url if url is None else url
+    base = default_model_dir() if model_dir is None else model_dir.expanduser().resolve()
+    if spec.files:
+        root = base / (spec.subdir or spec.filename)
+        targets: list[tuple[Path, str]] = [
+            (
+                root / item.filename,
+                item.default_url
+                if url is None
+                else f"{url.rstrip('/')}/{item.filename}",
+            )
+            for item in spec.files
+        ]
+        weights_path = str(root)
+    else:
+        targets = [(base / spec.filename, spec.default_url if url is None else url)]
+        weights_path = str(targets[0][0])
 
-    part_path = target.with_suffix(target.suffix + ".part")
-    digest = hashlib.sha256()
-    downloaded = 0
-    request = urllib.request.Request(source_url, headers={"User-Agent": "cull-cli/0.1"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        content_len = response.headers.get("Content-Length")
-        total = int(content_len) if content_len and content_len.isdigit() else None
-        with part_path.open("wb") as handle:
-            while True:
-                chunk = response.read(1024 * 256)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                digest.update(chunk)
-                downloaded += len(chunk)
-                if progress_cb is not None:
-                    progress_cb(downloaded, total)
-    part_path.replace(target)
+    combined_digest = hashlib.sha256()
+    downloaded_total = 0
+    final_sha = ""
+    for target, source_url in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part_path = target.with_suffix(target.suffix + ".part")
+        file_digest = hashlib.sha256()
+        downloaded = 0
+        request = urllib.request.Request(source_url, headers={"User-Agent": "cull-cli/0.1"})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            content_len = response.headers.get("Content-Length")
+            total = int(content_len) if content_len and content_len.isdigit() else None
+            with part_path.open("wb") as handle:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    file_digest.update(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(
+                            downloaded_total + downloaded,
+                            None if total is None else downloaded_total + total,
+                        )
+        part_path.replace(target)
+        file_sha = file_digest.hexdigest()
+        downloaded_total += downloaded
+        final_sha = file_sha
+        combined_digest.update(f"{target.name}:{file_sha}\n".encode())
+    if spec.files:
+        final_sha = combined_digest.hexdigest()
     return PullResult(
         kind=spec.kind,
-        weights_path=str(target),
-        size_bytes=downloaded,
-        sha256=digest.hexdigest(),
+        weights_path=weights_path,
+        size_bytes=downloaded_total,
+        sha256=final_sha,
     )
 
 

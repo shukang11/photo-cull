@@ -402,3 +402,74 @@ def test_backfill_places_gps_folder_manual_and_idempotency(tmp_path: Path) -> No
         assert count2 == 0
     finally:
         db.close()
+
+
+def test_place_query_alias_and_fuzzy_match() -> None:
+    assert places.normalize_place_query("  Sanya  ") == "三亚"
+    assert places.normalize_place_query("sanya") == "三亚"
+    assert places.normalize_place_query("三亚") == "三亚"
+    assert places.normalize_place_query("合肥市") == "合肥"
+    assert places.normalize_place_query("") == ""
+
+    known = ["三亚", "三亚亚龙湾", "合肥", "北京"]
+    assert places.match_known_places("Sanya", known)[0] == "三亚"
+    assert "三亚" in places.match_known_places("Sanya", known)
+    assert places.match_known_places("sanya", known)[0] == "三亚"
+    assert places.match_known_places("合肥市", known) == ("合肥",)
+    assert places.match_known_places("亚龙", known) == ("三亚亚龙湾",)
+    assert places.match_known_places("海边", known) == ()
+    assert places.match_known_places("   ", known) == ()
+
+
+def test_backfill_places_supports_stop_and_progress(tmp_path: Path) -> None:
+    _, db = _open_test_db(tmp_path)
+    scan_root = tmp_path / "album"
+    try:
+        first = _write_jpeg_with_gps(scan_root / "2026 杭州" / "a.jpg", None, None)
+        second = _write_jpeg_with_gps(scan_root / "2026 成都" / "b.jpg", None, None)
+        p1 = _insert_photo(db, first)
+        p2 = _insert_photo(db, second)
+
+        progress: list[tuple[int, int]] = []
+        stopped = places.backfill_places(
+            db,
+            scan_root=scan_root,
+            should_stop=lambda: True,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        assert stopped == 0
+        assert progress == []
+
+        calls = {"n": 0}
+
+        def stop_after_first() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 1
+
+        partial = places.backfill_places(
+            db,
+            scan_root=scan_root,
+            should_stop=stop_after_first,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        db.commit()
+        assert partial == 1
+        assert progress == [(1, 2)]
+
+        rows = {
+            int(row[0]): str(row[1])
+            for row in db.execute("SELECT photo_id, place_name FROM photo_place").fetchall()
+        }
+        assert len(rows) == 1
+        assert p1 in rows or p2 in rows
+
+        rest = places.backfill_places(db, scan_root=scan_root)
+        db.commit()
+        assert rest == 1
+        rows = {
+            int(row[0]): str(row[1])
+            for row in db.execute("SELECT photo_id, place_name FROM photo_place").fetchall()
+        }
+        assert rows == {p1: "杭州", p2: "成都"}
+    finally:
+        db.close()

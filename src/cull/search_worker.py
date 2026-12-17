@@ -1,0 +1,288 @@
+"""后台全自动排队索引：按「地点 → 照片 → 视频」顺序增量执行，可暂停/断点续跑。
+
+* 单工作线程、daemon、按图库路径隔离状态；
+* 每批照片 / 每条视频检查暂停信号，暂停只停在安全边界（已提交的 batch 不回滚）；
+* 不写 stdout（页面层只走 HTTP）、不调用任何物理删除接口（P2）。
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Literal, TypedDict, cast
+
+from cull import places, semantic, store, video
+
+WorkerState = Literal["idle", "running", "paused", "done", "error"]
+WorkerStage = Literal["idle", "places", "photos", "videos", "done"]
+
+
+class SearchIndexStatus(TypedDict):
+    state: WorkerState
+    stage: WorkerStage
+    places_done: int
+    places_total: int
+    photos_indexed: int
+    photos_total: int
+    videos_indexed: int
+    videos_total: int
+    video_frames_indexed: int
+    encoder_available: bool
+    error: str | None
+
+
+def _idle_status(encoder_available: bool) -> SearchIndexStatus:
+    return {
+        "state": "idle",
+        "stage": "idle",
+        "places_done": 0,
+        "places_total": 0,
+        "photos_indexed": 0,
+        "photos_total": 0,
+        "videos_indexed": 0,
+        "videos_total": 0,
+        "video_frames_indexed": 0,
+        "encoder_available": encoder_available,
+        "error": None,
+    }
+
+
+class SearchIndexWorker:
+    """按图库隔离的后台索引调度器（每库同一时间至多一个线程）。"""
+
+    def __init__(
+        self,
+        encoder: semantic.SemanticEncoder | None = None,
+        video_backend: video.VideoBackend | None = None,
+    ) -> None:
+        self._encoder = encoder
+        self._video_backend = video_backend
+        self._lock = threading.Lock()
+        self._statuses: dict[str, dict[str, object]] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self._pause_events: dict[str, threading.Event] = {}
+        self._active_key: str | None = None
+
+    def _encoder_available(self) -> bool:
+        if self._encoder is not None:
+            return self._encoder.is_available()
+        return semantic.siglip2_status().available
+
+    def _kind(self) -> str:
+        if self._encoder is not None:
+            return self._encoder.kind
+        return semantic.SIGLIP2_KIND
+
+    def status(self, db_path: Path | str | None = None) -> SearchIndexStatus:
+        key = self._key(db_path) if db_path is not None else self._active_key
+        with self._lock:
+            if key is not None and key in self._statuses:
+                payload = dict(self._statuses[key])
+                return cast(SearchIndexStatus, payload)
+        return _idle_status(self._encoder_available())
+
+    def start(self, db_path: Path | str, scan_root: Path | None = None) -> SearchIndexStatus:
+        resolved = Path(db_path).resolve()
+        key = str(resolved)
+        with self._lock:
+            existing_thread = self._threads.get(key)
+            existing_status = self._statuses.get(key)
+            if (
+                existing_thread is not None
+                and existing_thread.is_alive()
+                and existing_status is not None
+                and existing_status.get("state") == "running"
+            ):
+                return cast(SearchIndexStatus, dict(existing_status))
+            previous_thread = existing_thread
+        if previous_thread is not None and previous_thread.is_alive():
+            event = self._pause_events.get(key)
+            if event is not None:
+                event.set()
+            previous_thread.join(timeout=2.0)
+        event = threading.Event()
+        with self._lock:
+            previous = self._statuses.get(key)
+            base = _idle_status(self._encoder_available())
+            if previous is not None and previous.get("state") == "paused":
+                for field in (
+                    "places_done",
+                    "places_total",
+                    "photos_indexed",
+                    "photos_total",
+                    "videos_indexed",
+                    "videos_total",
+                    "video_frames_indexed",
+                ):
+                    value = previous.get(field, 0)
+                    if isinstance(value, int):
+                        base[field] = value
+            base["state"] = "running"
+            base["stage"] = "places"
+            base["error"] = None
+            base["encoder_available"] = self._encoder_available()
+            self._statuses[key] = dict(base)
+            self._pause_events[key] = event
+            self._active_key = key
+            thread = threading.Thread(
+                target=self._run,
+                args=(key, resolved, scan_root, event),
+                name="cull-search-index",
+                daemon=True,
+            )
+            self._threads[key] = thread
+            thread.start()
+            return cast(SearchIndexStatus, dict(self._statuses[key]))
+
+    def pause(self) -> SearchIndexStatus:
+        with self._lock:
+            keys = [self._active_key] if self._active_key is not None else list(self._statuses)
+            for key in keys:
+                event = self._pause_events.get(key)
+                if event is not None:
+                    event.set()
+                payload = self._statuses.get(key)
+                if payload is not None and payload.get("state") == "running":
+                    payload["state"] = "paused"
+        return self.status()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            events = list(self._pause_events.values())
+            threads = list(self._threads.values())
+        for event in events:
+            event.set()
+        for thread in threads:
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+
+    @staticmethod
+    def _key(db_path: Path | str) -> str:
+        return str(Path(db_path).resolve())
+
+    def _update(self, key: str, **changes: object) -> None:
+        with self._lock:
+            payload = self._statuses.get(key)
+            if payload is None:
+                return
+            payload.update(changes)
+
+    def _set_paused(self, key: str, stage: WorkerStage) -> None:
+        self._update(key, state="paused", stage=stage)
+
+    def _counts(self, db_path: Path) -> tuple[int, int]:
+        with store.connect(db_path.resolve()) as db:
+            row = db.execute(
+                "SELECT"
+                " SUM(CASE WHEN media_kind = 'photo' THEN 1 ELSE 0 END),"
+                " SUM(CASE WHEN media_kind = 'video' THEN 1 ELSE 0 END)"
+                " FROM photo WHERE missing_at IS NULL"
+            ).fetchone()
+        if row is None:
+            return (0, 0)
+        return (int(row[0] or 0), int(row[1] or 0))
+
+    def _coverage(self, db_path: Path) -> tuple[int, int, int]:
+        with store.connect(db_path.resolve()) as db:
+            stats = store.semantic_index_stats(db, self._kind())
+        return (stats.indexed_photos, stats.indexed_videos, stats.video_frames)
+
+    def _run(
+        self,
+        key: str,
+        db_path: Path,
+        scan_root: Path | None,
+        pause_event: threading.Event,
+    ) -> None:
+        try:
+            photos_total, videos_total = self._counts(db_path)
+            self._update(
+                key,
+                state="running",
+                stage="places",
+                places_total=photos_total + videos_total,
+                photos_total=photos_total,
+                videos_total=videos_total,
+            )
+
+            def on_places(done: int, total: int) -> None:
+                self._update(key, places_done=done, places_total=total)
+
+            with store.connect(db_path.resolve()) as db:
+                places.backfill_places(
+                    db,
+                    scan_root=scan_root,
+                    should_stop=pause_event.is_set,
+                    on_progress=on_places,
+                )
+                db.commit()
+            if pause_event.is_set():
+                self._set_paused(key, "places")
+                return
+            self._update(
+                key,
+                places_done=photos_total + videos_total,
+                places_total=photos_total + videos_total,
+            )
+
+            self._update(key, stage="photos")
+            photos_indexed, videos_indexed, frames_indexed = self._coverage(db_path)
+            self._update(
+                key,
+                photos_indexed=photos_indexed,
+                videos_indexed=videos_indexed,
+                video_frames_indexed=frames_indexed,
+            )
+            if pause_event.is_set():
+                self._set_paused(key, "photos")
+                return
+            photo_report = semantic.index_semantic(
+                db_path,
+                encoder=self._encoder,
+                video_backend=self._video_backend,
+                stages=("photos",),
+                should_stop=pause_event.is_set,
+                on_progress=lambda done, total: self._update(
+                    key, photos_indexed=done, photos_total=total
+                ),
+            )
+            self._update(key, encoder_available=photo_report.available)
+            photos_indexed, videos_indexed, frames_indexed = self._coverage(db_path)
+            self._update(
+                key,
+                photos_indexed=photos_indexed,
+                videos_indexed=videos_indexed,
+                video_frames_indexed=frames_indexed,
+            )
+            if photo_report.paused or pause_event.is_set():
+                self._set_paused(key, "photos")
+                return
+
+            self._update(key, stage="videos")
+            if pause_event.is_set():
+                self._set_paused(key, "videos")
+                return
+            video_report = semantic.index_semantic(
+                db_path,
+                encoder=self._encoder,
+                video_backend=self._video_backend,
+                stages=("videos",),
+                should_stop=pause_event.is_set,
+                on_progress=lambda done, total: self._update(
+                    key, videos_indexed=done, videos_total=total
+                ),
+            )
+            self._update(key, encoder_available=video_report.available)
+            photos_indexed, videos_indexed, frames_indexed = self._coverage(db_path)
+            self._update(
+                key,
+                photos_indexed=photos_indexed,
+                videos_indexed=videos_indexed,
+                video_frames_indexed=frames_indexed,
+            )
+            if video_report.paused or pause_event.is_set():
+                self._set_paused(key, "videos")
+                return
+            self._update(key, state="done", stage="done", error=None)
+        except Exception as exc:
+            self._update(key, state="error", error=str(exc))

@@ -568,6 +568,10 @@
               >
               <button type="button" id="album-search-clear" class="album-search-clear" aria-label="清空搜索" title="清空搜索" hidden>×</button>
             </form>
+            <div id="search-index-status" class="search-index-status" hidden>
+              <span id="search-index-summary" class="search-index-summary">索引未建立</span>
+              <button type="button" id="search-index-toggle" class="ghost-btn search-index-toggle" data-action="start">开始索引</button>
+            </div>
             <div id="album-search-badges" class="album-search-badges" hidden></div>
             <div id="album-active-filters" class="album-active-filters" hidden></div>
             <label class="filter-chip"><input type="checkbox" id="only-unviewed"> <span>只看未看</span></label>

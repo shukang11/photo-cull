@@ -27,9 +27,10 @@ from typing import Any, Final, Protocol
 
 from PIL import Image
 
-from cull import imaging, store, video
+from cull import imaging, places, store, video
 
 SIGLIP2_KIND: Final = "siglip2-b16-224/1"
+DEFAULT_MIN_SCORE: Final = 0.08
 SIGLIP2_DIM: Final = 768
 SIGLIP2_DIR_NAME: Final = "siglip2-b16-224"
 SIGLIP2_VISION_FILE: Final = "vision_model_fp16.onnx"
@@ -133,6 +134,7 @@ class SemanticIndexReport:
     videos_reused: int
     video_frames_written: int
     unreadable: int
+    paused: bool = False
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -149,6 +151,7 @@ class SemanticIndexReport:
             "videos_reused": self.videos_reused,
             "video_frames_written": self.video_frames_written,
             "unreadable": self.unreadable,
+            "paused": self.paused,
         }
 
 
@@ -207,6 +210,8 @@ class SearchReport:
     reason: str | None
     total: int
     hits: tuple[SearchHit, ...]
+    filtered_low_score_count: int = 0
+    reason_code: str | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -216,7 +221,9 @@ class SearchReport:
             "place": self.place,
             "semantic_available": self.semantic_available,
             "reason": self.reason,
+            "reason_code": self.reason_code,
             "total": self.total,
+            "filtered_low_score_count": self.filtered_low_score_count,
             "hits": [hit.as_payload() for hit in self.hits],
         }
 
@@ -260,7 +267,7 @@ def siglip2_status(model_dir: Path | None = None) -> SemanticModelStatus:
     elif not present:
         reason = (
             f"尚未下载本地语义检索模型（缺少 {', '.join(missing)}），"
-            f"请运行：uv run cull model pull --kind {SIGLIP2_KIND}"
+            f"请运行：uv run cull model pull --model {SIGLIP2_KIND}"
         )
     return SemanticModelStatus(
         kind=SIGLIP2_KIND,
@@ -488,6 +495,23 @@ def _clean_semantic_remainder(text: str) -> str:
     return " ".join(tokens)
 
 
+def _place_match_pattern(place: str) -> re.Pattern[str]:
+    """构造单个人工地点的查询匹配正则：规范名 + 英文别名 + 常见行政后缀。"""
+    terms = sorted(
+        {term.strip() for term in (place, *places.place_aliases(place)) if term.strip()},
+        key=len,
+        reverse=True,
+    )
+    parts: list[str] = []
+    for term in terms:
+        escaped = re.escape(term)
+        if term.isascii():
+            parts.append(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])")
+        else:
+            parts.append(rf"{escaped}(?:特别行政区|自治区|省|市|区|县)?")
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
 def parse_query(raw: str, known_places: Sequence[str]) -> ParsedQuery:
     """将用户自然语言查询拆解为已知地名过滤 + 媒体过滤 + 剩余语义词。
 
@@ -507,20 +531,21 @@ def parse_query(raw: str, known_places: Sequence[str]) -> ParsedQuery:
         key=lambda item: (-len(item), item),
     )
     for place in unique_places:
-        if place.isascii():
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9]){re.escape(place)}(?![A-Za-z0-9])",
-                re.IGNORECASE,
-            )
-            match = pattern.search(remaining)
-            if match is not None:
-                place_filter = place
-                remaining = remaining[: match.start()] + " " + remaining[match.end() :]
-                break
-        elif place in remaining:
+        match = _place_match_pattern(place).search(remaining)
+        if match is not None:
             place_filter = place
-            remaining = remaining.replace(place, " ", 1)
+            remaining = remaining[: match.start()] + " " + remaining[match.end() :]
             break
+    if place_filter is None:
+        for token in re.split(r"[\s,，、/|]+", remaining):
+            cleaned = token.strip(_EDGE_PUNCT)
+            if not cleaned:
+                continue
+            matched_places = places.match_known_places(cleaned, unique_places)
+            if matched_places:
+                place_filter = matched_places[0]
+                remaining = remaining.replace(cleaned, " ", 1)
+                break
 
     media_filter: str | None = None
     if _VIDEO_ZH_RE.search(remaining) or _VIDEO_EN_RE.search(remaining):
@@ -566,6 +591,8 @@ def index_semantic(
     batch_size: int = 16,
     max_video_frames: int = video.DEFAULT_MAX_KEYFRAMES,
     on_progress: Callable[[int, int], None] | None = None,
+    stages: tuple[str, ...] = ("photos", "videos"),
+    should_stop: Callable[[], bool] | None = None,
 ) -> SemanticIndexReport:
     """增量编码库内活跃照片与视频关键帧，分别写入 ``embedding`` 与 ``video_frame_embedding``。
 
@@ -600,32 +627,51 @@ def index_semantic(
     active_kind = active_encoder.kind
     active_dim = active_encoder.dim
     effective_batch = max(1, batch_size)
+    selected_stages = set(stages)
+    include_photos = "photos" in selected_stages
+    include_videos = "videos" in selected_stages
 
     with store.connect(db_path.resolve()) as db:
-        photo_rows = db.execute(
-            "SELECT id, path, size, mtime_ns, indexed_at"
-            " FROM photo WHERE missing_at IS NULL AND media_kind = 'photo' ORDER BY id"
-        ).fetchall()
-        video_rows = db.execute(
-            "SELECT id, path, size, mtime_ns, indexed_at, duration_ms"
-            " FROM photo WHERE missing_at IS NULL AND media_kind = 'video' ORDER BY id"
-        ).fetchall()
+        photo_rows = (
+            db.execute(
+                "SELECT id, path, size, mtime_ns, indexed_at"
+                " FROM photo WHERE missing_at IS NULL AND media_kind = 'photo' ORDER BY id"
+            ).fetchall()
+            if include_photos
+            else []
+        )
+        video_rows = (
+            db.execute(
+                "SELECT id, path, size, mtime_ns, indexed_at, duration_ms"
+                " FROM photo WHERE missing_at IS NULL AND media_kind = 'video' ORDER BY id"
+            ).fetchall()
+            if include_videos
+            else []
+        )
 
-        existing_photos = {
-            int(row[0]): (int(row[1]), str(row[2]))
-            for row in db.execute(
-                "SELECT photo_id, dim, computed_at FROM embedding WHERE kind = ?",
-                (active_kind,),
-            ).fetchall()
-        }
-        existing_videos = {
-            int(row[0]): (int(row[1]), str(row[2]))
-            for row in db.execute(
-                "SELECT photo_id, MIN(dim), MAX(computed_at)"
-                " FROM video_frame_embedding WHERE kind = ? GROUP BY photo_id",
-                (active_kind,),
-            ).fetchall()
-        }
+        existing_photos = (
+            {
+                int(row[0]): (int(row[1]), str(row[2]))
+                for row in db.execute(
+                    "SELECT photo_id, dim, computed_at FROM embedding WHERE kind = ?",
+                    (active_kind,),
+                ).fetchall()
+            }
+            if include_photos
+            else {}
+        )
+        existing_videos = (
+            {
+                int(row[0]): (int(row[1]), str(row[2]))
+                for row in db.execute(
+                    "SELECT photo_id, MIN(dim), MAX(computed_at)"
+                    " FROM video_frame_embedding WHERE kind = ? GROUP BY photo_id",
+                    (active_kind,),
+                ).fetchall()
+            }
+            if include_videos
+            else {}
+        )
 
         total_items = len(photo_rows) + len(video_rows)
         photos_todo: list[tuple[int, Path]] = []
@@ -675,8 +721,12 @@ def index_semantic(
         videos_computed = 0
         video_frames_written = 0
         unreadable = 0
+        paused = False
 
         for start in range(0, len(photos_todo), effective_batch):
+            if should_stop is not None and should_stop():
+                paused = True
+                break
             chunk = photos_todo[start : start + effective_batch]
             loaded_ids: list[int] = []
             loaded_images: list[Image.Image] = []
@@ -711,6 +761,9 @@ def index_semantic(
                 on_progress(done, total_items)
 
         for pid, path, duration_ms in videos_todo:
+            if should_stop is not None and should_stop():
+                paused = True
+                break
             if not active_video.is_available():
                 unreadable += 1
                 done += 1
@@ -785,6 +838,7 @@ def index_semantic(
         videos_reused=videos_reused,
         video_frames_written=video_frames_written,
         unreadable=unreadable,
+        paused=paused,
     )
 
 
@@ -866,6 +920,8 @@ def search_library(
     limit: int = 60,
     encoder: SemanticEncoder | None = None,
     model_dir: Path | None = None,
+    min_score: float | None = DEFAULT_MIN_SCORE,
+    include_weak: bool = False,
 ) -> SearchReport:
     """联合地点 / 媒体过滤与 SigLIP2 语义矩阵点积检索照片与视频关键帧。
 
@@ -890,7 +946,16 @@ def search_library(
         parsed = parse_query(query, known_places)
 
         explicit_place = place.strip() if place is not None and place.strip() else None
-        effective_place = explicit_place if explicit_place is not None else parsed.place_filter
+        raw_place = explicit_place if explicit_place is not None else parsed.place_filter
+        matched_places = (
+            places.match_known_places(raw_place, known_places) if raw_place is not None else ()
+        )
+        if raw_place is None:
+            effective_place: str | None = None
+        elif matched_places:
+            effective_place = matched_places[0]
+        else:
+            effective_place = raw_place
 
         normalized_media = media.strip().lower()
         if normalized_media in {"photo", "video"}:
@@ -905,9 +970,16 @@ def search_library(
         if effective_media in {"photo", "video"}:
             where_clauses.append("p.media_kind = ?")
             params.append(effective_media)
-        if effective_place is not None:
-            where_clauses.append("pl.place_name = ?")
-            params.append(effective_place)
+        if raw_place is not None:
+            if matched_places:
+                placeholders = ",".join("?" for _ in matched_places)
+                where_clauses.append(f"(pl.place_name IN ({placeholders}) OR pl.place_name LIKE ?)")
+                params.extend(matched_places)
+                params.append(f"%{raw_place}%")
+            else:
+                normalized_raw = places.normalize_place_query(raw_place)
+                where_clauses.append("pl.place_name LIKE ?")
+                params.append(f"%{normalized_raw or raw_place}%")
 
         candidate_sql = (
             "SELECT p.id, p.media_kind, pl.place_name, pl.source,"
@@ -1012,13 +1084,51 @@ def search_library(
                 place=effective_place,
                 semantic_available=False,
                 reason=status.reason or "尚未下载语义检索模型",
+                reason_code="encoder_unavailable",
+                total=0,
+                hits=(),
+            )
+
+        active_kind = active_encoder.kind
+        active_dim = active_encoder.dim
+        indexed_photos_count = int(
+            db.execute(
+                "SELECT COUNT(*) FROM embedding e"
+                " JOIN photo p ON p.id = e.photo_id"
+                " WHERE p.missing_at IS NULL AND p.media_kind = 'photo'"
+                " AND e.kind = ? AND e.dim = ?",
+                (active_kind, active_dim),
+            ).fetchone()[0]
+        )
+        indexed_frames_count = int(
+            db.execute(
+                "SELECT COUNT(*) FROM video_frame_embedding v"
+                " JOIN photo p ON p.id = v.photo_id"
+                " WHERE p.missing_at IS NULL AND p.media_kind = 'video'"
+                " AND v.kind = ? AND v.dim = ?",
+                (active_kind, active_dim),
+            ).fetchone()[0]
+        )
+        if effective_media == "photo":
+            scope_indexed = indexed_photos_count
+        elif effective_media == "video":
+            scope_indexed = indexed_frames_count
+        else:
+            scope_indexed = indexed_photos_count + indexed_frames_count
+        if scope_indexed == 0:
+            return SearchReport(
+                query=query,
+                parsed=parsed,
+                media=effective_media,
+                place=effective_place,
+                semantic_available=True,
+                reason="尚未建立画面语义索引",
+                reason_code="index_empty",
                 total=0,
                 hits=(),
             )
 
         q_vec = _l2_normalize(active_encoder.encode_text(parsed.semantic_query))
-        active_kind = active_encoder.kind
-        active_dim = len(q_vec)
 
         scored: list[SearchHit] = []
 
@@ -1048,13 +1158,27 @@ def search_library(
                     )
 
         scored.sort(key=lambda item: (-(item.score or 0.0), item.photo_id))
+        filtered_low_score_count = 0
+        if not include_weak and min_score is not None:
+            before_filter = len(scored)
+            scored = [
+                hit for hit in scored if (hit.score if hit.score is not None else 0.0) >= min_score
+            ]
+            filtered_low_score_count = before_filter - len(scored)
+        reason_code: str | None = None
+        reason: str | None = None
+        if filtered_low_score_count > 0 and not scored:
+            reason_code = "low_score_filtered"
+            reason = "低分结果已过滤，可显示更多弱相关结果"
         return SearchReport(
             query=query,
             parsed=parsed,
             media=effective_media,
             place=effective_place,
             semantic_available=True,
-            reason=None,
+            reason=reason,
+            reason_code=reason_code,
             total=len(scored),
+            filtered_low_score_count=filtered_low_score_count,
             hits=tuple(scored[:effective_limit]),
         )

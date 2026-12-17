@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,19 @@ from cull.review import create_app
 from fixtures.make_library import LibraryManifest
 
 _FORBIDDEN_IN_PAGE = ("选一张", "留一张", "留下", "择优", "建议保留")
+
+
+def _wait_for_index_state(
+    client: TestClient, states: set[str], *, timeout: float = 8.0
+) -> dict[str, object]:
+    deadline = time.time() + timeout
+    last: dict[str, object] = {}
+    while time.time() < deadline:
+        last = client.get("/api/search/status").json()
+        if str(last.get("state")) in states:
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"索引任务未在 {timeout}s 内进入 {states}：{last}")
 
 
 @pytest.fixture
@@ -698,8 +713,8 @@ def test_clustering_routes_rebuild_and_embed_status(
         assert clustering["mode"] == "auto"
         assert clustering["window_s"] == 10
         assert clustering["total_photos"] == 5
-        assert len(clustering["models"]) == 1
-        assert clustering["models"][0]["available"] is False
+        assert len(clustering["models"]) == 2
+        assert all(model["available"] is False for model in clustering["models"])
 
         # 本地无模型时 POST /api/embed 返回 409 而不是静默联网
         embed_res = local.post("/api/embed", json={"model": "dinov2-small/1"})
@@ -1388,14 +1403,17 @@ def test_semantic_search_place_and_index_routes_and_cli(
             tmp_path / "t1",
             video_backend=backend,
             semantic_encoder=_FakeEncoder(available=False),
+            auto_index_search=False,
         )
     ) as tc_unavail:
-        # 1. 无权重时 /api/search/index 不 500、仍能回填目录地点
+        # 1. 无权重时 /api/search/index 启动后台任务、仍能回填目录地点
         idx_res = tc_unavail.post("/api/search/index")
         assert idx_res.status_code == 200
-        idx_body = idx_res.json()
-        assert idx_body["places_updated"] == 2
-        assert idx_body["semantic"]["available"] is False
+        idx_status = _wait_for_index_state(tc_unavail, {"done", "error", "paused"})
+        assert idx_status["state"] == "done"
+        assert idx_status["places_total"] == 2
+        assert idx_status["places_done"] == 2
+        assert idx_status["encoder_available"] is False
 
         # 2. 纯地点查询无权重仍可工作
         place_only = tc_unavail.get("/api/search", params={"q": "三亚"})
@@ -1442,20 +1460,35 @@ def test_semantic_search_place_and_index_routes_and_cli(
     # 5. 注入 FakeSemanticEncoder：索引 + 视频 best_offset_ms 搜索
     encoder = _FakeEncoder(available=True)
     with TestClient(
-        create_app(db, tmp_path / "t2", video_backend=backend, semantic_encoder=encoder)
+        create_app(
+            db,
+            tmp_path / "t2",
+            video_backend=backend,
+            semantic_encoder=encoder,
+            auto_index_search=False,
+        )
     ) as tc:
         idx_ok = tc.post("/api/search/index")
         assert idx_ok.status_code == 200
-        assert idx_ok.json()["semantic"]["available"] is True
-        assert idx_ok.json()["semantic"]["photos_computed"] == 1
-        assert idx_ok.json()["semantic"]["video_frames_written"] == 2
+        idx_done = _wait_for_index_state(tc, {"done", "error", "paused"})
+        assert idx_done["state"] == "done"
+        assert idx_done["encoder_available"] is True
+        assert idx_done["photos_indexed"] == 1
+        assert idx_done["videos_indexed"] == 1
+        assert idx_done["video_frames_indexed"] == 2
 
         search_res = tc.get("/api/search", params={"q": "三亚 吃早饭的视频"})
         assert search_res.status_code == 200
         body = search_res.json()
         assert body["encoder_available"] is True
         assert body["indexed_photos"] == 1
+        assert body["indexed_videos"] == 1
         assert body["indexed_video_frames"] == 2
+        assert body["total"] == 1
+        assert body["reason"] is None
+        assert body["reason_code"] is None
+        assert body["filtered_low_score_count"] == 0
+        assert body["include_weak"] is False
         assert body["parsed"] == {
             "place_filter": "三亚",
             "media_filter": "video",
@@ -1734,3 +1767,223 @@ def test_filmstrip_route_returns_404_when_video_backend_unavailable(
         items = [p for g in _session(tc)["groups"] for p in g["photos"]]
         video_id = next(int(p["id"]) for p in items if p["media_kind"] == "video")
         assert tc.get(f"/thumbs/{video_id}/filmstrip").status_code == 404
+
+
+# ------------------------------------------------------- v0.4 语义/地点检索产品闭环
+
+
+class _HttpFakeEncoder:
+    kind = "siglip2-b16-224/1"
+
+    def __init__(self, *, available: bool = True, dim: int = 4) -> None:
+        self.dim = dim
+        self._available = available
+        self.image_calls = 0
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def encode_images(self, images: list[Image.Image]) -> list[bytes]:
+        import struct
+
+        self.image_calls += len(images)
+        out: list[bytes] = []
+        for img in images:
+            r = float(img.getpixel((0, 0))[0])  # type: ignore[index]
+            vec = (1.0, 0.0, 0.0, 0.0) if r > 128 else (0.0, 1.0, 0.0, 0.0)
+            out.append(struct.pack("<4f", *vec))
+        return out
+
+    def encode_text(self, text: str) -> list[float]:
+        if "早饭" in text:
+            return [1.0, 0.0, 0.0, 0.0]
+        return [0.0, 1.0, 0.0, 0.0]
+
+
+def test_search_empty_index_reason(tmp_path: Path) -> None:
+    folder = tmp_path / "empty-index"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    db = tmp_path / "cull.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db, window_s=10)
+    encoder = _HttpFakeEncoder(available=True)
+
+    with TestClient(
+        create_app(db, tmp_path / "thumbs", semantic_encoder=encoder, auto_index_search=False)
+    ) as tc:
+        session = tc.get("/api/session").json()
+        photo_id = int(session["groups"][0]["photos"][0]["id"])
+        tc.post(f"/api/photos/{photo_id}/place", json={"place_name": "三亚"})
+
+        hybrid = tc.get("/api/search", params={"q": "三亚 海边"})
+        assert hybrid.status_code == 200
+        body = hybrid.json()
+        assert body["parsed"]["place_filter"] == "三亚"
+        assert body["parsed"]["semantic_query"] == "海边"
+        assert body["encoder_available"] is True
+        assert body["total"] == 0
+        assert body["items"] == []
+        assert body["reason_code"] == "index_empty"
+        assert body["reason"] == "尚未建立画面语义索引"
+        assert body["filtered_low_score_count"] == 0
+        assert body["indexed_photos"] == 0
+        assert body["indexed_video_frames"] == 0
+        assert body["include_weak"] is False
+
+        pure_semantic = tc.get("/api/search", params={"q": "海边"}).json()
+        assert pure_semantic["reason_code"] == "index_empty"
+        assert pure_semantic["items"] == []
+
+        place_only = tc.get("/api/search", params={"q": "三亚"}).json()
+        assert place_only["reason_code"] is None
+        assert len(place_only["items"]) == 1
+
+        status = tc.get("/api/search/status").json()
+        assert status["state"] == "idle"
+        assert status["encoder_available"] is True
+
+    with TestClient(
+        create_app(
+            db,
+            tmp_path / "thumbs-u",
+            semantic_encoder=_HttpFakeEncoder(available=False),
+            auto_index_search=False,
+        )
+    ) as tc_unavail:
+        unavailable = tc_unavail.get("/api/search", params={"q": "海边"}).json()
+        assert unavailable["reason_code"] == "encoder_unavailable"
+
+
+def test_search_index_auto_queue_and_pause_resume(tmp_path: Path) -> None:
+    from test_semantic import FakeVideoBackend
+
+    folder = tmp_path / "auto"
+    sub = folder / "2026_三亚"
+    sub.mkdir(parents=True)
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(sub / "a.jpg", "JPEG")
+    Image.new("RGB", (32, 32), (10, 240, 10)).save(sub / "b.jpg", "JPEG")
+    (sub / "clip.mov").write_bytes(b"fake-video")
+    db = folder / ".cull" / "cull.sqlite"
+    backend = FakeVideoBackend(available=True)
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+    encoder = _HttpFakeEncoder(available=True)
+
+    recent_file = tmp_path / "recent.json"
+    with TestClient(
+        create_app(
+            None,
+            None,
+            recent_file=recent_file,
+            video_backend=backend,
+            semantic_encoder=encoder,
+        )
+    ) as tc:
+        opened = tc.post("/api/workspace/open", json={"folder": str(folder)})
+        assert opened.status_code == 200
+        status = _wait_for_index_state(tc, {"done", "error", "paused"})
+        assert status["state"] == "done"
+        assert status["stage"] == "done"
+        assert status["places_total"] == 3
+        assert status["places_done"] == 3
+        assert status["photos_total"] == 2
+        assert status["photos_indexed"] == 2
+        assert status["videos_total"] == 1
+        assert status["videos_indexed"] == 1
+        assert int(status["video_frames_indexed"]) > 0
+        assert status["encoder_available"] is True
+        assert status["error"] is None
+        assert tc.get("/api/session").json()["progress"]["total"] == 3
+
+    # 暂停 / 断点续跑：首个编码 batch 被卡住时请求暂停
+    class _BlockingEncoder(_HttpFakeEncoder):
+        def __init__(self) -> None:
+            super().__init__(available=True)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self._blocked = False
+
+        def encode_images(self, images: list[Image.Image]) -> list[bytes]:
+            if not self._blocked:
+                self._blocked = True
+                self.entered.set()
+                self.release.wait(timeout=5)
+            return super().encode_images(images)
+
+    pause_folder = tmp_path / "pause"
+    psub = pause_folder / "2026_三亚"
+    psub.mkdir(parents=True)
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(psub / "a.jpg", "JPEG")
+    Image.new("RGB", (32, 32), (10, 240, 10)).save(psub / "b.jpg", "JPEG")
+    (psub / "clip.mov").write_bytes(b"fake-video")
+    pause_db = tmp_path / "pause.sqlite"
+    backend2 = FakeVideoBackend(available=True)
+    index.scan_folder(pause_folder, pause_db, video_backend=backend2)
+    group.rebuild(pause_db, window_s=10)
+    blocking = _BlockingEncoder()
+
+    with TestClient(
+        create_app(
+            pause_db,
+            tmp_path / "pause-thumbs",
+            video_backend=backend2,
+            semantic_encoder=blocking,
+        )
+    ) as tc:
+        assert blocking.entered.wait(timeout=3.0), "后台任务未进入照片编码"
+        pause_res = tc.post("/api/search/index/pause")
+        assert pause_res.status_code == 200
+        blocking.release.set()
+        deadline = time.time() + 8.0
+        paused: dict[str, object] = {}
+        while time.time() < deadline:
+            paused = tc.get("/api/search/status").json()
+            if paused.get("state") == "paused" and paused.get("photos_indexed") == 2:
+                break
+            time.sleep(0.02)
+        assert paused.get("state") == "paused"
+        assert paused.get("photos_indexed") == 2
+
+        resumed = tc.post("/api/search/index")
+        assert resumed.status_code == 200
+        done = _wait_for_index_state(tc, {"done", "error"})
+        assert done["state"] == "done"
+        assert done["photos_indexed"] == 2
+        assert done["videos_indexed"] == 1
+        frames = int(done["video_frames_indexed"])
+        assert frames > 0
+        # 续跑复用已完成照片向量，只额外编码视频关键帧
+        assert blocking.image_calls == 2 + frames
+
+    # 含索引为 0 时 HTTP 空索引诊断在无自动排队时也成立（同上），此处补阈值与 include_weak 契约
+    weak_folder = tmp_path / "weak"
+    weak_folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(weak_folder / "red.jpg", "JPEG")
+    Image.new("RGB", (32, 32), (10, 240, 10)).save(weak_folder / "green.jpg", "JPEG")
+    weak_db = tmp_path / "weak.sqlite"
+    index.scan_folder(weak_folder, weak_db)
+    group.rebuild(weak_db, window_s=10)
+    weak_encoder = _HttpFakeEncoder(available=True)
+    with TestClient(
+        create_app(
+            weak_db,
+            tmp_path / "weak-thumbs",
+            semantic_encoder=weak_encoder,
+            auto_index_search=False,
+        )
+    ) as tc:
+        assert tc.post("/api/search/index").status_code == 200
+        assert _wait_for_index_state(tc, {"done", "error"})["state"] == "done"
+        filtered = tc.get("/api/search", params={"q": "吃早饭"}).json()
+        assert len(filtered["items"]) == 1
+        assert filtered["total"] == 1
+        assert filtered["filtered_low_score_count"] == 1
+
+        weak = tc.get(
+            "/api/search", params={"q": "吃早饭", "include_weak": "1"}
+        ).json()
+        assert len(weak["items"]) == 2
+        assert weak["total"] == 2
+        assert weak["filtered_low_score_count"] == 0
+        assert weak["include_weak"] is True

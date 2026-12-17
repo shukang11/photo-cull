@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -354,6 +355,67 @@ _ASCII_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     for alias, canonical in _ASCII_ALIASES
 )
 
+_ADMIN_SUFFIXES: tuple[str, ...] = ("特别行政区", "自治区", "省", "市", "区", "县")
+
+_CANONICAL_PLACE_NAMES: frozenset[str] = frozenset(
+    {name for name, _, _ in PLACES_GAZETTEER}
+    | {canonical for _, canonical in _ASCII_ALIASES}
+)
+
+
+def place_aliases(place: str) -> tuple[str, ...]:
+    """返回某个规范地名的英文别名元组（未注册别名时为空）。"""
+    return tuple(alias for alias, canonical in _ASCII_ALIASES if canonical == place)
+
+
+def _strip_admin_suffix(text: str) -> str:
+    for suffix in _ADMIN_SUFFIXES:
+        if len(text) > len(suffix) and text.endswith(suffix):
+            stem = text[: -len(suffix)].strip()
+            if stem in _CANONICAL_PLACE_NAMES:
+                return stem
+    return text
+
+
+def normalize_place_query(raw: str) -> str:
+    """归一化地点查询：去首尾与多余空白、大小写折叠、英文别名映射与行政后缀剥离。"""
+    collapsed = " ".join(str(raw).strip().split())
+    if not collapsed:
+        return ""
+    alias_map = {alias.casefold(): canonical for alias, canonical in _ASCII_ALIASES}
+    folded = collapsed.casefold()
+    if folded in alias_map:
+        return alias_map[folded]
+    stripped = _strip_admin_suffix(collapsed)
+    if stripped != collapsed:
+        return stripped
+    return folded
+
+
+def match_known_places(raw: str, known_places: Sequence[str]) -> tuple[str, ...]:
+    """把任意地点查询（别名/大小写/后缀/子串）归一化匹配到库内已知规范地名。"""
+    target = normalize_place_query(raw)
+    if not target:
+        return ()
+    exact: list[str] = []
+    fuzzy: list[str] = []
+    seen: set[str] = set()
+    for place in known_places:
+        cleaned = str(place).strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        candidates = {normalize_place_query(cleaned)}
+        candidates.update(alias.casefold() for alias in place_aliases(cleaned))
+        non_empty = {item for item in candidates if item}
+        if target in non_empty:
+            exact.append(cleaned)
+        elif any(target in item or item in target for item in non_empty):
+            fuzzy.append(cleaned)
+    exact.sort(key=lambda item: (-len(item), item))
+    fuzzy.sort(key=lambda item: (-len(item), item))
+    return (*exact, *fuzzy)
+
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi1 = math.radians(lat1)
@@ -656,7 +718,13 @@ def set_manual_place(db_path: Path, photo_id: int, place_name: str) -> PlaceReco
         )
 
 
-def backfill_places(db: sqlite3.Connection, *, scan_root: Path | None = None) -> int:
+def backfill_places(
+    db: sqlite3.Connection,
+    *,
+    scan_root: Path | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> int:
     """扫描在库活跃媒体（未缺失且无 ``manual`` 标注），提取 GPS 或目录名回填 ``photo_place``。
 
     返回本次新增或更新的条数；幂等可重跑（已有 ``gps`` 记录不再重读 EXIF）。
@@ -671,42 +739,47 @@ def backfill_places(db: sqlite3.Connection, *, scan_root: Path | None = None) ->
     ).fetchall()
 
     updated = 0
-    for row in rows:
+    total = len(rows)
+    for processed, row in enumerate(rows, start=1):
+        if should_stop is not None and should_stop():
+            break
         photo_id = int(row[0])
         path = Path(str(row[1]))
         media_kind = str(row[2]) if row[2] is not None else "photo"
         existing_source = str(row[3]) if row[3] is not None else None
         existing_place = str(row[4]) if row[4] is not None else None
 
-        if existing_source == "gps":
-            continue
+        if existing_source != "gps":
+            coords = extract_video_gps(path) if media_kind == "video" else extract_photo_gps(path)
+            handled = False
+            if coords is not None:
+                lat, lon = coords
+                geo_name = reverse_geocode(lat, lon)
+                if geo_name is not None:
+                    upsert_place(
+                        db,
+                        photo_id,
+                        place_name=geo_name,
+                        source="gps",
+                        lat=lat,
+                        lon=lon,
+                    )
+                    updated += 1
+                    handled = True
+            if not handled:
+                folder_name = extract_folder_place(path, scan_root=scan_root)
+                if folder_name is not None and (
+                    existing_source != "folder" or existing_place != folder_name
+                ):
+                    upsert_place(
+                        db,
+                        photo_id,
+                        place_name=folder_name,
+                        source="folder",
+                    )
+                    updated += 1
 
-        coords = extract_video_gps(path) if media_kind == "video" else extract_photo_gps(path)
-        if coords is not None:
-            lat, lon = coords
-            geo_name = reverse_geocode(lat, lon)
-            if geo_name is not None:
-                upsert_place(
-                    db,
-                    photo_id,
-                    place_name=geo_name,
-                    source="gps",
-                    lat=lat,
-                    lon=lon,
-                )
-                updated += 1
-                continue
-
-        folder_name = extract_folder_place(path, scan_root=scan_root)
-        if folder_name is not None and (
-            existing_source != "folder" or existing_place != folder_name
-        ):
-            upsert_place(
-                db,
-                photo_id,
-                place_name=folder_name,
-                source="folder",
-            )
-            updated += 1
+        if on_progress is not None:
+            on_progress(processed, total)
 
     return updated

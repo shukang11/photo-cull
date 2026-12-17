@@ -371,7 +371,8 @@ def test_index_semantic_incremental_reuse_and_video_best_offset_search(tmp_path:
     assert video_search.parsed.semantic_query == "吃早饭"
     assert video_search.media == "video"
     assert video_search.place == "三亚"
-    assert len(video_search.hits) == 2
+    assert len(video_search.hits) == 1
+    assert video_search.filtered_low_score_count == 1
     top = video_search.hits[0]
     assert top.photo_id == by_name["vlog.mov"]
     assert top.media_kind == "video"
@@ -379,14 +380,22 @@ def test_index_semantic_incremental_reuse_and_video_best_offset_search(tmp_path:
     assert top.score is not None and top.score > 0.95
     assert top.place is not None and top.place.place_name == "三亚"
 
-    # 混合照片与视频检索：照片 best_offset_ms 为 None，视频为非负毫秒
+    # 混合照片与视频检索：照片 best_offset_ms 为 None，视频为非负毫秒；低分项默认过滤
     mixed_search = semantic.search_library(db_path, query="三亚 吃早饭", encoder=encoder)
-    assert len(mixed_search.hits) == 3
+    assert len(mixed_search.hits) == 2
+    assert mixed_search.filtered_low_score_count == 1
     by_hit_id = {h.photo_id: h for h in mixed_search.hits}
     assert by_hit_id[by_name["breakfast.jpg"]].best_offset_ms is None
     assert by_hit_id[by_name["vlog.mov"]].best_offset_ms == 15_000
     scores_desc = [h.score or 0.0 for h in mixed_search.hits]
     assert scores_desc == sorted(scores_desc, reverse=True)
+
+    # include_weak=True 放宽阈值，低分项重新出现
+    weak_search = semantic.search_library(
+        db_path, query="三亚 吃早饭", encoder=encoder, include_weak=True
+    )
+    assert len(weak_search.hits) == 3
+    assert weak_search.filtered_low_score_count == 0
 
 
 def test_unavailable_encoder_degrades_gracefully_and_allows_place_and_media_queries(
@@ -448,3 +457,170 @@ def test_unavailable_encoder_degrades_gracefully_and_allows_place_and_media_quer
     assert semantic_needed.semantic_available is False
     assert semantic_needed.hits == ()
     assert semantic_needed.reason is not None
+
+
+def test_search_min_score_threshold_and_include_weak(tmp_path: Path) -> None:
+    folder = tmp_path / "threshold"
+    folder.mkdir()
+    _write_jpeg(folder / "red.jpg", (240, 10, 10))
+    _write_jpeg(folder / "green.jpg", (10, 240, 10))
+    db_path = tmp_path / "cull.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    semantic.index_semantic(db_path, encoder=encoder, video_backend=FakeVideoBackend())
+
+    base = semantic.search_library(db_path, query="吃早饭", encoder=encoder)
+    assert base.reason_code is None
+    assert base.total == 1
+    assert [hit.photo_id for hit in base.hits] == [by_name["red.jpg"]]
+    assert base.filtered_low_score_count == 1
+
+    weak = semantic.search_library(
+        db_path, query="吃早饭", encoder=encoder, include_weak=True
+    )
+    assert len(weak.hits) == 2
+    assert weak.filtered_low_score_count == 0
+
+    harsh = semantic.search_library(db_path, query="吃早饭", encoder=encoder, min_score=0.999)
+    assert harsh.hits == ()
+    assert harsh.total == 0
+    assert harsh.reason_code == "low_score_filtered"
+    assert harsh.reason is not None
+    assert harsh.filtered_low_score_count == 2
+
+
+def test_search_empty_index_reason(tmp_path: Path) -> None:
+    folder = tmp_path / "empty-index"
+    folder.mkdir()
+    _write_jpeg(folder / "sanya.jpg", (240, 10, 10))
+    db_path = tmp_path / "cull.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    pid = scan.photos[0].id
+    with store.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO photo_place (photo_id, lat, lon, place_name, source, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (pid, 18.25, 109.51, "三亚", "manual", "2026-03-03T10:00:00Z"),
+        )
+        db.commit()
+
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    hybrid = semantic.search_library(db_path, query="三亚 海边", encoder=encoder)
+    assert hybrid.parsed.place_filter == "三亚"
+    assert hybrid.parsed.semantic_query == "海边"
+    assert hybrid.hits == ()
+    assert hybrid.total == 0
+    assert hybrid.reason_code == "index_empty"
+    assert hybrid.reason == "尚未建立画面语义索引"
+
+    pure_semantic = semantic.search_library(db_path, query="海边", encoder=encoder)
+    assert pure_semantic.reason_code == "index_empty"
+
+    place_only = semantic.search_library(db_path, query="三亚", encoder=encoder)
+    assert place_only.reason_code is None
+    assert len(place_only.hits) == 1
+
+    unavailable = semantic.search_library(
+        db_path, query="海边", encoder=FakeSemanticEncoder(available=False)
+    )
+    assert unavailable.reason_code == "encoder_unavailable"
+    assert unavailable.reason is not None
+
+
+def test_search_place_alias_filter(tmp_path: Path) -> None:
+    folder = tmp_path / "places"
+    folder.mkdir()
+    _write_jpeg(folder / "sanya.jpg", (240, 10, 10))
+    _write_jpeg(folder / "hefei.jpg", (240, 10, 10))
+    _write_jpeg(folder / "yalong.jpg", (240, 10, 10))
+    db_path = tmp_path / "cull.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    with store.connect(db_path) as db:
+        db.executemany(
+            "INSERT INTO photo_place (photo_id, lat, lon, place_name, source, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (by_name["sanya.jpg"], 18.25, 109.51, "三亚", "manual", "2026-03-03T10:00:00Z"),
+                (by_name["hefei.jpg"], 31.82, 117.22, "合肥", "manual", "2026-03-03T10:00:00Z"),
+                (by_name["yalong.jpg"], 18.20, 109.63, "亚龙湾", "manual", "2026-03-03T10:00:00Z"),
+            ],
+        )
+        db.commit()
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    semantic.index_semantic(db_path, encoder=encoder, video_backend=FakeVideoBackend())
+
+    alias = semantic.search_library(db_path, query="Sanya 吃早饭", encoder=encoder)
+    assert alias.parsed.place_filter == "三亚"
+    assert alias.place == "三亚"
+    assert [hit.photo_id for hit in alias.hits] == [by_name["sanya.jpg"]]
+
+    suffix = semantic.search_library(db_path, query="合肥市 吃早饭", encoder=encoder)
+    assert suffix.parsed.place_filter == "合肥"
+    assert [hit.photo_id for hit in suffix.hits] == [by_name["hefei.jpg"]]
+
+    pure_alias = semantic.search_library(db_path, query="sanya", encoder=encoder)
+    assert pure_alias.parsed.place_filter == "三亚"
+    assert [hit.photo_id for hit in pure_alias.hits] == [by_name["sanya.jpg"]]
+
+    explicit_alias = semantic.search_library(db_path, query="", place="Sanya", encoder=encoder)
+    assert explicit_alias.place == "三亚"
+    assert [hit.photo_id for hit in explicit_alias.hits] == [by_name["sanya.jpg"]]
+
+    fuzzy = semantic.search_library(db_path, query="亚龙 吃早饭", encoder=encoder)
+    assert fuzzy.parsed.place_filter == "亚龙湾"
+    assert [hit.photo_id for hit in fuzzy.hits] == [by_name["yalong.jpg"]]
+
+
+def test_index_semantic_stages_and_pause(tmp_path: Path) -> None:
+    folder = tmp_path / "stages"
+    folder.mkdir()
+    _write_jpeg(folder / "a.jpg", (240, 10, 10))
+    _write_jpeg(folder / "b.jpg", (10, 240, 10))
+    (folder / "clip.mov").write_bytes(b"fake-video")
+    db_path = tmp_path / "cull.sqlite"
+    backend = FakeVideoBackend()
+    index.scan_folder(folder, db_path, video_backend=backend)
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+
+    photos_only = semantic.index_semantic(
+        db_path, encoder=encoder, video_backend=backend, stages=("photos",)
+    )
+    assert photos_only.photos_computed == 2
+    assert photos_only.videos_total == 0
+    assert photos_only.video_frames_written == 0
+    assert photos_only.paused is False
+
+    videos_only = semantic.index_semantic(
+        db_path, encoder=encoder, video_backend=backend, stages=("videos",)
+    )
+    assert videos_only.photos_total == 0
+    assert videos_only.videos_computed == 1
+    assert videos_only.video_frames_written > 0
+    assert videos_only.paused is False
+
+    paused_folder = tmp_path / "paused"
+    paused_folder.mkdir()
+    _write_jpeg(paused_folder / "a.jpg", (240, 10, 10))
+    _write_jpeg(paused_folder / "b.jpg", (10, 240, 10))
+    (paused_folder / "clip.mov").write_bytes(b"fake-video")
+    paused_db = tmp_path / "paused.sqlite"
+    index.scan_folder(paused_folder, paused_db, video_backend=backend)
+    calls = {"n": 0}
+
+    def should_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    partial = semantic.index_semantic(
+        paused_db,
+        encoder=encoder,
+        video_backend=backend,
+        batch_size=1,
+        should_stop=should_stop,
+    )
+    assert partial.paused is True
+    assert partial.photos_computed == 1
+    assert partial.videos_computed == 0

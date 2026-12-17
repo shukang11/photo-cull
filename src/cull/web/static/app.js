@@ -281,6 +281,10 @@ const state = {
   searchQuery: "",
   searchResult: null,
   searchBusy: false,
+  searchIncludeWeak: false,
+  searchIndexStatus: null,
+  searchIndexTimer: null,
+  searchPendingRequery: false,
   pendingSeekMs: null,
   trimSavedById: {},
   trimPreview: null,
@@ -1471,6 +1475,7 @@ async function openWorkspace(folder) {
     showStatus("");
     showBatchBar();
     await refresh();
+    await initSearchIndexStatus();
 
     const wb = el("workbench");
     const rail = el("app-rail");
@@ -2826,6 +2831,101 @@ function matchesAlbumFilters(group, photo) {
   return true;
 }
 
+function renderSearchIndexStatus(status) {
+  const box = el("search-index-status");
+  const summary = el("search-index-summary");
+  const toggle = el("search-index-toggle");
+  if (!box || !summary || !toggle) return;
+  state.searchIndexStatus = status || null;
+  if (!status) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const stateName = String(status.state || "idle");
+  const labels = { idle: "未建立", running: "索引中", paused: "已暂停", done: "已就绪", error: "异常" };
+  const placesDone = Number(status.places_done || 0);
+  const placesTotal = Number(status.places_total || 0);
+  const photosIndexed = Number(status.photos_indexed || 0);
+  const photosTotal = Number(status.photos_total || 0);
+  const videosIndexed = Number(status.videos_indexed || 0);
+  const videosTotal = Number(status.videos_total || 0);
+  let text = `索引${labels[stateName] || stateName} · 地点 ${placesDone}/${placesTotal} · 照片 ${photosIndexed}/${photosTotal} · 视频 ${videosIndexed}/${videosTotal}`;
+  if (stateName === "error" && status.error) text += ` · ${status.error}`;
+  summary.textContent = text;
+  if (stateName === "running") {
+    toggle.textContent = "暂停";
+    toggle.dataset.action = "pause";
+  } else if (stateName === "paused") {
+    toggle.textContent = "继续";
+    toggle.dataset.action = "start";
+  } else {
+    toggle.textContent = "开始索引";
+    toggle.dataset.action = "start";
+  }
+  toggle.disabled = false;
+}
+
+async function fetchSearchIndexStatus() {
+  try {
+    const status = await api("/api/search/status");
+    renderSearchIndexStatus(status);
+    if (state.searchPendingRequery && status && status.state === "done") {
+      state.searchPendingRequery = false;
+      if (state.searchQuery) {
+        await runAlbumSearch(state.searchQuery, { includeWeak: state.searchIncludeWeak });
+      }
+    }
+    return status;
+  } catch {
+    return null;
+  }
+}
+
+function startSearchIndexPolling() {
+  if (state.searchIndexTimer) return;
+  state.searchIndexTimer = window.setTimeout(async () => {
+    state.searchIndexTimer = null;
+    const status = await fetchSearchIndexStatus();
+    if (status && status.state === "running") startSearchIndexPolling();
+  }, 1200);
+}
+
+async function startSearchIndex() {
+  try {
+    const status = await api("/api/search/index", { method: "POST" });
+    renderSearchIndexStatus(status);
+    if (status && status.state === "running") startSearchIndexPolling();
+    else await fetchSearchIndexStatus();
+    return status;
+  } catch (error) {
+    const noteEl = el("album-search-note");
+    if (noteEl) {
+      noteEl.textContent = error.message || "索引启动失败";
+      noteEl.hidden = false;
+    }
+    return null;
+  }
+}
+
+async function pauseSearchIndex() {
+  try {
+    const status = await api("/api/search/index/pause", { method: "POST" });
+    renderSearchIndexStatus(status);
+  } catch {
+    // 忽略暂停失败，状态条会在下次轮询中恢复
+  }
+}
+
+async function initSearchIndexStatus() {
+  if (!state.workspaceLoaded) {
+    renderSearchIndexStatus(null);
+    return;
+  }
+  const status = await fetchSearchIndexStatus();
+  if (status && status.state === "running") startSearchIndexPolling();
+}
+
 function renderAlbumSearchMeta() {
   const clearBtn = el("album-search-clear");
   const badgesBox = el("album-search-badges");
@@ -2857,7 +2957,7 @@ function renderAlbumSearchMeta() {
   badgesBox.hidden = badges.length === 0;
   if (data.encoder_available === false && parsed.semantic_query) {
     noteEl.textContent =
-      "尚未启用本地语义模型，当前仅支持地点与媒体筛选；可执行 cull model pull --kind siglip2-b16-224/1 后建立语义索引。";
+      "尚未启用本地语义模型，当前仅支持地点与媒体筛选；可执行 cull model pull --model siglip2-b16-224/1 后建立语义索引。";
     noteEl.hidden = false;
   } else {
     noteEl.hidden = true;
@@ -2865,7 +2965,7 @@ function renderAlbumSearchMeta() {
   }
 }
 
-async function runAlbumSearch(rawQuery) {
+async function runAlbumSearch(rawQuery, options = {}) {
   const q = String(rawQuery || "").trim();
   if (!q) {
     clearAlbumSearch();
@@ -2873,11 +2973,14 @@ async function runAlbumSearch(rawQuery) {
   }
   state.searchQuery = q;
   state.searchBusy = true;
+  const includeWeak = Boolean(options.includeWeak);
+  state.searchIncludeWeak = includeWeak;
   renderAlbumSearchMeta();
   const params = new URLSearchParams();
   params.set("q", q);
   if (state.albumMedia) params.set("media", state.albumMedia);
   params.set("limit", "60");
+  if (includeWeak) params.set("include_weak", "1");
   try {
     const data = await api(`/api/search?${params.toString()}`);
     if (state.searchQuery !== q) return;
@@ -2903,6 +3006,8 @@ function clearAlbumSearch() {
   state.searchQuery = "";
   state.searchResult = null;
   state.searchBusy = false;
+  state.searchIncludeWeak = false;
+  state.searchPendingRequery = false;
   const input = el("album-search-input");
   if (input) input.value = "";
   renderAlbumSearchMeta();
@@ -2919,7 +3024,31 @@ function renderTimeline() {
   const timeline = el("timeline");
   timeline.textContent = "";
   if (state.searchResult) {
-    const items = Array.isArray(state.searchResult.items) ? state.searchResult.items : [];
+    const result = state.searchResult;
+    if (result.reason_code === "index_empty") {
+      const card = document.createElement("section");
+      card.className = "search-empty-card";
+      card.id = "search-index-empty-card";
+      const title = document.createElement("h2");
+      title.textContent = "尚未建立画面语义索引";
+      const desc = document.createElement("p");
+      desc.textContent = "点击开始索引后，将在本地为照片与视频关键帧建立语义向量，全程离线。";
+      const startBtn = document.createElement("button");
+      startBtn.type = "button";
+      startBtn.id = "search-index-start-btn";
+      startBtn.className = "primary";
+      startBtn.textContent = "开始索引";
+      startBtn.addEventListener("click", async () => {
+        startBtn.disabled = true;
+        startBtn.textContent = "正在索引…";
+        state.searchPendingRequery = true;
+        await startSearchIndex();
+      });
+      card.append(title, desc, startBtn);
+      timeline.append(card);
+      return;
+    }
+    const items = Array.isArray(result.items) ? result.items : [];
     const matched = [];
     for (const item of items) {
       const found = findPhotoEntryById(item.photo_id);
@@ -2927,7 +3056,26 @@ function renderTimeline() {
       if (!matchesAlbumFilters(found.group, found.photo)) continue;
       matched.push({ ...found, item });
     }
+    const filteredCount = Number(result.filtered_low_score_count || 0);
+    const canShowWeak = filteredCount > 0 && !result.include_weak;
     if (!matched.length) {
+      if (canShowWeak) {
+        const wrap = document.createElement("div");
+        wrap.className = "search-empty-filtered";
+        const filteredNote = document.createElement("p");
+        filteredNote.className = "empty";
+        filteredNote.textContent = "匹配结果相关度过低，已全部过滤";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "ghost-btn search-weak-btn";
+        moreBtn.textContent = `显示更多弱相关结果（${filteredCount}）`;
+        moreBtn.addEventListener("click", () => {
+          runAlbumSearch(state.searchQuery, { includeWeak: true });
+        });
+        wrap.append(filteredNote, moreBtn);
+        timeline.append(wrap);
+        return;
+      }
       const empty = document.createElement("p");
       empty.className = "empty";
       empty.textContent = "未找到匹配的照片或视频";
@@ -2952,6 +3100,16 @@ function renderTimeline() {
       grid.append(card.card);
     }
     section.append(grid);
+    if (canShowWeak) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "ghost-btn search-weak-btn";
+      moreBtn.textContent = `显示更多弱相关结果（${filteredCount}）`;
+      moreBtn.addEventListener("click", () => {
+        runAlbumSearch(state.searchQuery, { includeWeak: true });
+      });
+      section.append(moreBtn);
+    }
     timeline.append(section);
     return;
   }
@@ -7147,6 +7305,11 @@ el("album-search-clear")?.addEventListener("click", () => {
   clearAlbumSearch();
   el("album-search-input")?.focus();
 });
+el("search-index-toggle")?.addEventListener("click", async () => {
+  const toggle = el("search-index-toggle");
+  if (toggle && toggle.dataset.action === "pause") await pauseSearchIndex();
+  else await startSearchIndex();
+});
 el("pick-undo-btn")?.addEventListener("click", () => {
   recordInteraction("ui_click", { action: "undo_pick" });
   undoPickAndDropRest();
@@ -7239,6 +7402,7 @@ async function bootstrap() {
     }
     record("session_start");
     await refresh();
+    await initSearchIndexStatus();
     return;
   }
   syncViewMode();

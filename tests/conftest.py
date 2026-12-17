@@ -13,6 +13,12 @@ from cli_harness import CullRun, run_cull
 from fixtures.make_library import LibraryManifest, build_library
 
 
+@pytest.fixture(autouse=True)
+def _isolate_model_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试默认不碰真实 ~/.cache/cull/models（后台索引线程零真实权重、零联网）。"""
+    monkeypatch.setenv("CULL_MODEL_DIR", str(tmp_path / "cull-models"))
+
+
 @pytest.fixture
 def cull(capsys: pytest.CaptureFixture[str]) -> Callable[[Sequence[str]], CullRun]:
     """把 ``cull <argv>`` 当函数调用，返回退出码 + 两个输出通道。"""

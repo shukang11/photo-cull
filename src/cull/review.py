@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -42,6 +42,7 @@ from cull import (
     places,
     quarantine,
     scores,
+    search_worker,
     semantic,
     store,
     thumbs,
@@ -538,6 +539,7 @@ def create_app(
     video_cache_root: Path | None = None,
     reveal_dir: Callable[[Path], tuple[bool, str]] | None = None,
     semantic_encoder: semantic.SemanticEncoder | None = None,
+    auto_index_search: bool = True,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
 
@@ -550,6 +552,10 @@ def create_app(
     progress = _ProgressTracker()
     active_video_backend = (
         video.default_backend() if video_backend is None else video_backend
+    )
+    index_worker = search_worker.SearchIndexWorker(
+        encoder=semantic_encoder,
+        video_backend=active_video_backend,
     )
     active_reveal_dir = _default_reveal_dir if reveal_dir is None else reveal_dir
     if db_path is not None:
@@ -581,7 +587,17 @@ def create_app(
     )
     static_root = files("cull.web").joinpath("static")
 
-    app = FastAPI(title="cull review", docs_url=None, redoc_url=None)
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            index_worker.shutdown()
+
+    app = FastAPI(
+        title="cull review", docs_url=None, redoc_url=None, lifespan=_lifespan
+    )
+    app.state.search_worker = index_worker
     app.mount("/static", StaticFiles(directory=str(static_root)), name="static")
 
     @app.get("/", response_class=HTMLResponse)
@@ -744,12 +760,26 @@ def create_app(
                     ) from exc
                 status = embed.model_status()
 
+            siglip_status = embed.model_status(embed.SIGLIP2_MODEL_KIND)
+            if not siglip_status.weights_present:
+                progress.stage(
+                    "download", "下载语义模型权重", "正在下载本地语义模型权重"
+                )
+                try:
+                    embed.pull_model(embed.SIGLIP2_MODEL_KIND)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=502, detail=f"语义模型下载失败：{exc}"
+                    ) from exc
+                siglip_status = embed.model_status(embed.SIGLIP2_MODEL_KIND)
+
             progress.stage("config", "保存配置", "正在保存配置")
             cfg_file = config.config_path()
             updated = replace(config.load(cfg_file), vision_enabled=True)
             config.save(updated, cfg_file)
             return {
                 "model": status.as_payload(),
+                "semantic_model": siglip_status.as_payload(),
                 "config": updated.as_payload(),
             }
         finally:
@@ -855,6 +885,8 @@ def create_app(
 
             live_session = store.session_state(target_db)
             _record_recent(recent_path, root, live_session)
+            if auto_index_search:
+                index_worker.start(target_db, scan_root=root)
 
             return {
                 "folder": str(root),
@@ -888,6 +920,7 @@ def create_app(
         media: str = "all",
         place: str | None = None,
         limit: int = 60,
+        include_weak: bool = False,
     ) -> dict[str, object]:
         database, _ = workspace.require_loaded()
         report_obj = semantic.search_library(
@@ -897,6 +930,7 @@ def create_app(
             place=place,
             limit=limit,
             encoder=semantic_encoder,
+            include_weak=include_weak,
         )
         active_kind = (
             semantic.SIGLIP2_KIND if semantic_encoder is None else semantic_encoder.kind
@@ -912,11 +946,28 @@ def create_app(
                 "semantic_query": report_obj.parsed.semantic_query,
             },
             "encoder_available": report_obj.semantic_available,
+            "total": report_obj.total,
+            "reason": report_obj.reason,
+            "reason_code": report_obj.reason_code,
+            "filtered_low_score_count": report_obj.filtered_low_score_count,
+            "include_weak": include_weak,
             "indexed_photos": stats.indexed_photos,
+            "indexed_videos": stats.indexed_videos,
             "indexed_video_frames": stats.video_frames,
             "known_places": known_places,
             "items": [hit.as_payload() for hit in report_obj.hits],
         }
+
+    @app.get("/api/search/status", response_model=None)
+    def search_index_status() -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        payload: dict[str, object] = dict(index_worker.status(database))
+        payload["encoder_available"] = (
+            semantic_encoder.is_available()
+            if semantic_encoder is not None
+            else semantic.siglip2_status().available
+        )
+        return payload
 
     @app.post("/api/photos/{photo_id}/place", response_model=None)
     def update_photo_place(photo_id: int, request: PhotoPlaceRequest) -> dict[str, object]:
@@ -952,24 +1003,13 @@ def create_app(
     @app.post("/api/search/index", response_model=None)
     def run_search_index() -> dict[str, object]:
         database, _ = workspace.require_loaded()
-        progress.begin("search-index", "places", "补全地点标注", "正在补全地点标注")
-        try:
-            with store.connect(database) as db:
-                places_updated = places.backfill_places(db, scan_root=workspace.root_folder)
-                db.commit()
-            progress.stage("semantic", "计算语义索引", "正在本地计算语义索引")
-            report_obj = semantic.index_semantic(
-                database,
-                encoder=semantic_encoder,
-                video_backend=active_video_backend,
-                on_progress=progress.on_progress,
-            )
-            return {
-                "places_updated": places_updated,
-                "semantic": report_obj.as_payload(),
-            }
-        finally:
-            progress.finish()
+        return dict(index_worker.start(database, scan_root=workspace.root_folder))
+
+    @app.post("/api/search/index/pause", response_model=None)
+    def pause_search_index() -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        index_worker.pause()
+        return dict(index_worker.status(database))
 
     @app.post("/api/group/rebuild", response_model=None)
     def rebuild_groups(request: GroupRebuildRequest) -> dict[str, object]:
@@ -1308,5 +1348,8 @@ def create_app(
         except quarantine.InvalidTargetError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"restore": report.as_payload()}
+
+    if auto_index_search and workspace.database is not None:
+        index_worker.start(workspace.database, scan_root=workspace.root_folder)
 
     return app

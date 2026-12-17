@@ -70,18 +70,22 @@ def test_model_status_reports_missing_weights_and_cli_json_is_pure(
     monkeypatch.setenv("CULL_MODEL_DIR", str(empty_dir))
 
     statuses = embed.list_models()
-    assert len(statuses) == 1
-    assert statuses[0].kind == embed.DEFAULT_MODEL_KIND
-    assert statuses[0].weights_present is False
-    assert statuses[0].available is False
-    assert statuses[0].reason is not None
+    assert len(statuses) == 2
+    assert {status.kind for status in statuses} == {
+        embed.DEFAULT_MODEL_KIND,
+        embed.SIGLIP2_MODEL_KIND,
+    }
+    for status in statuses:
+        assert status.weights_present is False
+        assert status.available is False
+        assert status.reason is not None
 
     run = cull(["model", "status", "--format", "json"])
     assert run.exit_code == 0
     payload = json_payload(run)
     assert payload["command"] == "model"
-    assert len(payload["data"]["models"]) == 1
-    assert payload["data"]["models"][0]["weights_present"] is False
+    assert len(payload["data"]["models"]) == 2
+    assert all(model["weights_present"] is False for model in payload["data"]["models"])
 
 
 def test_cli_group_visual_mode_and_embed_error_when_model_not_ready(
@@ -168,3 +172,98 @@ def test_vision_and_video_are_core_dependencies_and_ort_provider_selection(
     assert status.reason is not None
     assert "uv sync" in status.reason
     assert "--extra vision" not in status.reason
+
+
+class _FakeUrlResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self.headers = {"Content-Length": str(len(payload))}
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            chunk, self._payload = self._payload, b""
+            return chunk
+        chunk, self._payload = self._payload[:size], self._payload[size:]
+        return chunk
+
+    def __enter__(self) -> _FakeUrlResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def test_siglip2_model_registry_and_cli_contract(
+    cull: _CULL, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import semantic
+
+    spec = embed.get_model_spec(embed.SIGLIP2_MODEL_KIND)
+    assert spec.subdir == "siglip2-b16-224"
+    assert spec.dim == 768
+    names = [item.filename for item in spec.files]
+    assert names == [
+        semantic.SIGLIP2_VISION_FILE,
+        semantic.SIGLIP2_TEXT_FILE,
+        semantic.SIGLIP2_TOKENIZER_FILE,
+    ]
+    repo = "onnx-community/siglip2-base-patch16-224-ONNX"
+    assert all(repo in item.default_url for item in spec.files)
+
+    models_dir = tmp_path / "models"
+    assert embed.resolve_weights_path(embed.SIGLIP2_MODEL_KIND, model_dir=models_dir) == (
+        models_dir / "siglip2-b16-224"
+    )
+    empty_status = embed.model_status(embed.SIGLIP2_MODEL_KIND, model_dir=models_dir)
+    assert empty_status.weights_present is False
+    assert empty_status.available is False
+
+    payloads = {
+        "vision_model_fp16.onnx": b"vision-bytes",
+        "text_model_int8.onnx": b"text-bytes",
+        "tokenizer.json": b'{"tokenizer": true}',
+    }
+
+    class _Router:
+        def __call__(self, request: object, timeout: int = 0) -> _FakeUrlResponse:
+            url = getattr(request, "full_url", str(request))
+            for name, payload in payloads.items():
+                if url.endswith(name):
+                    return _FakeUrlResponse(payload)
+            raise AssertionError(f"未预期的 URL: {url}")
+
+    monkeypatch.setattr(embed.urllib.request, "urlopen", _Router())
+    result = embed.pull_model(embed.SIGLIP2_MODEL_KIND, model_dir=models_dir)
+    root = models_dir / "siglip2-b16-224"
+    for name, expected in payloads.items():
+        assert (root / name).read_bytes() == expected
+    assert result.weights_path == str(root)
+    assert result.size_bytes == sum(len(value) for value in payloads.values())
+    assert len(result.sha256) == 64
+    assert embed.model_status(embed.SIGLIP2_MODEL_KIND, model_dir=models_dir).available is True
+
+    # CLI 参数名是 --model，不再是 --kind
+    help_run = cull(["model", "pull", "--help"])
+    assert help_run.exit_code == 0
+    assert "--model" in help_run.stdout
+    assert "--kind" not in help_run.stdout
+
+    calls: list[str] = []
+
+    def fake_pull(kind: str = embed.DEFAULT_MODEL_KIND, **_kw: object) -> embed.PullResult:
+        calls.append(kind)
+        return embed.PullResult(
+            kind=kind, weights_path=str(root), size_bytes=1, sha256="b" * 64
+        )
+
+    monkeypatch.setattr(embed, "pull_model", fake_pull)
+    pull_run = cull(["model", "pull", "--model", embed.SIGLIP2_MODEL_KIND])
+    assert pull_run.exit_code == 0
+    assert calls == [embed.SIGLIP2_MODEL_KIND]
+
+    # 提示文案统一为 --model，无 --kind 残留
+    semantic_reason = semantic.siglip2_status(model_dir=models_dir / "missing").reason or ""
+    assert "--model siglip2-b16-224/1" in semantic_reason
+    app_js = Path("src/cull/web/static/app.js").read_text(encoding="utf-8")
+    assert "--kind siglip2-b16-224" not in app_js
+    assert "--model siglip2-b16-224/1" in app_js
