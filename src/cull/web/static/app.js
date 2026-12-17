@@ -2991,6 +2991,7 @@ function renderAlbumSearchMeta() {
   }
   const parsed = data.parsed || {};
   const badges = [];
+  if (parsed.person_filter) badges.push(`人物: ${parsed.person_filter}`);
   if (parsed.place_filter) badges.push(`地点: ${parsed.place_filter}`);
   if (parsed.media_filter === "video") badges.push("媒体: 视频");
   else if (parsed.media_filter === "photo") badges.push("媒体: 照片");
@@ -3300,10 +3301,16 @@ function renderSearchMatchMeta(item, card) {
   const sources = Array.isArray(item.match_sources)
     ? item.match_sources.map((source) => String(source || "").trim()).filter(Boolean)
     : [];
-  if (!summary && !tags.length && !sources.length) return;
+  const matchedObjects = Array.isArray(item.matched_objects)
+    ? item.matched_objects.map((label) => String(label || "").trim()).filter(Boolean)
+    : [];
+  const persons = Array.isArray(item.persons)
+    ? item.persons.map((name) => String(name || "").trim()).filter(Boolean)
+    : [];
+  if (!summary && !tags.length && !sources.length && !matchedObjects.length && !persons.length) return;
   const box = document.createElement("div");
   box.className = "photo-search-meta";
-  const sourceLabels = { vector: "语义", fts: "文字", place: "地点" };
+  const sourceLabels = { vector: "语义", fts: "文字", place: "地点", object: "物体", person: "人物" };
   for (const source of sources) {
     const chip = document.createElement("span");
     chip.className = "photo-search-source";
@@ -3323,6 +3330,18 @@ function renderSearchMatchMeta(item, card) {
     tagEl.className = "photo-search-tag";
     tagEl.textContent = `#${tag}`;
     box.append(tagEl);
+  }
+  for (const label of matchedObjects) {
+    const objEl = document.createElement("span");
+    objEl.className = "photo-search-tag photo-search-object";
+    objEl.textContent = `物体: ${label}`;
+    box.append(objEl);
+  }
+  for (const name of persons) {
+    const personEl = document.createElement("span");
+    personEl.className = "photo-search-tag photo-search-person";
+    personEl.textContent = `人物: ${name}`;
+    box.append(personEl);
   }
   card.append(box);
 }

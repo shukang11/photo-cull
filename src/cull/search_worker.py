@@ -12,10 +12,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from cull import config, hardware, places, semantic, store, video, vlm
+from cull import config, hardware, objects, persons, places, semantic, store, video, vlm
 
 WorkerState = Literal["idle", "running", "paused", "done", "error"]
-WorkerStage = Literal["idle", "places", "photos", "videos", "captions", "done"]
+WorkerStage = Literal[
+    "idle", "places", "photos", "videos", "persons", "objects", "captions", "done"
+]
 
 
 class SearchIndexStatus(TypedDict):
@@ -29,6 +31,11 @@ class SearchIndexStatus(TypedDict):
     videos_total: int
     video_frames_indexed: int
     encoder_available: bool
+    persons_indexed: int
+    persons_clusters: int
+    objects_indexed: int
+    face_detector_available: bool
+    object_detector_available: bool
     captions_indexed: int
     captions_total: int
     vlm_available: bool
@@ -41,6 +48,8 @@ def _idle_status(
     *,
     vlm_available: bool = False,
     vlm_model_kind: str | None = None,
+    face_detector_available: bool = False,
+    object_detector_available: bool = False,
 ) -> SearchIndexStatus:
     return {
         "state": "idle",
@@ -53,6 +62,11 @@ def _idle_status(
         "videos_total": 0,
         "video_frames_indexed": 0,
         "encoder_available": encoder_available,
+        "persons_indexed": 0,
+        "persons_clusters": 0,
+        "objects_indexed": 0,
+        "face_detector_available": face_detector_available,
+        "object_detector_available": object_detector_available,
         "captions_indexed": 0,
         "captions_total": 0,
         "vlm_available": vlm_available,
@@ -71,12 +85,16 @@ class SearchIndexWorker:
         profile_provider: Callable[[], hardware.VisionProfile] | None = None,
         model_dir: Path | None = None,
         vlm_describer: vlm.VlmDescriber | None = None,
+        face_detector: persons.FaceDetector | None = None,
+        object_detector: objects.ObjectDetector | None = None,
     ) -> None:
         self._encoder = encoder
         self._video_backend = video_backend
         self._profile_provider = profile_provider
         self._model_dir = model_dir
         self._vlm_describer = vlm_describer
+        self._face_detector = face_detector
+        self._object_detector = object_detector
         self._lock = threading.Lock()
         self._statuses: dict[str, dict[str, object]] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -120,6 +138,24 @@ class SearchIndexWorker:
         )
         return available, profile.vlm_model_kind
 
+    def _active_face_detector(self) -> persons.FaceDetector | None:
+        if self._face_detector is not None:
+            return self._face_detector
+        return persons.default_face_detector()
+
+    def _active_object_detector(self) -> objects.ObjectDetector | None:
+        if self._object_detector is not None:
+            return self._object_detector
+        return objects.default_object_detector()
+
+    def _detector_flags(self) -> tuple[bool, bool]:
+        face_detector = self._active_face_detector()
+        object_detector = self._active_object_detector()
+        return (
+            bool(face_detector is not None and face_detector.is_available()),
+            bool(object_detector is not None and object_detector.is_available()),
+        )
+
     def status(self, db_path: Path | str | None = None) -> SearchIndexStatus:
         key = self._key(db_path) if db_path is not None else self._active_key
         with self._lock:
@@ -127,10 +163,13 @@ class SearchIndexWorker:
                 payload = dict(self._statuses[key])
                 return cast(SearchIndexStatus, payload)
         vlm_available, vlm_model_kind = self._vlm_status()
+        face_available, object_available = self._detector_flags()
         return _idle_status(
             self._encoder_available(),
             vlm_available=vlm_available,
             vlm_model_kind=vlm_model_kind,
+            face_detector_available=face_available,
+            object_detector_available=object_available,
         )
 
     def start(self, db_path: Path | str, scan_root: Path | None = None) -> SearchIndexStatus:
@@ -156,10 +195,13 @@ class SearchIndexWorker:
         with self._lock:
             previous = self._statuses.get(key)
             vlm_available, vlm_model_kind = self._vlm_status()
+            face_available, object_available = self._detector_flags()
             base = _idle_status(
                 self._encoder_available(),
                 vlm_available=vlm_available,
                 vlm_model_kind=vlm_model_kind,
+                face_detector_available=face_available,
+                object_detector_available=object_available,
             )
             if previous is not None and previous.get("state") == "paused":
                 for field in (
@@ -170,6 +212,9 @@ class SearchIndexWorker:
                     "videos_indexed",
                     "videos_total",
                     "video_frames_indexed",
+                    "persons_indexed",
+                    "persons_clusters",
+                    "objects_indexed",
                     "captions_indexed",
                     "captions_total",
                 ):
@@ -357,6 +402,77 @@ class SearchIndexWorker:
             if video_report.paused or pause_event.is_set():
                 self._set_paused(key, "videos")
                 return
+
+            face_detector = self._active_face_detector()
+            face_available = bool(
+                face_detector is not None and face_detector.is_available()
+            )
+            with store.connect(db_path.resolve()) as db:
+                person_stats = store.person_index_stats(db)
+            self._update(
+                key,
+                stage="persons",
+                face_detector_available=face_available,
+                persons_indexed=person_stats.indexed,
+                persons_clusters=person_stats.clusters,
+            )
+            if pause_event.is_set():
+                self._set_paused(key, "persons")
+                return
+            if face_available and face_detector is not None:
+                person_report = persons.index_persons(
+                    db_path,
+                    detector=face_detector,
+                    thumbs_root=thumbs_root,
+                    should_stop=pause_event.is_set,
+                    on_progress=lambda done, total: self._update(
+                        key, persons_indexed=done
+                    ),
+                )
+                with store.connect(db_path.resolve()) as db:
+                    person_stats = store.person_index_stats(db)
+                self._update(
+                    key,
+                    persons_indexed=person_stats.indexed,
+                    persons_clusters=person_stats.clusters,
+                )
+                if person_report.paused or pause_event.is_set():
+                    self._set_paused(key, "persons")
+                    return
+
+            object_detector = self._active_object_detector()
+            object_available = bool(
+                object_detector is not None and object_detector.is_available()
+            )
+            with store.connect(db_path.resolve()) as db:
+                object_stats = store.object_index_stats(db)
+            self._update(
+                key,
+                stage="objects",
+                object_detector_available=object_available,
+                objects_indexed=object_stats.indexed,
+            )
+            if pause_event.is_set():
+                self._set_paused(key, "objects")
+                return
+            if object_available and object_detector is not None:
+                object_report = objects.index_objects(
+                    db_path,
+                    detector=object_detector,
+                    thumbs_root=thumbs_root,
+                    should_stop=pause_event.is_set,
+                    on_progress=lambda done, total: self._update(
+                        key, objects_indexed=done
+                    ),
+                )
+                with store.connect(db_path.resolve()) as db:
+                    object_stats = store.object_index_stats(db)
+                self._update(
+                    key, objects_indexed=object_stats.indexed
+                )
+                if object_report.paused or pause_event.is_set():
+                    self._set_paused(key, "objects")
+                    return
 
             describer = self._active_describer(profile)
             captions_enabled = bool(

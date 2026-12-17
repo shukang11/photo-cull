@@ -5306,3 +5306,9 @@ body.launch-open .app-rail {
   white-space: nowrap;
   color: var(--text-primary);
 }
+.photo-search-object {
+  color: var(--accent-star, var(--text-primary));
+}
+.photo-search-person {
+  color: var(--accent-lock, var(--text-primary));
+}

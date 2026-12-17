@@ -40,6 +40,8 @@ from cull import (
     hardware,
     index,
     marks,
+    objects,
+    persons,
     places,
     quarantine,
     scores,
@@ -181,6 +183,12 @@ class SearchProfileRequest(BaseModel):
 
     vision_tier: hardware.VisionTier | None = None
     tier: hardware.VisionTier | None = None
+
+
+class PersonRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
 
 
 class GroupRebuildRequest(BaseModel):
@@ -565,6 +573,8 @@ def create_app(
     reveal_dir: Callable[[Path], tuple[bool, str]] | None = None,
     semantic_encoder: semantic.SemanticEncoder | None = None,
     vlm_describer: vlm.VlmDescriber | None = None,
+    face_detector: persons.FaceDetector | None = None,
+    object_detector: objects.ObjectDetector | None = None,
     auto_index_search: bool = True,
 ) -> FastAPI:
     """把库和缓存根注入进来 —— 测试用 tmp_path，不碰真实数据。
@@ -587,6 +597,8 @@ def create_app(
         video_backend=active_video_backend,
         profile_provider=_profile_provider,
         vlm_describer=vlm_describer,
+        face_detector=face_detector,
+        object_detector=object_detector,
     )
     active_reveal_dir = _default_reveal_dir if reveal_dir is None else reveal_dir
     if db_path is not None:
@@ -976,6 +988,7 @@ def create_app(
         active_kind = active_encoder.kind
         with store.connect(database) as db:
             known_places = store.list_known_places(db)
+            known_persons = store.list_named_persons(db)
             stats = store.semantic_index_stats(db, active_kind)
         return {
             "query": report_obj.query,
@@ -983,6 +996,7 @@ def create_app(
                 "place_filter": report_obj.parsed.place_filter,
                 "media_filter": report_obj.parsed.media_filter,
                 "semantic_query": report_obj.parsed.semantic_query,
+                "person_filter": report_obj.parsed.person_filter,
             },
             "encoder_available": report_obj.semantic_available,
             "total": report_obj.total,
@@ -994,8 +1008,27 @@ def create_app(
             "indexed_videos": stats.indexed_videos,
             "indexed_video_frames": stats.video_frames,
             "known_places": known_places,
+            "known_persons": known_persons,
             "items": [hit.as_payload() for hit in report_obj.hits],
         }
+
+    @app.get("/api/persons", response_model=None)
+    def list_persons() -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        with store.connect(database) as db:
+            clusters = store.list_person_clusters(db)
+        return {"persons": [cluster.as_payload() for cluster in clusters]}
+
+    @app.post("/api/persons/{cluster_id}/rename", response_model=None)
+    def rename_person(cluster_id: int, request: PersonRenameRequest) -> dict[str, object]:
+        database, _ = workspace.require_loaded()
+        with store.connect(database) as db:
+            try:
+                cluster = store.rename_person_cluster(db, cluster_id, request.name)
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            db.commit()
+        return {"person": cluster.as_payload()}
 
     @app.get("/api/search/status", response_model=None)
     def search_index_status() -> dict[str, object]:
@@ -1021,6 +1054,19 @@ def create_app(
         payload["vlm_model_kind"] = profile.vlm_model_kind
         with store.connect(database) as db:
             caption_stats = store.caption_index_stats(db)
+            person_stats = store.person_index_stats(db)
+            object_stats = store.object_index_stats(db)
+        worker_persons = payload.get("persons_indexed")
+        persons_value = worker_persons if isinstance(worker_persons, int) else 0
+        payload["persons_indexed"] = max(persons_value, person_stats.indexed)
+        payload["persons_clusters"] = person_stats.clusters
+        worker_objects = payload.get("objects_indexed")
+        objects_value = worker_objects if isinstance(worker_objects, int) else 0
+        payload["objects_indexed"] = max(objects_value, object_stats.indexed)
+        if "face_detector_available" not in payload:
+            payload["face_detector_available"] = False
+        if "object_detector_available" not in payload:
+            payload["object_detector_available"] = False
         worker_indexed = payload.get("captions_indexed")
         worker_total = payload.get("captions_total")
         indexed_value = worker_indexed if isinstance(worker_indexed, int) else 0

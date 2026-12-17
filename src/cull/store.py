@@ -39,6 +39,8 @@ photo_place（GPS / 目录 / 手工场地标签）。
 的 action / derived_photo_id（decision_id 放宽为可空以承载 trim 隔离项）。
 版本 18 = v0.5 Phase 2B：photo_caption（VLM 结构化理解）与 photo_caption_fts
 （FTS5 中英文 1/2-gram 全文检索索引）。
+版本 19 = v0.5 Phase 2C：person_cluster / face_detection（人脸检测与人物聚类）与
+photo_object（专用物体标签检测）。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -49,7 +51,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -479,6 +481,44 @@ CREATE VIRTUAL TABLE IF NOT EXISTS photo_caption_fts USING fts5(
 );
 """
 
+_PERSON_OBJECT_DDL = """
+CREATE TABLE IF NOT EXISTS person_cluster (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT "",
+    cover_face_id INTEGER,
+    photo_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS face_detection (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id INTEGER NOT NULL REFERENCES photo(id) ON DELETE CASCADE,
+    bbox_json TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    cluster_id INTEGER REFERENCES person_cluster(id) ON DELETE SET NULL,
+    det_score REAL NOT NULL,
+    model_kind TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_face_detection_photo ON face_detection(photo_id);
+CREATE INDEX IF NOT EXISTS idx_face_detection_cluster ON face_detection(cluster_id);
+
+CREATE TABLE IF NOT EXISTS photo_object (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id INTEGER NOT NULL REFERENCES photo(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    label_zh TEXT NOT NULL DEFAULT "",
+    confidence REAL NOT NULL,
+    bbox_json TEXT NOT NULL,
+    model_kind TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_photo_object_photo ON photo_object(photo_id);
+CREATE INDEX IF NOT EXISTS idx_photo_object_label ON photo_object(label);
+CREATE INDEX IF NOT EXISTS idx_photo_object_label_zh ON photo_object(label_zh);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -497,6 +537,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (16, _SEMANTIC_SEARCH_DDL),
     (17, _VIDEO_TRIM_DDL),
     (18, _CAPTION_DDL),
+    (19, _PERSON_OBJECT_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 SCHEMA_VERSION: Final = _LATEST_VERSION
@@ -2444,6 +2485,405 @@ def semantic_index_stats(
         indexed_videos=indexed_videos,
         video_frames=video_frames,
         places=places,
+    )
+
+
+# ------------------------------------------------------------ 人物与物体（v19）
+
+
+@dataclass(frozen=True)
+class PersonCluster:
+    """人物聚类簇（可命名）。"""
+
+    id: int
+    name: str
+    cover_face_id: int | None
+    cover_photo_id: int | None
+    photo_count: int
+    updated_at: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "photo_count": self.photo_count,
+            "cover_photo_id": self.cover_photo_id,
+        }
+
+
+@dataclass(frozen=True)
+class PersonIndexStats:
+    """活跃照片的人脸检测与人物聚类覆盖统计。"""
+
+    total: int
+    indexed: int
+    faces: int
+    clusters: int
+    named_clusters: int
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "total": self.total,
+            "indexed": self.indexed,
+            "faces": self.faces,
+            "clusters": self.clusters,
+            "named_clusters": self.named_clusters,
+        }
+
+
+@dataclass(frozen=True)
+class PhotoObject:
+    """一条检测到的物体标签。"""
+
+    id: int
+    photo_id: int
+    label: str
+    label_zh: str
+    confidence: float
+    bbox: tuple[float, float, float, float]
+    model_kind: str
+    computed_at: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "photo_id": self.photo_id,
+            "label": self.label,
+            "label_zh": self.label_zh,
+            "confidence": self.confidence,
+            "bbox": list(self.bbox),
+            "model_kind": self.model_kind,
+            "computed_at": self.computed_at,
+        }
+
+
+@dataclass(frozen=True)
+class ObjectIndexStats:
+    """活跃照片的物体标签覆盖统计。"""
+
+    total: int
+    indexed: int
+    objects: int
+    labels: tuple[str, ...] = ()
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "total": self.total,
+            "indexed": self.indexed,
+            "objects": self.objects,
+            "labels": list(self.labels),
+        }
+
+
+def _bbox_json(bbox: Sequence[float]) -> str:
+    return json.dumps([float(value) for value in bbox[:4]], ensure_ascii=False)
+
+
+def _bbox_from_json(raw: str) -> tuple[float, float, float, float]:
+    loaded = json.loads(raw)
+    if isinstance(loaded, list) and len(loaded) >= 4:
+        return (
+            float(loaded[0]),
+            float(loaded[1]),
+            float(loaded[2]),
+            float(loaded[3]),
+        )
+    return (0.0, 0.0, 0.0, 0.0)
+
+
+def replace_photo_faces(
+    db: sqlite3.Connection,
+    photo_id: int,
+    faces: Iterable[tuple[tuple[float, float, float, float], bytes, int, float]],
+    *,
+    model_kind: str,
+    computed_at: str | None = None,
+) -> int:
+    """整张替换某人照片的人脸记录（bbox / embedding blob / dim / score 四元组）。"""
+    timestamp = computed_at or datetime.now(UTC).isoformat(timespec="seconds")
+    db.execute("DELETE FROM face_detection WHERE photo_id = ?", (photo_id,))
+    written = 0
+    for bbox, embedding, dim, score in faces:
+        db.execute(
+            "INSERT INTO face_detection"
+            " (photo_id, bbox_json, dim, embedding, cluster_id, det_score,"
+            "  model_kind, computed_at)"
+            " VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+            (
+                photo_id,
+                _bbox_json(bbox),
+                int(dim),
+                bytes(embedding),
+                float(score),
+                model_kind,
+                timestamp,
+            ),
+        )
+        written += 1
+    return written
+
+
+def _person_cluster_from_row(row: tuple[object, ...]) -> PersonCluster:
+    return PersonCluster(
+        id=_require_int(row[0]),
+        name=str(row[1]) if row[1] is not None else "",
+        cover_face_id=_opt_int(row[2]),
+        cover_photo_id=_opt_int(row[3]),
+        photo_count=_opt_int(row[4]) or 0,
+        updated_at=str(row[5]),
+    )
+
+
+def list_person_clusters(db: sqlite3.Connection) -> tuple[PersonCluster, ...]:
+    """列出全部人物簇（含未命名），按照片数降序、id 升序。"""
+    rows = db.execute(
+        "SELECT pc.id, pc.name, pc.cover_face_id, fd.photo_id,"
+        " pc.photo_count, pc.updated_at"
+        " FROM person_cluster pc"
+        " LEFT JOIN face_detection fd ON fd.id = pc.cover_face_id"
+        " ORDER BY pc.photo_count DESC, pc.id ASC"
+    ).fetchall()
+    return tuple(_person_cluster_from_row(row) for row in rows)
+
+
+def rename_person_cluster(
+    db: sqlite3.Connection, cluster_id: int, name: str
+) -> PersonCluster:
+    """为人物簇命名（空字符串表示取消命名）；簇不存在抛 LookupError。"""
+    cleaned = name.strip()
+    timestamp = datetime.now(UTC).isoformat(timespec="seconds")
+    cursor = db.execute(
+        "UPDATE person_cluster SET name = ?, updated_at = ? WHERE id = ?",
+        (cleaned, timestamp, cluster_id),
+    )
+    if cursor.rowcount == 0:
+        raise LookupError(f"库里没有 id={cluster_id} 的人物簇")
+    row = db.execute(
+        "SELECT pc.id, pc.name, pc.cover_face_id, fd.photo_id,"
+        " pc.photo_count, pc.updated_at"
+        " FROM person_cluster pc"
+        " LEFT JOIN face_detection fd ON fd.id = pc.cover_face_id"
+        " WHERE pc.id = ?",
+        (cluster_id,),
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"库里没有 id={cluster_id} 的人物簇")
+    return _person_cluster_from_row(row)
+
+
+def list_named_persons(db: sqlite3.Connection) -> list[str]:
+    """返回所有已命名人物名称（去重、排序）。"""
+    rows = db.execute(
+        "SELECT DISTINCT name FROM person_cluster"
+        " WHERE name != '' ORDER BY name"
+    ).fetchall()
+    return [str(row[0]) for row in rows if row[0]]
+
+
+def person_index_stats(
+    db: sqlite3.Connection, model_kind: str | None = None
+) -> PersonIndexStats:
+    """统计活跃照片的人脸与聚类覆盖。"""
+    total_row = db.execute(
+        "SELECT COUNT(*) FROM photo"
+        " WHERE missing_at IS NULL AND media_kind = 'photo'"
+    ).fetchone()
+    total = int(total_row[0]) if total_row is not None else 0
+    if model_kind is None:
+        indexed_row = db.execute(
+            "SELECT COUNT(DISTINCT fd.photo_id), COUNT(*)"
+            " FROM face_detection fd JOIN photo p ON p.id = fd.photo_id"
+            " WHERE p.missing_at IS NULL"
+        ).fetchone()
+    else:
+        indexed_row = db.execute(
+            "SELECT COUNT(DISTINCT fd.photo_id), COUNT(*)"
+            " FROM face_detection fd JOIN photo p ON p.id = fd.photo_id"
+            " WHERE p.missing_at IS NULL AND fd.model_kind = ?",
+            (model_kind,),
+        ).fetchone()
+    indexed = int(indexed_row[0] or 0) if indexed_row is not None else 0
+    faces = int(indexed_row[1] or 0) if indexed_row is not None else 0
+    cluster_row = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN name != '' THEN 1 ELSE 0 END), 0)"
+        " FROM person_cluster"
+    ).fetchone()
+    clusters = int(cluster_row[0] or 0) if cluster_row is not None else 0
+    named = int(cluster_row[1] or 0) if cluster_row is not None else 0
+    return PersonIndexStats(
+        total=total,
+        indexed=indexed,
+        faces=faces,
+        clusters=clusters,
+        named_clusters=named,
+    )
+
+
+def replace_photo_objects(
+    db: sqlite3.Connection,
+    photo_id: int,
+    objects: Iterable[tuple[str, str, float, tuple[float, float, float, float]]],
+    *,
+    model_kind: str,
+    computed_at: str | None = None,
+) -> int:
+    """整张替换某照片的物体检测标签（label / label_zh / confidence / bbox）。"""
+    timestamp = computed_at or datetime.now(UTC).isoformat(timespec="seconds")
+    db.execute("DELETE FROM photo_object WHERE photo_id = ?", (photo_id,))
+    written = 0
+    for label, label_zh, confidence, bbox in objects:
+        db.execute(
+            "INSERT INTO photo_object"
+            " (photo_id, label, label_zh, confidence, bbox_json, model_kind, computed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                photo_id,
+                label,
+                label_zh,
+                float(confidence),
+                _bbox_json(bbox),
+                model_kind,
+                timestamp,
+            ),
+        )
+        written += 1
+    return written
+
+
+def list_photo_objects(db: sqlite3.Connection, photo_id: int) -> tuple[PhotoObject, ...]:
+    rows = db.execute(
+        "SELECT id, photo_id, label, label_zh, confidence, bbox_json,"
+        " model_kind, computed_at FROM photo_object"
+        " WHERE photo_id = ? ORDER BY confidence DESC, id ASC",
+        (photo_id,),
+    ).fetchall()
+    return tuple(
+        PhotoObject(
+            id=_require_int(row[0]),
+            photo_id=_require_int(row[1]),
+            label=str(row[2]),
+            label_zh=str(row[3]),
+            confidence=float(row[4]),
+            bbox=_bbox_from_json(str(row[5])),
+            model_kind=str(row[6]),
+            computed_at=str(row[7]),
+        )
+        for row in rows
+    )
+
+
+def _normalize_object_labels(labels: str | Sequence[str]) -> list[str]:
+    raw = [labels] if isinstance(labels, str) else list(labels)
+    cleaned = [str(label).strip() for label in raw if str(label).strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+_OBJECT_MATCH_SQL = (
+    "SELECT po.photo_id, po.label, po.label_zh, po.confidence"
+    " FROM photo_object po"
+    " JOIN photo p ON p.id = po.photo_id"
+    " WHERE p.missing_at IS NULL"
+    " AND (po.label IN ({placeholders}) OR po.label_zh IN ({placeholders}))"
+    " AND po.confidence >= ?"
+    " ORDER BY po.confidence DESC, po.photo_id ASC, po.id ASC"
+)
+
+
+def search_photos_by_object(
+    db: sqlite3.Connection,
+    labels: str | Sequence[str],
+    *,
+    min_confidence: float = 0.0,
+    limit: int = 500,
+) -> list[int]:
+    """按英文 label 或中文 label_zh 检索命中照片，按最高置信度降序返回 id。"""
+    cleaned = _normalize_object_labels(labels)
+    if not cleaned or limit <= 0:
+        return []
+    placeholders = ",".join("?" for _ in cleaned)
+    sql = (
+        _OBJECT_MATCH_SQL.format(placeholders=placeholders)
+        + " LIMIT ?"
+    )
+    rows = db.execute(sql, (*cleaned, *cleaned, float(min_confidence), limit)).fetchall()
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for row in rows:
+        pid = int(row[0])
+        if pid not in seen:
+            seen.add(pid)
+            ordered.append(pid)
+    return ordered
+
+
+def object_matches_for_photos(
+    db: sqlite3.Connection,
+    labels: str | Sequence[str],
+    *,
+    min_confidence: float = 0.0,
+    limit: int = 500,
+) -> dict[int, tuple[str, ...]]:
+    """返回 photo_id → 命中的物体展示标签（中文优先），按置信度降序。"""
+    cleaned = _normalize_object_labels(labels)
+    if not cleaned or limit <= 0:
+        return {}
+    placeholders = ",".join("?" for _ in cleaned)
+    sql = _OBJECT_MATCH_SQL.format(placeholders=placeholders)
+    rows = db.execute(sql, (*cleaned, *cleaned, float(min_confidence))).fetchall()
+    result: dict[int, list[str]] = {}
+    for row in rows:
+        pid = int(row[0])
+        if pid not in result and len(result) >= limit:
+            continue
+        display = str(row[2]).strip() or str(row[1]).strip()
+        if not display:
+            continue
+        bucket = result.setdefault(pid, [])
+        if display not in bucket:
+            bucket.append(display)
+    return {pid: tuple(values) for pid, values in result.items()}
+
+
+def object_index_stats(
+    db: sqlite3.Connection, model_kind: str | None = None
+) -> ObjectIndexStats:
+    """统计活跃照片的物体标签覆盖。"""
+    total_row = db.execute(
+        "SELECT COUNT(*) FROM photo"
+        " WHERE missing_at IS NULL AND media_kind = 'photo'"
+    ).fetchone()
+    total = int(total_row[0]) if total_row is not None else 0
+    if model_kind is None:
+        indexed_row = db.execute(
+            "SELECT COUNT(DISTINCT po.photo_id), COUNT(*)"
+            " FROM photo_object po JOIN photo p ON p.id = po.photo_id"
+            " WHERE p.missing_at IS NULL"
+        ).fetchone()
+        label_rows = db.execute(
+            "SELECT DISTINCT po.label FROM photo_object po"
+            " JOIN photo p ON p.id = po.photo_id"
+            " WHERE p.missing_at IS NULL ORDER BY po.label"
+        ).fetchall()
+    else:
+        indexed_row = db.execute(
+            "SELECT COUNT(DISTINCT po.photo_id), COUNT(*)"
+            " FROM photo_object po JOIN photo p ON p.id = po.photo_id"
+            " WHERE p.missing_at IS NULL AND po.model_kind = ?",
+            (model_kind,),
+        ).fetchone()
+        label_rows = db.execute(
+            "SELECT DISTINCT po.label FROM photo_object po"
+            " JOIN photo p ON p.id = po.photo_id"
+            " WHERE p.missing_at IS NULL AND po.model_kind = ? ORDER BY po.label",
+            (model_kind,),
+        ).fetchall()
+    indexed = int(indexed_row[0] or 0) if indexed_row is not None else 0
+    objects = int(indexed_row[1] or 0) if indexed_row is not None else 0
+    return ObjectIndexStats(
+        total=total,
+        indexed=indexed,
+        objects=objects,
+        labels=tuple(str(row[0]) for row in label_rows if row[0]),
     )
 
 

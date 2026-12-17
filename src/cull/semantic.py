@@ -29,7 +29,7 @@ from typing import Any, Final, Protocol
 
 from PIL import Image
 
-from cull import hardware, imaging, places, store, thumbs, video
+from cull import hardware, imaging, objects, places, store, thumbs, video
 
 SIGLIP2_KIND: Final = "siglip2-b16-224/1"
 DEFAULT_MIN_SCORE: Final = 0.08
@@ -111,6 +111,7 @@ class ParsedQuery:
     place_filter: str | None
     media_filter: str | None
     semantic_query: str
+    person_filter: str | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -118,6 +119,7 @@ class ParsedQuery:
             "place_filter": self.place_filter,
             "media_filter": self.media_filter,
             "semantic_query": self.semantic_query,
+            "person_filter": self.person_filter,
         }
 
 
@@ -188,6 +190,8 @@ class SearchHit:
     caption_summary: str | None = None
     caption_tags: tuple[str, ...] = ()
     match_sources: tuple[str, ...] = ()
+    matched_objects: tuple[str, ...] = ()
+    persons: tuple[str, ...] = ()
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -205,6 +209,8 @@ class SearchHit:
             "caption_summary": self.caption_summary,
             "caption_tags": list(self.caption_tags),
             "match_sources": list(self.match_sources),
+            "matched_objects": list(self.matched_objects),
+            "persons": list(self.persons),
         }
 
 
@@ -528,19 +534,47 @@ def _place_match_pattern(place: str) -> re.Pattern[str]:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def parse_query(raw: str, known_places: Sequence[str]) -> ParsedQuery:
-    """将用户自然语言查询拆解为已知地名过滤 + 媒体过滤 + 剩余语义词。
+def parse_query(
+    raw: str,
+    known_places: Sequence[str],
+    known_persons: Sequence[str] = (),
+) -> ParsedQuery:
+    """将用户自然语言查询拆解为已知人物/地名过滤 + 媒体过滤 + 剩余语义词。
 
     匹配规则：
-    1. 已知地名按长度降序最长匹配（如优先匹配「三亚亚龙湾」而非「三亚」）；
-    2. 媒体词识别（「视频」/``video`` → ``video``，「照片」/「图片」/``photo`` → ``photo``）；
-    3. 清洗剩余连接词（「的」「在」「里」）与标点得到 ``semantic_query``。
+    1. 已命名人物按长度降序最长匹配；
+    2. 已知地名按长度降序最长匹配（如优先匹配「三亚亚龙湾」而非「三亚」）；
+    3. 媒体词识别（「视频」/``video`` → ``video``，「照片」/「图片」/``photo`` → ``photo``）；
+    4. 清洗剩余连接词（「的」「在」「里」）与标点得到 ``semantic_query``。
     """
     normalized = " ".join(raw.strip().split())
     if not normalized:
-        return ParsedQuery(raw=raw, place_filter=None, media_filter=None, semantic_query="")
+        return ParsedQuery(
+            raw=raw,
+            place_filter=None,
+            media_filter=None,
+            semantic_query="",
+            person_filter=None,
+        )
 
     remaining = normalized
+    person_filter: str | None = None
+    unique_persons = sorted(
+        {p.strip() for p in known_persons if p and p.strip()},
+        key=lambda item: (-len(item), item),
+    )
+    for person in unique_persons:
+        escaped = re.escape(person)
+        if person.isascii():
+            pattern = rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
+            match = re.search(pattern, remaining, re.IGNORECASE)
+        else:
+            match = re.search(escaped, remaining)
+        if match is not None:
+            person_filter = person
+            remaining = remaining[: match.start()] + " " + remaining[match.end() :]
+            break
+
     place_filter: str | None = None
     unique_places = sorted(
         {p.strip() for p in known_places if p and p.strip()},
@@ -579,6 +613,7 @@ def parse_query(raw: str, known_places: Sequence[str]) -> ParsedQuery:
         place_filter=place_filter,
         media_filter=media_filter,
         semantic_query=semantic_query,
+        person_filter=person_filter,
     )
 
 
@@ -1436,7 +1471,9 @@ def search_library(
             ).fetchall()
             if row[0]
         ]
-        parsed = parse_query(query, known_places)
+        known_persons = store.list_named_persons(db)
+        parsed = parse_query(query, known_places, known_persons)
+        effective_person = parsed.person_filter
 
         explicit_place = place.strip() if place is not None and place.strip() else None
         raw_place = explicit_place if explicit_place is not None else parsed.place_filter
@@ -1473,6 +1510,13 @@ def search_library(
                 normalized_raw = places.normalize_place_query(raw_place)
                 where_clauses.append("pl.place_name LIKE ?")
                 params.append(f"%{normalized_raw or raw_place}%")
+        if effective_person is not None:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM face_detection fd"
+                " JOIN person_cluster pc ON pc.id = fd.cluster_id"
+                " WHERE fd.photo_id = p.id AND pc.name = ?)"
+            )
+            params.append(effective_person)
 
         candidate_sql = (
             "SELECT p.id, p.media_kind, pl.place_name, pl.source,"
@@ -1537,6 +1581,50 @@ def search_library(
                 caption_cache[pid] = store.get_photo_caption(db, pid)
             return caption_cache[pid]
 
+        person_names_by_photo: dict[int, tuple[str, ...]] = {}
+        if ordered_candidate_ids:
+            buckets: dict[int, list[str]] = {}
+            for start in range(0, len(ordered_candidate_ids), _SQL_CHUNK_SIZE):
+                chunk = ordered_candidate_ids[start : start + _SQL_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    "SELECT fd.photo_id, pc.name FROM face_detection fd"
+                    " JOIN person_cluster pc ON pc.id = fd.cluster_id"
+                    f" WHERE pc.name != '' AND fd.photo_id IN ({placeholders})"
+                    " ORDER BY pc.name, fd.id",
+                    chunk,
+                ).fetchall()
+                for photo_id_raw, name_raw in rows:
+                    name = str(name_raw).strip()
+                    if not name:
+                        continue
+                    bucket = buckets.setdefault(int(photo_id_raw), [])
+                    if name not in bucket:
+                        bucket.append(name)
+            person_names_by_photo = {
+                pid: tuple(names) for pid, names in buckets.items()
+            }
+
+        resolved_object_labels = (
+            objects.resolve_object_labels(parsed.semantic_query)
+            if parsed.semantic_query
+            else ()
+        )
+        object_matches_by_photo: dict[int, tuple[str, ...]] = {}
+        if resolved_object_labels:
+            raw_matches = store.object_matches_for_photos(
+                db,
+                resolved_object_labels,
+                limit=max(1, len(candidate_meta)),
+            )
+            object_matches_by_photo = {
+                pid: labels
+                for pid, labels in raw_matches.items()
+                if pid in candidate_meta
+            }
+        object_ids = list(object_matches_by_photo)
+        object_rank = {pid: rank + 1 for rank, pid in enumerate(object_ids)}
+
         def _make_hit(
             pid: int,
             *,
@@ -1563,16 +1651,26 @@ def search_library(
                 caption_summary=None if caption is None else caption.summary,
                 caption_tags=() if caption is None else caption.tags,
                 match_sources=match_sources,
+                matched_objects=object_matches_by_photo.get(pid, ()),
+                persons=person_names_by_photo.get(pid, ()),
             )
 
-        # 纯地点 / 纯媒体查询：无需语义权重即可工作
+        # 纯人物 / 纯地点 / 纯媒体查询：无需语义权重即可工作
         if not parsed.semantic_query:
+            pure_sources: list[str] = []
+            if effective_person is not None:
+                pure_sources.append("person")
+            if effective_place is not None:
+                pure_sources.append("place")
+            if not pure_sources:
+                pure_sources.append("place")
+            pure_match_sources = tuple(pure_sources)
             hits = tuple(
                 _make_hit(
                     pid,
                     score=None,
                     best_offset_ms=None,
-                    match_sources=("place",),
+                    match_sources=pure_match_sources,
                 )
                 for pid in ordered_candidate_ids[:effective_limit]
             )
@@ -1588,21 +1686,29 @@ def search_library(
             )
 
         caption_stats = store.caption_index_stats(db)
+        object_stats = store.object_index_stats(db)
         raw_fts_ids = store.search_captions_fts(db, parsed.semantic_query)
         fts_ids = [pid for pid in raw_fts_ids if pid in candidate_meta]
         fts_rank = {pid: rank + 1 for rank, pid in enumerate(fts_ids)}
 
         if not semantic_available:
-            if fts_ids:
-                fts_hits = tuple(
-                    _make_hit(
-                        pid,
-                        score=None,
-                        best_offset_ms=None,
-                        match_sources=("fts",),
+            if fts_ids or object_ids:
+                fallback_ids = list(dict.fromkeys([*fts_ids, *object_ids]))
+                fallback_hits: list[SearchHit] = []
+                for pid in fallback_ids[:effective_limit]:
+                    fallback_sources: list[str] = []
+                    if pid in fts_rank:
+                        fallback_sources.append("fts")
+                    if pid in object_rank:
+                        fallback_sources.append("object")
+                    fallback_hits.append(
+                        _make_hit(
+                            pid,
+                            score=None,
+                            best_offset_ms=None,
+                            match_sources=tuple(fallback_sources),
+                        )
                     )
-                    for pid in fts_ids[:effective_limit]
-                )
                 return SearchReport(
                     query=query,
                     parsed=parsed,
@@ -1611,8 +1717,8 @@ def search_library(
                     semantic_available=False,
                     reason="语义模型未就绪，已返回文字理解索引命中",
                     reason_code=None,
-                    total=len(fts_ids),
-                    hits=fts_hits,
+                    total=len(fallback_ids),
+                    hits=tuple(fallback_hits),
                 )
             # 需要语义打分但未就绪：优雅降级并返回清晰原因
             status = siglip2_status(model_dir)
@@ -1654,7 +1760,7 @@ def search_library(
             scope_indexed = indexed_frames_count
         else:
             scope_indexed = indexed_photos_count + indexed_frames_count
-        if scope_indexed == 0 and caption_stats.indexed == 0:
+        if scope_indexed == 0 and caption_stats.indexed == 0 and object_stats.indexed == 0:
             return SearchReport(
                 query=query,
                 parsed=parsed,
@@ -1750,7 +1856,7 @@ def search_library(
         vector_rank = {hit.photo_id: rank + 1 for rank, hit in enumerate(vector_ranked)}
 
         _rrf_k = 60.0
-        all_ids = set(vector_by_id) | set(fts_rank)
+        all_ids = set(vector_by_id) | set(fts_rank) | set(object_rank)
 
         def _fusion_key(pid: int) -> tuple[float, int]:
             vec_hit = vector_by_id.get(pid)
@@ -1760,6 +1866,8 @@ def search_library(
                 fusion += 1.0 / (_rrf_k + vector_rank[pid])
             if pid in fts_rank:
                 fusion += 1.0 / (_rrf_k + fts_rank[pid])
+            if pid in object_rank:
+                fusion += 1.0 / (_rrf_k + object_rank[pid])
             fusion += max(0.0, vec_score) * 0.05
             return (-fusion, pid)
 
@@ -1768,6 +1876,7 @@ def search_library(
         for pid in sorted(all_ids, key=_fusion_key):
             vec_hit = vector_by_id.get(pid)
             in_fts = pid in fts_rank
+            in_object = pid in object_rank
             vec_score = None if vec_hit is None else vec_hit.score
             passes_vector = (
                 vec_hit is not None
@@ -1777,7 +1886,7 @@ def search_library(
                     or (vec_score if vec_score is not None else 0.0) >= min_score
                 )
             )
-            if not passes_vector and not in_fts:
+            if not passes_vector and not in_fts and not in_object:
                 filtered_low_score_count += 1
                 continue
             sources: list[str] = []
@@ -1785,6 +1894,8 @@ def search_library(
                 sources.append("vector")
             if in_fts:
                 sources.append("fts")
+            if in_object:
+                sources.append("object")
             fused_hits.append(
                 _make_hit(
                     pid,

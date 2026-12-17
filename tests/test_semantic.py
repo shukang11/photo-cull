@@ -1146,3 +1146,112 @@ def test_search_library_hybrid_fts_and_vector_fusion(tmp_path: Path) -> None:
     caption_only = semantic.search_library(vectorless_db, query="星巴克", encoder=encoder)
     assert caption_only.reason_code != "index_empty"
     assert [hit.photo_id for hit in caption_only.hits] == [pid]
+
+
+def test_search_library_person_filter_and_person_only_query(tmp_path: Path) -> None:
+    from cull import persons
+
+    folder = tmp_path / "persons-search"
+    folder.mkdir()
+    _write_jpeg(folder / "mom_beach.jpg", (10, 10, 240))
+    _write_jpeg(folder / "mom_city.jpg", (240, 10, 10))
+    _write_jpeg(folder / "other_beach.jpg", (10, 10, 240))
+    db_path = tmp_path / "persons-search.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+
+    with store.connect(db_path) as db:
+        for name, vec in (
+            ("mom_beach.jpg", [1.0, 0.0, 0.0, 0.0]),
+            ("mom_city.jpg", [1.0, 0.0, 0.0, 0.0]),
+            ("other_beach.jpg", [0.0, 1.0, 0.0, 0.0]),
+        ):
+            store.replace_photo_faces(
+                db,
+                by_name[name],
+                [((1.0, 2.0, 20.0, 22.0), semantic.pack_f32(vec), 4, 0.9)],
+                model_kind="fake-face/1",
+                computed_at="now",
+            )
+        assert persons.cluster_faces(db) == 2
+        clusters = store.list_person_clusters(db)
+        mom_cluster = next(cluster for cluster in clusters if cluster.photo_count == 2)
+        store.rename_person_cluster(db, mom_cluster.id, "妈妈")
+        db.commit()
+
+    encoder = FakeSemanticEncoder(available=True)
+    semantic.index_semantic(
+        db_path, encoder=encoder, video_backend=FakeVideoBackend(), stages=("photos",)
+    )
+
+    report = semantic.search_library(db_path, query="妈妈 海边", encoder=encoder)
+    assert report.parsed.person_filter == "妈妈"
+    assert report.parsed.place_filter is None
+    assert report.parsed.semantic_query == "海边"
+    assert [hit.photo_id for hit in report.hits] == [by_name["mom_beach.jpg"]]
+    hit = report.hits[0]
+    assert hit.persons == ("妈妈",)
+    assert hit.match_sources == ("vector",)
+    assert hit.matched_objects == ()
+
+    # 仅按人物名查询：无语义词也能直接返回该人物全部照片
+    person_only = semantic.search_library(db_path, query="妈妈", encoder=encoder)
+    assert person_only.parsed.person_filter == "妈妈"
+    assert person_only.parsed.semantic_query == ""
+    assert {item.photo_id for item in person_only.hits} == {
+        by_name["mom_beach.jpg"],
+        by_name["mom_city.jpg"],
+    }
+    assert person_only.total == 2
+    assert all(item.persons == ("妈妈",) for item in person_only.hits)
+    assert all("person" in item.match_sources for item in person_only.hits)
+    assert by_name["other_beach.jpg"] not in {item.photo_id for item in person_only.hits}
+
+
+def test_search_library_object_signal_and_unavailable_fallback(tmp_path: Path) -> None:
+    folder = tmp_path / "objects-search"
+    folder.mkdir()
+    _write_jpeg(folder / "cat.jpg", (240, 10, 10))
+    _write_jpeg(folder / "dog.jpg", (10, 240, 10))
+    db_path = tmp_path / "objects-search.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    encoder = FakeSemanticEncoder(available=True)
+    semantic.index_semantic(
+        db_path, encoder=encoder, video_backend=FakeVideoBackend(), stages=("photos",)
+    )
+
+    with store.connect(db_path) as db:
+        store.replace_photo_objects(
+            db,
+            by_name["cat.jpg"],
+            [("cat", "猫", 0.95, (1.0, 1.0, 20.0, 20.0))],
+            model_kind="fake-yolo/1",
+            computed_at="now",
+        )
+        store.replace_photo_objects(
+            db,
+            by_name["dog.jpg"],
+            [("dog", "狗", 0.90, (1.0, 1.0, 20.0, 20.0))],
+            model_kind="fake-yolo/1",
+            computed_at="now",
+        )
+        db.commit()
+
+    strict = semantic.search_library(
+        db_path, query="猫", encoder=encoder, min_score=0.999
+    )
+    assert [hit.photo_id for hit in strict.hits] == [by_name["cat.jpg"]]
+    cat_hit = strict.hits[0]
+    assert cat_hit.match_sources == ("object",)
+    assert cat_hit.matched_objects == ("猫",)
+    assert cat_hit.score is None
+    assert strict.filtered_low_score_count == 1
+
+    # 语义模型不可用时，物体标签命中仍作为降级信号返回
+    unavailable = semantic.search_library(
+        db_path, query="猫", encoder=FakeSemanticEncoder(available=False)
+    )
+    assert [hit.photo_id for hit in unavailable.hits] == [by_name["cat.jpg"]]
+    assert unavailable.hits[0].match_sources == ("object",)
+    assert unavailable.hits[0].matched_objects == ("猫",)

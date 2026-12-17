@@ -1424,8 +1424,10 @@ def test_semantic_search_place_and_index_routes_and_cli(
             "place_filter": "三亚",
             "media_filter": None,
             "semantic_query": "",
+            "person_filter": None,
         }
         assert place_body["known_places"] == ["三亚"]
+        assert place_body["known_persons"] == []
         assert len(place_body["items"]) == 2
 
         # 3. 语义词在无权重时优雅降级
@@ -1493,6 +1495,7 @@ def test_semantic_search_place_and_index_routes_and_cli(
             "place_filter": "三亚",
             "media_filter": "video",
             "semantic_query": "吃早饭",
+            "person_filter": None,
         }
         assert len(body["items"]) == 1
         assert body["items"][0]["photo_id"] == vid_id
@@ -2122,3 +2125,243 @@ def test_search_status_vlm_fields_and_captions_stage(
         assert light_status["vlm_model_kind"] is None
         assert light_status["captions_indexed"] == 1
         assert light_status["captions_total"] == 1
+
+
+def test_persons_routes_list_rename_and_search(tmp_path: Path) -> None:
+    from cull import persons, semantic, store
+
+    folder = tmp_path / "persons-http"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "mom1.jpg", "JPEG")
+    Image.new("RGB", (32, 32), (10, 240, 10)).save(folder / "mom2.jpg", "JPEG")
+    Image.new("RGB", (32, 32), (10, 10, 240)).save(folder / "other.jpg", "JPEG")
+    db = tmp_path / "persons-http.sqlite"
+    scan = index.scan_folder(folder, db)
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+    with store.connect(db) as db_conn:
+        for name, vec in (
+            ("mom1.jpg", [1.0, 0.0, 0.0, 0.0]),
+            ("mom2.jpg", [1.0, 0.0, 0.0, 0.0]),
+            ("other.jpg", [0.0, 1.0, 0.0, 0.0]),
+        ):
+            store.replace_photo_faces(
+                db_conn,
+                by_name[name],
+                [((1.0, 2.0, 20.0, 22.0), semantic.pack_f32(vec), 4, 0.9)],
+                model_kind="fake-face/1",
+                computed_at="now",
+            )
+        assert persons.cluster_faces(db_conn) == 2
+        db_conn.commit()
+
+    encoder = _HttpFakeEncoder(available=True)
+    with TestClient(
+        create_app(
+            db, tmp_path / "persons-thumbs", semantic_encoder=encoder, auto_index_search=False
+        )
+    ) as tc:
+        listed = tc.get("/api/persons")
+        assert listed.status_code == 200
+        persons_payload = listed.json()["persons"]
+        assert len(persons_payload) == 2
+        mom_cluster = next(p for p in persons_payload if p["photo_count"] == 2)
+        assert set(mom_cluster) == {"id", "name", "photo_count", "cover_photo_id"}
+        assert mom_cluster["name"] == ""
+        assert mom_cluster["cover_photo_id"] in {by_name["mom1.jpg"], by_name["mom2.jpg"]}
+
+        renamed = tc.post(
+            f"/api/persons/{mom_cluster['id']}/rename", json={"name": "妈妈"}
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["person"]["name"] == "妈妈"
+        assert renamed.json()["person"]["id"] == mom_cluster["id"]
+
+        missing = tc.post("/api/persons/99999/rename", json={"name": "不存在"})
+        assert missing.status_code == 404
+
+        after = tc.get("/api/persons").json()["persons"]
+        assert any(p["id"] == mom_cluster["id"] and p["name"] == "妈妈" for p in after)
+
+        # 命名后立即按人名搜索：无语义词也能秒回该人物全部照片
+        body = tc.get("/api/search", params={"q": "妈妈"}).json()
+        assert body["known_persons"] == ["妈妈"]
+        assert body["parsed"]["person_filter"] == "妈妈"
+        assert body["total"] == 2
+        assert {item["photo_id"] for item in body["items"]} == {
+            by_name["mom1.jpg"],
+            by_name["mom2.jpg"],
+        }
+        assert all(item["persons"] == ["妈妈"] for item in body["items"])
+
+
+def test_six_stage_background_queue_orders_and_status_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import config, objects, persons, vlm
+    from test_semantic import FakeVideoBackend
+
+    cfg_file = tmp_path / "phase2c-config.json"
+    monkeypatch.setenv(config.CONFIG_ENV, str(cfg_file))
+    config.save(config.CullConfig(vision_tier="high"), cfg_file)
+
+    order: list[str] = []
+
+    class _OrderEncoder(_HttpFakeEncoder):
+        def encode_images(self, images: list[Image.Image]) -> list[bytes]:
+            if "photos" not in order:
+                order.append("photos")
+            return super().encode_images(images)
+
+    class _TrackingVideoBackend(FakeVideoBackend):
+        def extract_keyframes(
+            self, path: Path, *, duration_ms: int | None, max_frames: int = 40
+        ) -> list[tuple[int, Image.Image]]:
+            if "videos" not in order:
+                order.append("videos")
+            return super().extract_keyframes(
+                path, duration_ms=duration_ms, max_frames=max_frames
+            )
+
+    class _FaceDetector:
+        kind = "fake-face/1"
+        dim = 4
+
+        def is_available(self) -> bool:
+            return True
+
+        def detect_faces(self, image: Image.Image) -> list[persons.DetectedFace]:
+            if "persons" not in order:
+                order.append("persons")
+            return [
+                persons.DetectedFace(
+                    bbox=(1.0, 2.0, 20.0, 22.0),
+                    embedding=[1.0, 0.0, 0.0, 0.0],
+                    score=0.9,
+                )
+            ]
+
+    class _ObjectDetector:
+        kind = "fake-yolo/1"
+
+        def is_available(self) -> bool:
+            return True
+
+        def detect_objects(
+            self, image: Image.Image, *, min_confidence: float = 0.35
+        ) -> list[objects.DetectedObject]:
+            if "objects" not in order:
+                order.append("objects")
+            return [
+                objects.DetectedObject(
+                    label="cat", confidence=0.93, bbox=(1.0, 1.0, 20.0, 20.0)
+                )
+            ]
+
+    class _Describer:
+        kind = "qwen2.5-vl-7b-instruct-4bit"
+
+        def is_available(self) -> bool:
+            return True
+
+        def describe_image(
+            self, image: Image.Image, *, is_contact_sheet: bool = False
+        ) -> vlm.CaptionResult:
+            if "captions" not in order:
+                order.append("captions")
+            return vlm.CaptionResult(
+                summary="一只猫在窗边", tags=("猫",), scene="室内", ocr_text=""
+            )
+
+    folder = tmp_path / "six-stage"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    (folder / "clip.mov").write_bytes(b"fake-six-stage-video")
+    db = tmp_path / "six-stage.sqlite"
+    backend = _TrackingVideoBackend(available=True)
+    index.scan_folder(folder, db, video_backend=backend)
+    group.rebuild(db, window_s=10)
+
+    with TestClient(
+        create_app(
+            db,
+            tmp_path / "six-stage-thumbs",
+            video_backend=backend,
+            semantic_encoder=_OrderEncoder(available=True),
+            vlm_describer=_Describer(),
+            face_detector=_FaceDetector(),
+            object_detector=_ObjectDetector(),
+            auto_index_search=False,
+        )
+    ) as tc:
+        initial = tc.get("/api/search/status").json()
+        assert initial["face_detector_available"] is True
+        assert initial["object_detector_available"] is True
+        assert initial["persons_indexed"] == 0
+        assert initial["persons_clusters"] == 0
+        assert initial["objects_indexed"] == 0
+
+        assert tc.post("/api/search/index").status_code == 200
+        status = _wait_for_index_state(tc, {"done", "error", "paused"})
+        assert status["state"] == "done"
+        assert status["stage"] == "done"
+        assert status["photos_indexed"] == 1
+        assert status["videos_indexed"] == 1
+        assert status["persons_indexed"] == 1
+        assert status["persons_clusters"] == 1
+        assert status["objects_indexed"] == 1
+        assert status["captions_indexed"] == 2
+        assert status["face_detector_available"] is True
+        assert status["object_detector_available"] is True
+        assert status["vlm_available"] is True
+        assert order == ["photos", "videos", "persons", "objects", "captions"]
+
+        search_body = tc.get("/api/search", params={"q": "猫"}).json()
+        assert any(
+            "object" in item["match_sources"] and "猫" in item["matched_objects"]
+            for item in search_body["items"]
+        )
+        persons_body = tc.get("/api/persons").json()["persons"]
+        assert len(persons_body) == 1
+        assert persons_body[0]["photo_count"] == 1
+
+
+def test_optional_detectors_unavailable_are_skipped_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import config
+
+    cfg_file = tmp_path / "skip-config.json"
+    monkeypatch.setenv(config.CONFIG_ENV, str(cfg_file))
+    config.save(config.CullConfig(vision_tier="light"), cfg_file)
+
+    class _UnavailableDetector:
+        kind = "fake-unavailable/1"
+
+        def is_available(self) -> bool:
+            return False
+
+    folder = tmp_path / "skip-detectors"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    db = tmp_path / "skip-detectors.sqlite"
+    index.scan_folder(folder, db)
+
+    with TestClient(
+        create_app(
+            db,
+            tmp_path / "skip-thumbs",
+            semantic_encoder=_HttpFakeEncoder(available=True),
+            face_detector=_UnavailableDetector(),
+            object_detector=_UnavailableDetector(),
+            auto_index_search=False,
+        )
+    ) as tc:
+        assert tc.post("/api/search/index").status_code == 200
+        status = _wait_for_index_state(tc, {"done", "error", "paused"})
+        assert status["state"] == "done"
+        assert status["stage"] == "done"
+        assert status["photos_indexed"] == 1
+        assert status["face_detector_available"] is False
+        assert status["object_detector_available"] is False
+        assert status["persons_indexed"] == 0
+        assert status["objects_indexed"] == 0
