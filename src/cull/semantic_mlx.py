@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import math
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Final
 
@@ -60,6 +61,9 @@ class MlxSiglip2Encoder:
         self._weights: dict[str, Any] = {}
         self._tokenizer: Any = None
         self._loaded = False
+        self._vision_ready = False
+        self._compiled_vision: dict[tuple[int, ...], Any] = {}
+        self._compile_disabled = False
 
     def _weights_dir(self) -> Path:
         return resolve_siglip2_dir(self._model_dir)
@@ -70,44 +74,79 @@ class MlxSiglip2Encoder:
         weights_path = self._weights_dir() / SIGLIP2_MLX_WEIGHTS_FILE
         return weights_path.is_file() and weights_path.stat().st_size > 0
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        weights_dir = self._weights_dir()
-        weights_path = weights_dir / SIGLIP2_MLX_WEIGHTS_FILE
-        tokenizer_path = weights_dir / SIGLIP2_TOKENIZER_FILE
-        if not mlx_runtime_installed():
-            raise SemanticUnavailableError("尚未安装可选 MLX 加速后端，请运行：uv sync --extra mlx")
-        if not weights_path.is_file() or weights_path.stat().st_size <= 0:
-            raise SemanticUnavailableError(
-                f"尚未准备 MLX SigLIP2 权重（缺少 {SIGLIP2_MLX_WEIGHTS_FILE}）"
-            )
-        try:
-            import mlx.core as mx
-            import mlx.nn  # noqa: F401  # 保留延迟导入边界，确认 mlx.nn 可用
-            from tokenizers import Tokenizer
-        except ImportError as exc:
-            raise SemanticUnavailableError(
-                "尚未安装可选 MLX 加速后端，请运行：uv sync --extra mlx"
-            ) from exc
+    def _ensure_loaded(self, *, ensure_vision: bool = False) -> None:
+        if not self._loaded:
+            weights_dir = self._weights_dir()
+            weights_path = weights_dir / SIGLIP2_MLX_WEIGHTS_FILE
+            tokenizer_path = weights_dir / SIGLIP2_TOKENIZER_FILE
+            if not mlx_runtime_installed():
+                raise SemanticUnavailableError(
+                    "尚未安装可选 MLX 加速后端，请运行：uv sync --extra mlx"
+                )
+            if not weights_path.is_file() or weights_path.stat().st_size <= 0:
+                raise SemanticUnavailableError(
+                    f"尚未准备 MLX SigLIP2 权重（缺少 {SIGLIP2_MLX_WEIGHTS_FILE}）"
+                )
+            try:
+                import mlx.core as mx
+                import mlx.nn  # noqa: F401  # 保留延迟导入边界，确认 mlx.nn 可用
+                from tokenizers import Tokenizer
+            except ImportError as exc:
+                raise SemanticUnavailableError(
+                    "尚未安装可选 MLX 加速后端，请运行：uv sync --extra mlx"
+                ) from exc
 
-        loaded = mx.load(str(weights_path))
-        weights: dict[str, Any] = {}
-        if isinstance(loaded, dict):
-            for raw_key, value in loaded.items():
-                key = str(raw_key)
-                if getattr(value, "dtype", None) == mx.float32:
-                    value = value.astype(mx.float16)
-                weights[key] = value
-                if key.startswith("model."):
-                    weights[key[len("model.") :]] = value
-        self._mx = mx
-        self._weights = weights
-        tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        tokenizer.no_padding()
-        tokenizer.enable_truncation(max_length=_MAX_TEXT_LENGTH)
-        self._tokenizer = tokenizer
-        self._loaded = True
+            loaded = mx.load(str(weights_path))
+            weights: dict[str, Any] = {}
+            converted_vision: list[Any] = []
+            converted_other: list[Any] = []
+            seen_vision: set[int] = set()
+            seen_other: set[int] = set()
+            if isinstance(loaded, dict):
+                for raw_key, value in loaded.items():
+                    key = str(raw_key)
+                    is_vision = key.startswith(("vision_model.", "model.vision_model."))
+                    if getattr(value, "dtype", None) == mx.float32:
+                        value = value.astype(mx.float16)
+                        seen = seen_vision if is_vision else seen_other
+                        target = converted_vision if is_vision else converted_other
+                        if id(value) not in seen:
+                            seen.add(id(value))
+                            target.append(value)
+                    weights[key] = value
+                    if key.startswith("model."):
+                        weights[key[len("model.") :]] = value
+            self._mx = mx
+            self._weights = weights
+            tokenizer = Tokenizer.from_file(str(tokenizer_path))
+            tokenizer.no_padding()
+            tokenizer.enable_truncation(max_length=_MAX_TEXT_LENGTH)
+            self._tokenizer = tokenizer
+            self._loaded = True
+            # 加载时把 fp16 转换一次做实，避免每次前向重复 lazy cast；
+            # 纯文本查询不急着把视觉权重拉上 GPU，等 encode_images 时再一次性 eval。
+            if ensure_vision:
+                to_eval = list(converted_vision) + list(converted_other)
+            else:
+                to_eval = list(converted_other)
+            if to_eval:
+                mx.eval(to_eval)
+            if ensure_vision:
+                self._vision_ready = True
+        if ensure_vision and not self._vision_ready:
+            mx = self._mx
+            vision_arrays: list[Any] = []
+            seen_ids: set[int] = set()
+            for key, value in self._weights.items():
+                if not key.startswith("vision_model."):
+                    continue
+                if id(value) in seen_ids:
+                    continue
+                seen_ids.add(id(value))
+                vision_arrays.append(value)
+            if vision_arrays:
+                mx.eval(vision_arrays)
+            self._vision_ready = True
 
     # ------------------------------------------------------------ 权重与算子辅助
 
@@ -338,20 +377,61 @@ class MlxSiglip2Encoder:
             pooled = self._linear(pooled, head_w, head_b)
         return pooled
 
-    # ------------------------------------------------------------ 预处理与编码
+    def _normalized_vision_forward(self, pixel_values: Any) -> Any:
+        """纯函数（输入张量 → L2 归一化 float32 向量），可被 ``mx.compile`` 捕获。"""
+        mx = self._mx
+        pooled = self._vision_forward(pixel_values).astype(mx.float32)
+        norms = mx.sqrt(mx.sum(pooled * pooled, axis=-1, keepdims=True))
+        return pooled / mx.maximum(norms, 1e-12)
+
+    def _run_vision_forward(self, pixels: Any) -> Any:
+        shape_key = tuple(int(dim) for dim in pixels.shape)
+        if not self._compile_disabled:
+            compiled = self._compiled_vision.get(shape_key)
+            if compiled is None:
+                try:
+                    compiled = self._mx.compile(self._normalized_vision_forward)
+                    self._compiled_vision[shape_key] = compiled
+                except Exception:  # 编译失败时安全回落未编译路径
+                    self._compile_disabled = True
+                    compiled = None
+            if compiled is not None:
+                try:
+                    return compiled(pixels)
+                except Exception:  # 运行期编译图失败时安全回落
+                    self._compile_disabled = True
+        return self._normalized_vision_forward(pixels)
+
+    @staticmethod
+    def _prepare_one_image(image: Image.Image) -> Any:
+        import numpy as np
+
+        if image.mode == "RGB" and image.size == (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+            rgb = image
+        else:
+            rgb = image.convert("RGB")
+            if rgb.size != (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+                rgb = rgb.resize(
+                    (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE),
+                    resample=Image.Resampling.BILINEAR,
+                )
+        arr = (np.asarray(rgb, dtype=np.float32) / 255.0 - 0.5) / 0.5
+        return np.transpose(arr, (2, 0, 1)).astype(np.float16, copy=False)
 
     def _prepare_images(self, images: Sequence[Image.Image]) -> Any:
         import numpy as np
 
-        batch: list[Any] = []
-        for image in images:
-            rgb = image.convert("RGB")
-            resized = rgb.resize(
-                (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE),
-                resample=Image.Resampling.BILINEAR,
-            )
-            arr = (np.asarray(resized, dtype=np.float32) / 255.0 - 0.5) / 0.5
-            batch.append(np.transpose(arr, (2, 0, 1)))
+        count = len(images)
+        if count > 1:
+            workers = min(8, count)
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="cull-mlx-prep"
+            ) as executor:
+                batch = list(executor.map(self._prepare_one_image, images))
+        elif count == 1:
+            batch = [self._prepare_one_image(images[0])]
+        else:
+            batch = []
         stacked = np.stack(batch, axis=0).astype(np.float16, copy=False)
         return self._mx.array(stacked)
 
@@ -380,14 +460,12 @@ class MlxSiglip2Encoder:
     def encode_images(self, images: Sequence[Image.Image]) -> list[bytes]:
         if not images:
             return []
-        self._ensure_loaded()
+        self._ensure_loaded(ensure_vision=True)
         import numpy as np
 
         mx = self._mx
         pixels = self._prepare_images(images)
-        pooled = self._vision_forward(pixels).astype(mx.float32)
-        norms = mx.sqrt(mx.sum(pooled * pooled, axis=-1, keepdims=True))
-        pooled = pooled / mx.maximum(norms, 1e-12)
+        pooled = self._run_vision_forward(pixels)
         mx.eval(pooled)
         arr = np.asarray(pooled, dtype=np.float32)
         return [row.astype("<f4", copy=False).tobytes() for row in arr]

@@ -875,3 +875,154 @@ def test_mlx_onnx_encoder_parity_and_fallback(
         onnx_text = real_onnx.encode_text("a beach at sunset")
         text_cos = sum(a * b for a, b in zip(mlx_text, onnx_text, strict=True))
         assert text_cos >= 0.99
+
+
+def test_index_semantic_cross_video_batching(tmp_path: Path) -> None:
+    class _RecordingEncoder(FakeSemanticEncoder):
+        def __init__(self, *, dim: int = 4) -> None:
+            super().__init__(available=True, dim=dim)
+            self.batch_sizes: list[int] = []
+
+        def encode_images(self, images: Sequence[Image.Image]) -> list[bytes]:
+            self.batch_sizes.append(len(images))
+            return super().encode_images(images)
+
+    folder = tmp_path / "cross-video"
+    folder.mkdir()
+    frames_by_name: dict[str, list[tuple[int, tuple[int, int, int]]]] = {}
+    for idx in range(5):
+        name = f"clip-{idx}.mov"
+        (folder / name).write_bytes(b"fake-video-" + name.encode())
+        frames_by_name[name] = [
+            (0, (250, 10, 10)),
+            (1_000, (10, 250, 10)),
+        ]
+
+    backend = FakeVideoBackend(frames_by_name=frames_by_name)
+    db_path = tmp_path / "batching.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=backend)
+    video_ids = {Path(p.path).name: p.id for p in scan.photos}
+
+    encoder = _RecordingEncoder()
+    report = semantic.index_semantic(
+        db_path,
+        encoder=encoder,
+        video_backend=backend,
+        batch_size=4,
+        stages=("videos",),
+        video_extract_workers=2,
+    )
+    assert report.videos_computed == 5
+    assert report.video_frames_written == 10
+    assert encoder.image_calls == 10
+    assert len(encoder.batch_sizes) == 3
+    assert sorted(encoder.batch_sizes, reverse=True) == [4, 4, 2]
+
+    with store.connect(db_path) as db:
+        for pid in video_ids.values():
+            rows = db.execute(
+                "SELECT offset_ms, vec FROM video_frame_embedding"
+                " WHERE photo_id = ? ORDER BY offset_ms",
+                (pid,),
+            ).fetchall()
+            assert [int(row[0]) for row in rows] == [0, 1_000]
+            first_vec = semantic.unpack_f16(bytes(rows[0][1]))
+            second_vec = semantic.unpack_f16(bytes(rows[1][1]))
+            assert first_vec[0] > 0.9 and first_vec[1] < 0.1
+            assert second_vec[1] > 0.9 and second_vec[0] < 0.1
+
+    # 暂停时不丢帧且关闭未编码图片：首条视频完成后暂停，续跑补齐剩余视频
+    pause_folder = tmp_path / "cross-video-pause"
+    pause_folder.mkdir()
+    pause_frames: dict[str, list[tuple[int, tuple[int, int, int]]]] = {}
+    for idx in range(5):
+        name = f"p{idx}.mov"
+        (pause_folder / name).write_bytes(b"fake-video-" + name.encode())
+        pause_frames[name] = [
+            (0, (250, 10, 10)),
+            (1_000, (10, 10, 250)),
+        ]
+    pause_backend = FakeVideoBackend(frames_by_name=pause_frames)
+    pause_db = tmp_path / "cross-video-pause.sqlite"
+    index.scan_folder(pause_folder, pause_db, video_backend=pause_backend)
+    stop_flag = threading.Event()
+
+    def on_progress(done: int, _total: int) -> None:
+        if done >= 1:
+            stop_flag.set()
+
+    partial = semantic.index_semantic(
+        pause_db,
+        encoder=_RecordingEncoder(),
+        video_backend=pause_backend,
+        batch_size=2,
+        stages=("videos",),
+        video_extract_workers=2,
+        on_progress=on_progress,
+        should_stop=stop_flag.is_set,
+    )
+    assert partial.paused is True
+    assert partial.videos_computed == 1
+    assert partial.video_frames_written == 2
+
+    resumed = semantic.index_semantic(
+        pause_db,
+        encoder=_RecordingEncoder(),
+        video_backend=pause_backend,
+        batch_size=2,
+        stages=("videos",),
+        video_extract_workers=2,
+    )
+    assert resumed.paused is False
+    assert resumed.videos_reused == 1
+    assert resumed.videos_computed == 4
+    assert resumed.video_frames_written == 8
+    with store.connect(pause_db) as db:
+        video_count, frame_count = db.execute(
+            "SELECT COUNT(DISTINCT photo_id), COUNT(*) FROM video_frame_embedding"
+        ).fetchone()
+    assert (int(video_count), int(frame_count)) == (5, 10)
+
+
+def test_search_library_vector_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    semantic._VECTOR_MATRIX_CACHE.clear()
+
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    _write_jpeg(folder / "red.jpg", (240, 10, 10))
+    _write_jpeg(folder / "green.jpg", (10, 240, 10))
+    db_path = tmp_path / "cache.sqlite"
+    scan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name = {Path(p.path).name: p.id for p in scan.photos}
+
+    encoder = FakeSemanticEncoder(available=True, dim=4)
+    semantic.index_semantic(db_path, encoder=encoder, video_backend=FakeVideoBackend())
+
+    rebuilds = {"n": 0}
+    real_normalize = semantic._normalize_matrix_rows
+
+    def tracked_normalize(*args: object, **kwargs: object) -> object:
+        rebuilds["n"] += 1
+        return real_normalize(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(semantic, "_normalize_matrix_rows", tracked_normalize)
+
+    first = semantic.search_library(db_path, query="红", encoder=encoder)
+    assert [hit.photo_id for hit in first.hits] == [by_name["red.jpg"]]
+    assert rebuilds["n"] == 1
+    assert len(semantic._VECTOR_MATRIX_CACHE) >= 1
+
+    second = semantic.search_library(db_path, query="红", encoder=encoder)
+    assert [hit.photo_id for hit in second.hits] == [by_name["red.jpg"]]
+    assert rebuilds["n"] == 1, "连续查询应命中进程内向量矩阵缓存"
+
+    _write_jpeg(folder / "blue.jpg", (10, 10, 240))
+    rescan = index.scan_folder(folder, db_path, video_backend=FakeVideoBackend())
+    by_name.update({Path(p.path).name: p.id for p in rescan.photos})
+    semantic.index_semantic(db_path, encoder=encoder, video_backend=FakeVideoBackend())
+
+    third = semantic.search_library(db_path, query="蓝", encoder=encoder)
+    assert rebuilds["n"] == 2, "新增向量后缓存签名失效并重建"
+    assert [hit.photo_id for hit in third.hits] == [by_name["blue.jpg"]]

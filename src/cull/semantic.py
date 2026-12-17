@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import struct
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -435,11 +436,17 @@ class OnnxSiglip2Encoder:
 
         batch_arrays = []
         for image in images:
-            rgb = image.convert("RGB")
-            resized = rgb.resize(
-                (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE),
-                resample=Image.Resampling.BILINEAR,
-            )
+            if image.mode == "RGB" and image.size == (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+                resized = image
+            else:
+                rgb = image.convert("RGB")
+                if rgb.size == (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+                    resized = rgb
+                else:
+                    resized = rgb.resize(
+                        (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE),
+                        resample=Image.Resampling.BILINEAR,
+                    )
             arr = (np.asarray(resized, dtype=np.float32) / 255.0 - 0.5) / 0.5
             batch_arrays.append(np.transpose(arr, (2, 0, 1)))
         tensor = np.stack(batch_arrays, axis=0).astype(np.float32, copy=False)
@@ -638,22 +645,36 @@ def _open_photo_for_semantic(
         return None
 
 
+def _resize_for_semantic(image: Image.Image) -> Image.Image:
+    """把解码线程拿到的图像一次性缩到编码器输入尺寸（已是 224 RGB 时零拷贝）。"""
+    if image.mode == "RGB" and image.size == (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+        return image
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    resized = rgb
+    if rgb.size != (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE):
+        resized = rgb.resize(
+            (SIGLIP2_INPUT_SIZE, SIGLIP2_INPUT_SIZE),
+            resample=Image.Resampling.BILINEAR,
+        )
+    if resized is not image:
+        image.close()
+    return resized
+
+
 def _decode_photo_chunk(
     chunk: Sequence[tuple[int, Path, int, int]],
     thumbs_root: Path | None,
 ) -> list[tuple[int, Image.Image | None]]:
-    return [
-        (
-            pid,
-            _open_photo_for_semantic(
-                path,
-                thumbs_root=thumbs_root,
-                mtime_ns=mtime_ns,
-                size=size,
-            ),
+    decoded: list[tuple[int, Image.Image | None]] = []
+    for pid, path, mtime_ns, size in chunk:
+        image = _open_photo_for_semantic(
+            path,
+            thumbs_root=thumbs_root,
+            mtime_ns=mtime_ns,
+            size=size,
         )
-        for pid, path, mtime_ns, size in chunk
-    ]
+        decoded.append((pid, None if image is None else _resize_for_semantic(image)))
+    return decoded
 
 
 def _extract_video_keyframes(
@@ -939,133 +960,152 @@ def index_semantic(
                     photo_executor.shutdown(wait=True, cancel_futures=True)
 
         if videos_todo:
-            def _persist_video_frames(
-                pid: int, keyframes: list[tuple[int, Image.Image]]
-            ) -> int:
+            pending_frames: list[tuple[int, int, Image.Image]] = []
+            # pid -> (该视频总帧数, 已编码的 (offset_ms, f16_blob))
+            video_buffers: dict[int, tuple[int, list[tuple[int, bytes]]]] = {}
+
+            def _persist_encoded_video(pid: int, encoded: list[tuple[int, bytes]]) -> None:
                 db.execute(
                     "DELETE FROM video_frame_embedding WHERE photo_id = ? AND kind = ?",
                     (pid, active_kind),
                 )
-                frames_for_video = 0
-                try:
-                    for start in range(0, len(keyframes), video_batch):
-                        frame_chunk = keyframes[start : start + video_batch]
-                        offsets = [item[0] for item in frame_chunk]
-                        imgs = [item[1] for item in frame_chunk]
-                        try:
-                            frame_blobs = active_encoder.encode_images(imgs)
-                        finally:
-                            for img in imgs:
-                                img.close()
-                        for offset_ms, raw_blob in zip(offsets, frame_blobs, strict=True):
-                            vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
-                            f16_blob = pack_f16(vec)
-                            db.execute(
-                                "INSERT INTO video_frame_embedding"
-                                " (photo_id, offset_ms, kind, dim, vec, computed_at)"
-                                " VALUES (?, ?, ?, ?, ?, ?)"
-                                " ON CONFLICT(photo_id, offset_ms, kind) DO UPDATE SET"
-                                " dim = excluded.dim, vec = excluded.vec,"
-                                " computed_at = excluded.computed_at",
-                                (pid, int(offset_ms), active_kind, len(vec), f16_blob, now),
-                            )
-                            frames_for_video += 1
-                    db.commit()
-                finally:
-                    _close_keyframes(keyframes)
-                return frames_for_video
+                for offset_ms, f16_blob in encoded:
+                    db.execute(
+                        "INSERT INTO video_frame_embedding"
+                        " (photo_id, offset_ms, kind, dim, vec, computed_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?)"
+                        " ON CONFLICT(photo_id, offset_ms, kind) DO UPDATE SET"
+                        " dim = excluded.dim, vec = excluded.vec,"
+                        " computed_at = excluded.computed_at",
+                        (pid, int(offset_ms), active_kind, active_dim, f16_blob, now),
+                    )
+                db.commit()
+
+            def _flush_pending_frames(*, force: bool = False) -> None:
+                nonlocal done, videos_computed, video_frames_written
+                while pending_frames and (force or len(pending_frames) >= video_batch):
+                    take = min(video_batch, len(pending_frames))
+                    chunk = pending_frames[:take]
+                    del pending_frames[:take]
+                    imgs = [img for _pid, _offset_ms, img in chunk]
+                    try:
+                        frame_blobs = active_encoder.encode_images(imgs)
+                    finally:
+                        for img in imgs:
+                            img.close()
+                    touched: list[int] = []
+                    for (pid, offset_ms, _img), raw_blob in zip(chunk, frame_blobs, strict=True):
+                        vec = _l2_normalize(_decode_encoder_blob(raw_blob, active_dim))
+                        total, encoded = video_buffers[pid]
+                        encoded.append((offset_ms, pack_f16(vec)))
+                        if pid not in touched:
+                            touched.append(pid)
+                    for pid in touched:
+                        total, encoded = video_buffers[pid]
+                        if len(encoded) >= total:
+                            _persist_encoded_video(pid, encoded)
+                            del video_buffers[pid]
+                            videos_computed += 1
+                            video_frames_written += total
+                            done += 1
+                            if on_progress is not None:
+                                on_progress(done, total_items)
 
             def _process_video_result(
                 pid: int,
                 ok: bool,
                 keyframes: list[tuple[int, Image.Image]],
             ) -> None:
-                nonlocal unreadable, videos_computed, video_frames_written
+                nonlocal unreadable, done
                 if not ok or not keyframes:
                     _close_keyframes(keyframes)
                     unreadable += 1
-                    return
-                frames_written = _persist_video_frames(pid, keyframes)
-                if frames_written > 0:
-                    videos_computed += 1
-                    video_frames_written += frames_written
-
-            if not active_video.is_available():
-                for _pid, _path, _duration_ms in videos_todo:
-                    if should_stop is not None and should_stop():
-                        paused = True
-                        break
-                    unreadable += 1
                     done += 1
                     if on_progress is not None:
                         on_progress(done, total_items)
-            elif effective_video_workers > 1 and len(videos_todo) > 1:
-                video_executor = ThreadPoolExecutor(
-                    max_workers=effective_video_workers,
-                    thread_name_prefix="cull-video",
-                )
-                pending_videos: dict[
-                    int, Future[tuple[bool, list[tuple[int, Image.Image]]]]
-                ] = {}
-                next_submit = 0
-                window = max(1, effective_video_workers)
+                    return
+                video_buffers[pid] = (len(keyframes), [])
+                for offset_ms, image in keyframes:
+                    pending_frames.append((pid, int(offset_ms), image))
+                _flush_pending_frames()
 
-                def _fill_video_window() -> None:
-                    nonlocal next_submit
-                    while next_submit < len(videos_todo) and len(pending_videos) < window:
-                        _vpid, vpath, vduration = videos_todo[next_submit]
-                        pending_videos[next_submit] = video_executor.submit(
-                            _extract_video_keyframes,
-                            active_video,
-                            vpath,
-                            vduration,
-                            max_video_frames,
-                        )
-                        next_submit += 1
-
-                try:
-                    _fill_video_window()
-                    for index, (pid, _vpath, _vduration) in enumerate(videos_todo):
+            try:
+                if not active_video.is_available():
+                    for _pid, _path, _duration_ms in videos_todo:
                         if should_stop is not None and should_stop():
                             paused = True
                             break
-                        pending_future = pending_videos.pop(index, None)
-                        if pending_future is None:
-                            _vpid, vpath, vduration = videos_todo[index]
-                            ok, keyframes = _extract_video_keyframes(
-                                active_video, vpath, vduration, max_video_frames
-                            )
-                        else:
-                            ok, keyframes = pending_future.result()
-                        _fill_video_window()
-                        _process_video_result(pid, ok, keyframes)
+                        unreadable += 1
                         done += 1
                         if on_progress is not None:
                             on_progress(done, total_items)
-                finally:
-                    for future in pending_videos.values():
-                        future.cancel()
-                    video_executor.shutdown(wait=True, cancel_futures=True)
-                    for future in pending_videos.values():
-                        if future.cancelled():
-                            continue
-                        try:
-                            _, leftover_frames = future.result()
-                        except Exception:
-                            continue
-                        _close_keyframes(leftover_frames)
-            else:
-                for pid, path, duration_ms in videos_todo:
-                    if should_stop is not None and should_stop():
-                        paused = True
-                        break
-                    ok, keyframes = _extract_video_keyframes(
-                        active_video, path, duration_ms, max_video_frames
+                elif effective_video_workers > 1 and len(videos_todo) > 1:
+                    video_executor = ThreadPoolExecutor(
+                        max_workers=effective_video_workers,
+                        thread_name_prefix="cull-video",
                     )
-                    _process_video_result(pid, ok, keyframes)
-                    done += 1
-                    if on_progress is not None:
-                        on_progress(done, total_items)
+                    pending_videos: dict[
+                        int, Future[tuple[bool, list[tuple[int, Image.Image]]]]
+                    ] = {}
+                    next_submit = 0
+                    window = max(1, effective_video_workers)
+
+                    def _fill_video_window() -> None:
+                        nonlocal next_submit
+                        while next_submit < len(videos_todo) and len(pending_videos) < window:
+                            _vpid, vpath, vduration = videos_todo[next_submit]
+                            pending_videos[next_submit] = video_executor.submit(
+                                _extract_video_keyframes,
+                                active_video,
+                                vpath,
+                                vduration,
+                                max_video_frames,
+                            )
+                            next_submit += 1
+
+                    try:
+                        _fill_video_window()
+                        for index, (pid, _vpath, _vduration) in enumerate(videos_todo):
+                            if should_stop is not None and should_stop():
+                                paused = True
+                                break
+                            pending_future = pending_videos.pop(index, None)
+                            if pending_future is None:
+                                _vpid, vpath, vduration = videos_todo[index]
+                                ok, keyframes = _extract_video_keyframes(
+                                    active_video, vpath, vduration, max_video_frames
+                                )
+                            else:
+                                ok, keyframes = pending_future.result()
+                            _fill_video_window()
+                            _process_video_result(pid, ok, keyframes)
+                    finally:
+                        for future in pending_videos.values():
+                            future.cancel()
+                        video_executor.shutdown(wait=True, cancel_futures=True)
+                        for future in pending_videos.values():
+                            if future.cancelled():
+                                continue
+                            try:
+                                _, leftover_frames = future.result()
+                            except Exception:
+                                continue
+                            _close_keyframes(leftover_frames)
+                else:
+                    for pid, path, duration_ms in videos_todo:
+                        if should_stop is not None and should_stop():
+                            paused = True
+                            break
+                        ok, keyframes = _extract_video_keyframes(
+                            active_video, path, duration_ms, max_video_frames
+                        )
+                        _process_video_result(pid, ok, keyframes)
+                # 暂停或全部抽完时把已攒的帧冲刷掉：不丢已完成视频，且关闭所有图片
+                _flush_pending_frames(force=True)
+            finally:
+                for _pid, _offset_ms, img in pending_frames:
+                    img.close()
+                pending_frames.clear()
 
     return SemanticIndexReport(
         indexed_at=now,
@@ -1085,10 +1125,208 @@ def index_semantic(
     )
 
 
+@dataclass(frozen=True)
+class _CachedVectorMatrix:
+    signature: tuple[int, str | None]
+    ids: list[int]
+    offsets: list[int]
+    matrix: Any
+
+
+class _VectorMatrixCache:
+    """进程内线程安全的语义向量矩阵缓存，按库路径 + kind + 媒体域隔离。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str], _CachedVectorMatrix] = {}
+
+    def get(
+        self, key: tuple[str, str, str], signature: tuple[int, str | None]
+    ) -> _CachedVectorMatrix | None:
+        with self._lock:
+            entry = self._entries.get(key)
+        if entry is None or entry.signature != signature:
+            return None
+        return entry
+
+    def put(self, key: tuple[str, str, str], entry: _CachedVectorMatrix) -> None:
+        with self._lock:
+            self._entries[key] = entry
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_VECTOR_MATRIX_CACHE: Final = _VectorMatrixCache()
+
+
+def _optional_numpy() -> Any | None:
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
+
+
+def _vector_matrix_signature(
+    db: sqlite3.Connection,
+    *,
+    kind: str,
+    dim: int,
+    scope: str,
+) -> tuple[int, str | None]:
+    if scope == "photo":
+        row = db.execute(
+            "SELECT COUNT(*), MAX(e.computed_at) FROM embedding e"
+            " JOIN photo p ON p.id = e.photo_id"
+            " WHERE p.missing_at IS NULL AND p.media_kind = 'photo'"
+            " AND e.kind = ? AND e.dim = ?",
+            (kind, dim),
+        ).fetchone()
+    else:
+        row = db.execute(
+            "SELECT COUNT(*), MAX(v.computed_at) FROM video_frame_embedding v"
+            " JOIN photo p ON p.id = v.photo_id"
+            " WHERE p.missing_at IS NULL AND p.media_kind = 'video'"
+            " AND v.kind = ? AND v.dim = ?",
+            (kind, dim),
+        ).fetchone()
+    if row is None:
+        return (0, None)
+    return (
+        int(row[0] or 0),
+        None if row[1] is None else str(row[1]),
+    )
+
+
+def _normalize_matrix_rows(np: Any, matrix: Any) -> Any:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    safe = np.where(norms > 1e-12, norms, 1.0)
+    return (matrix / safe).astype(np.float32, copy=False)
+
+
+def _load_photo_vector_matrix(
+    db: sqlite3.Connection,
+    db_path: Path,
+    np: Any,
+    kind: str,
+    dim: int,
+) -> _CachedVectorMatrix:
+    key = (str(db_path.resolve()), kind, "photo")
+    signature = _vector_matrix_signature(db, kind=kind, dim=dim, scope="photo")
+    cached = _VECTOR_MATRIX_CACHE.get(key, signature)
+    if cached is not None:
+        return cached
+
+    rows = db.execute(
+        "SELECT e.photo_id, e.vec FROM embedding e"
+        " JOIN photo p ON p.id = e.photo_id"
+        " WHERE p.missing_at IS NULL AND p.media_kind = 'photo'"
+        " AND e.kind = ? AND e.dim = ? ORDER BY e.photo_id",
+        (kind, dim),
+    ).fetchall()
+    expected_bytes = dim * 4
+    ids: list[int] = []
+    blobs: list[bytes] = []
+    for pid, blob in rows:
+        raw = bytes(blob)
+        if len(raw) == expected_bytes:
+            ids.append(int(pid))
+            blobs.append(raw)
+    if blobs:
+        matrix = (
+            np.frombuffer(b"".join(blobs), dtype="<f4")
+            .reshape(len(blobs), dim)
+            .astype(np.float32, copy=True)
+        )
+        matrix = _normalize_matrix_rows(np, matrix)
+    else:
+        matrix = np.zeros((0, dim), dtype=np.float32)
+    entry = _CachedVectorMatrix(
+        signature=signature,
+        ids=ids,
+        offsets=[],
+        matrix=matrix,
+    )
+    _VECTOR_MATRIX_CACHE.put(key, entry)
+    return entry
+
+
+def _load_video_vector_matrix(
+    db: sqlite3.Connection,
+    db_path: Path,
+    np: Any,
+    kind: str,
+    dim: int,
+) -> _CachedVectorMatrix:
+    key = (str(db_path.resolve()), kind, "video")
+    signature = _vector_matrix_signature(db, kind=kind, dim=dim, scope="video")
+    cached = _VECTOR_MATRIX_CACHE.get(key, signature)
+    if cached is not None:
+        return cached
+
+    rows = db.execute(
+        "SELECT v.photo_id, v.offset_ms, v.vec FROM video_frame_embedding v"
+        " JOIN photo p ON p.id = v.photo_id"
+        " WHERE p.missing_at IS NULL AND p.media_kind = 'video'"
+        " AND v.kind = ? AND v.dim = ? ORDER BY v.photo_id, v.offset_ms",
+        (kind, dim),
+    ).fetchall()
+    expected_bytes = dim * 2
+    ids: list[int] = []
+    offsets: list[int] = []
+    blobs: list[bytes] = []
+    for pid, offset_ms, blob in rows:
+        raw = bytes(blob)
+        if len(raw) == expected_bytes:
+            ids.append(int(pid))
+            offsets.append(int(offset_ms))
+            blobs.append(raw)
+    if blobs:
+        matrix = (
+            np.frombuffer(b"".join(blobs), dtype="<f2")
+            .reshape(len(blobs), dim)
+            .astype(np.float32, copy=True)
+        )
+        matrix = _normalize_matrix_rows(np, matrix)
+    else:
+        matrix = np.zeros((0, dim), dtype=np.float32)
+    entry = _CachedVectorMatrix(
+        signature=signature,
+        ids=ids,
+        offsets=offsets,
+        matrix=matrix,
+    )
+    _VECTOR_MATRIX_CACHE.put(key, entry)
+    return entry
+
+
+def _score_vector_matrix(
+    np: Any,
+    entry: _CachedVectorMatrix,
+    query_vec: Sequence[float],
+) -> list[float]:
+    if not entry.ids:
+        return []
+    q = np.asarray(query_vec, dtype=np.float32)
+    return [float(x) for x in (entry.matrix @ q).tolist()]
+
+
 def _dot_matrix_f32(blobs: Sequence[bytes], query_vec: Sequence[float]) -> list[float]:
     if not blobs:
         return []
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError:
+        return [
+            sum(a * b for a, b in zip(unpack_f32(blob), query_vec, strict=False))
+            for blob in blobs
+        ]
 
     dim = len(query_vec)
     q = np.asarray(query_vec, dtype=np.float32)
@@ -1099,7 +1337,13 @@ def _dot_matrix_f32(blobs: Sequence[bytes], query_vec: Sequence[float]) -> list[
 def _dot_matrix_f16(blobs: Sequence[bytes], query_vec: Sequence[float]) -> list[float]:
     if not blobs:
         return []
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError:
+        return [
+            sum(a * b for a, b in zip(unpack_f16(blob), query_vec, strict=False))
+            for blob in blobs
+        ]
 
     dim = len(query_vec)
     q = np.asarray(query_vec, dtype=np.float32)
@@ -1372,33 +1616,77 @@ def search_library(
             )
 
         q_vec = _l2_normalize(active_encoder.encode_text(parsed.semantic_query))
+        np = _optional_numpy()
 
         scored: list[SearchHit] = []
 
         if photo_ids:
-            photo_embs = _fetch_photo_embeddings(
-                db, photo_ids, kind=active_kind, dim=active_dim
-            )
-            if photo_embs:
-                scores_list = _dot_matrix_f32([b for _, b in photo_embs], q_vec)
-                for (pid, _), sc in zip(photo_embs, scores_list, strict=True):
-                    scored.append(_make_hit(pid, score=round(sc, 6), best_offset_ms=None))
+            if np is not None:
+                photo_matrix = _load_photo_vector_matrix(
+                    db, db_path, np, active_kind, active_dim
+                )
+                if photo_matrix.ids:
+                    score_by_id = dict(
+                        zip(
+                            photo_matrix.ids,
+                            _score_vector_matrix(np, photo_matrix, q_vec),
+                            strict=True,
+                        )
+                    )
+                    for pid in photo_ids:
+                        sc = score_by_id.get(pid)
+                        if sc is not None:
+                            scored.append(
+                                _make_hit(pid, score=round(sc, 6), best_offset_ms=None)
+                            )
+            else:
+                photo_embs = _fetch_photo_embeddings(
+                    db, photo_ids, kind=active_kind, dim=active_dim
+                )
+                if photo_embs:
+                    scores_list = _dot_matrix_f32([b for _, b in photo_embs], q_vec)
+                    for (pid, _), sc in zip(photo_embs, scores_list, strict=True):
+                        scored.append(_make_hit(pid, score=round(sc, 6), best_offset_ms=None))
 
         if video_ids:
-            frame_embs = _fetch_video_frame_embeddings(
-                db, video_ids, kind=active_kind, dim=active_dim
-            )
-            if frame_embs:
-                frame_scores = _dot_matrix_f16([b for _, _, b in frame_embs], q_vec)
-                best_by_video: dict[int, tuple[float, int]] = {}
-                for (pid, offset_ms, _), sc in zip(frame_embs, frame_scores, strict=True):
-                    prev = best_by_video.get(pid)
-                    if prev is None or sc > prev[0] or (sc == prev[0] and offset_ms < prev[1]):
-                        best_by_video[pid] = (sc, offset_ms)
-                for pid, (best_sc, best_offset) in best_by_video.items():
-                    scored.append(
-                        _make_hit(pid, score=round(best_sc, 6), best_offset_ms=best_offset)
-                    )
+            if np is not None:
+                video_matrix = _load_video_vector_matrix(
+                    db, db_path, np, active_kind, active_dim
+                )
+                if video_matrix.ids:
+                    frame_scores = _score_vector_matrix(np, video_matrix, q_vec)
+                    allowed_videos = set(video_ids)
+                    best_by_video: dict[int, tuple[float, int]] = {}
+                    for pid, offset_ms, sc in zip(
+                        video_matrix.ids,
+                        video_matrix.offsets,
+                        frame_scores,
+                        strict=True,
+                    ):
+                        if pid not in allowed_videos:
+                            continue
+                        prev = best_by_video.get(pid)
+                        if prev is None or sc > prev[0] or (sc == prev[0] and offset_ms < prev[1]):
+                            best_by_video[pid] = (sc, offset_ms)
+                    for pid, (best_sc, best_offset) in best_by_video.items():
+                        scored.append(
+                            _make_hit(pid, score=round(best_sc, 6), best_offset_ms=best_offset)
+                        )
+            else:
+                frame_embs = _fetch_video_frame_embeddings(
+                    db, video_ids, kind=active_kind, dim=active_dim
+                )
+                if frame_embs:
+                    frame_scores = _dot_matrix_f16([b for _, _, b in frame_embs], q_vec)
+                    best_by_video = {}
+                    for (pid, offset_ms, _), sc in zip(frame_embs, frame_scores, strict=True):
+                        prev = best_by_video.get(pid)
+                        if prev is None or sc > prev[0] or (sc == prev[0] and offset_ms < prev[1]):
+                            best_by_video[pid] = (sc, offset_ms)
+                    for pid, (best_sc, best_offset) in best_by_video.items():
+                        scored.append(
+                            _make_hit(pid, score=round(best_sc, 6), best_offset_ms=best_offset)
+                        )
 
         scored.sort(key=lambda item: (-(item.score or 0.0), item.photo_id))
         filtered_low_score_count = 0
