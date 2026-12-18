@@ -38,10 +38,13 @@ Move rejected photos into `_cull_trash` in batches and restore any batch or indi
 
 - **Non-destructive by default** — Everything stays kept until you explicitly confirm quarantine. Cull never permanently deletes files and never modifies macOS `.photoslibrary` packages directly.
 - **Smart burst grouping & objective darkroom sorting** — Splits accidental scene changes inside time windows using local visual embeddings (`dinov2-small`), and lets you toggle compare views and the bottom filmstrip between chronological order and an objective technical-priority order (no defect flags first, then descending sharpness—no aesthetic scores).
-- **Offline semantic search & place tags** — Search photos and videos in Chinese or English with local SigLIP2 embeddings (`siglip2-b16-224`), jump directly to the best-matching second (`@mm:ss`) of a video in the darkroom, and filter by offline GPS/folder/manual place tags.
+- **Offline semantic search & place tags** — Search photos and videos in Chinese or English with local SigLIP2 embeddings (`siglip2-b16-224`), jump directly to the best-matching second (`@mm:ss`) of a video in the darkroom, and filter by offline GPS/folder/manual place tags. Place queries accept English aliases, case variants, and common suffixes; low-score noise is filtered by default with a "show weak results" fallback, and an empty index shows an explicit start-indexing prompt.
+- **Automatic background indexing & vision tiers** — After scanning a library, a background queue runs place backfill, photo/video semantic indexing, and optional analysis stages in order with live progress and pause/resume. Vision work adapts to a hardware tier (`auto` / `light` / `balanced` / `high`) and uses an optional Apple Silicon MLX backend when installed, falling back to ONNX CPU automatically.
+- **Optional local understanding** — Optional VLM descriptions (stored in FTS5 for hybrid text + vector search) and optional local face clustering/naming and object labeling are available only when the corresponding optional local runtimes are installed; person/object runtimes are not installed by default with `uv sync`. Face clustering and naming stay within a single library.
+- **Lossless two-stage video trim** — Mark `I`/`O` trim range on standalone videos in the darkroom with range loop preview; disk stays untouched until purge. Confirmed trims use lossless `-c copy` with keyframe snapping and a `_trim` suffix, move originals to `_cull_trash`, inherit metadata/places/marks/semantic embeddings, and restore without name conflicts.
 - **Apple companion file awareness** — Moves and restores matching `.MOV` (Live Photo), `.AAE`, `IMG_O*.AAE`, and `IMG_E*` edited photo/video companions together so no orphan files are left behind.
 - **HEIC, Live Photo & standalone videos** — Native support for HEIC/HEIF, JPEG, and standalone `.mov` / `.mp4` / `.m4v` clips. Live Photos support auto-play on entry, `V` replay, `M` sound toggle, and hover/press-and-hold playback. Ordinary videos auto-play muted in the darkroom and album grid (switchable between viewport auto-play and hover-only), with built-in poster extraction and automatic on-demand H.264 compatibility transcoding (`?compat=1`).
-- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. `uv sync` includes the ONNX runtime (`onnxruntime` / `numpy` / `tokenizers`) and video tooling (`imageio-ffmpeg`) out of the box, with model weights downloaded only on demand.
+- **Local and lightweight** — Binds only to `127.0.0.1` with zero cloud dependencies. `uv sync` includes the ONNX runtime (`onnxruntime` / `numpy` / `tokenizers`) and video tooling (`imageio-ffmpeg`) out of the box, with model weights downloaded only on demand. Optional `mlx` / `vlm` extras are opt-in for Apple Silicon acceleration and VLM descriptions.
 - **Read-only CLI for scripts & agents** — Query places, search photos/videos with file paths and video match offsets, and inspect single-item details via `cull places`, `cull search`, `cull show`, and `cull report` using `--folder <dir> --format json`.
 - **Incremental scanning & transparent cache** — Stores metadata, thumbnails, and on-demand video compat caches under `<folder>/.cull/` (`cull.sqlite`, `thumbs/`, `video_cache/`), detects external changes on rescan, automatically skips `.cull` and `_cull_trash`, and exposes local cache size and folder reveal in **Library** settings.
 
@@ -72,6 +75,7 @@ By default, the web interface listens on `http://127.0.0.1:8765`.
 - `--db <path>` — Custom SQLite database path (default: `<folder>/.cull/cull.sqlite`)
 - `--port <int>` — Local server port (default: `8765`)
 - `--time-window <int>` — Burst grouping window in seconds (default: `10`)
+- `--mode <auto|time|visual>` — Grouping mode (default: `auto`)
 - `--no-browser` — Start the server without opening a browser tab
 - `--calibrate` — Show calibration controls for group and signal feedback
 
@@ -82,6 +86,14 @@ Visual clustering runtime (`onnxruntime` / `numpy`) and video support (`imageio-
 ```bash
 uv run cull model pull
 ```
+
+To pull the local SigLIP2 weights on demand for semantic search, pass its model id:
+
+```bash
+uv run cull model pull --model siglip2-b16-224/1
+```
+
+Optional Apple Silicon acceleration is available via the `mlx` extra (`uv sync --extra mlx`), and optional VLM descriptions via the `vlm` extra. Person/object indexing depends on optional local runtimes that are not installed by default with `uv sync`.
 
 <details>
 <summary>Step-by-step CLI commands (all support <code>--format json</code>)</summary>
@@ -112,6 +124,12 @@ uv run cull report --folder /path/to/photos --format json
 uv run cull places --folder /path/to/photos --format json
 uv run cull search "beach" --folder /path/to/photos --format json
 uv run cull show 42 --folder /path/to/photos --format json
+
+# 8. Backfill places and build or resume the local semantic search index
+uv run cull index-search --db ./cull.sqlite
+
+# 9. Compute local visual embeddings for grouping (after pulling DINOv2 weights)
+uv run cull embed --db ./cull.sqlite --model dinov2-small/1
 ```
 
 </details>
@@ -132,6 +150,7 @@ Action keys (drop, protect, star) can be customized from the **Library** menu in
 | `Space` | Play / pause video | For standalone videos in the darkroom |
 | `M` | Mute / unmute | Shared across standalone videos and Live Photos |
 | `V` | Replay Live Photo | Available for photos paired with a `.MOV` file (also supports hover & press-and-hold) |
+| `I` / `O` | Set trim start / end | Standalone videos in the darkroom; the selected range loops for preview |
 
 ## Development
 

@@ -49,3 +49,4 @@ uv run python scripts/verify.py
 - 规格与决策记录：`.agents/notes/`（文件名 `YYYY-MM-DD-<slug>.md`，接受后标 `Status: accepted`）
 - **`.agents/` 不入 git**（作者 2026-11-16）：clone 出来的仓库里没有规格，也没有项目技能。
 - 不要另建 `docs/adr/`；本项目未采用 spec-anchor 契约
+- 双语 `README.md` / `README.zh-CN.md` 成对同步；版本号唯一来源 `pyproject.toml`；git tag 待验证通过后再打

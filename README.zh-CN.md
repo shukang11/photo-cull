@@ -38,10 +38,13 @@
 
 - **默认保留，永不真删** — 筛选阶段只写本地数据库标记，不改动原图；隔离时仅做目录移动，支持随时放回，且绝不直接修改 macOS `.photoslibrary` 内部文件。
 - **换场景拆组与暗房客观排序** — 利用本地视觉向量（`dinov2-small`）自动拆分时间窗内的换场景误合；暗房对比格与底部胶片条支持在「时间序」与客观词典序「技术优先」（无瑕疵优先、同级按清晰度降序，绝不做美学总分）之间即时同步切换。
-- **离线语义检索与场地标注** — 基于本地 SigLIP2（`siglip2-b16-224`）支持中英文自然语言检索照片与动态关键帧视频，命中视频可直接跳转暗房对应秒数（`@mm:ss`）播放，并结合离线 GPS / 目录名 / 手工场地标签联合筛选。
+- **离线语义检索与场地标注** — 基于本地 SigLIP2（`siglip2-b16-224`）支持中英文自然语言检索照片与动态关键帧视频，命中视频可直接跳转暗房对应秒数（`@mm:ss`）播放，并结合离线 GPS / 目录名 / 手工场地标签联合筛选。地点查询支持英文别名、大小写变体与常见后缀归一化；默认过滤低分噪音并提供「显示更多弱相关结果」兜底；语义索引为空时直接展示「尚未建立画面语义索引」引导与一键开始索引按钮。
+- **后台自动索引与视觉档位** — 扫描完成后，后台队列按「地点回填 → 照片语义 → 视频关键帧语义 → 可选分析」顺序增量执行，搜索栏旁实时展示覆盖进度并支持暂停 / 断点续跑。视觉处理按设备内存与芯片自动解析档位（`auto` / `light` / `balanced` / `high`），Apple Silicon 安装可选 MLX 后端时优先使用，否则平滑回落 ONNX CPU。
+- **可选本地理解能力** — 可选的 VLM 结构化描述（写入 FTS5 参与文字 + 向量混合检索）以及可选的人脸聚类命名与物体标签检索，仅在安装对应可选本地运行时时可用；人物 / 物体运行时默认不随 `uv sync` 安装，人脸聚类与命名仅限单个图库内。
+- **两阶段无损视频裁剪** — 在暗房对独立视频用 `I` / `O` 或拖动时间轴设置保留区间并循环预览，确认前磁盘零改动；执行清理时用无损流拷贝（`-c copy`，起点吸附最近关键帧，成片命名 `*_trim`）生成新视频，原片移入 `_cull_trash`，新片继承元数据、场地、星标 / 锁定与语义向量，`restore` 可无冲突放回原片。
 - **苹果伴生文件联动** — 移入隔离或还原时，自动联动同名 `.MOV`（Live Photo）、`.AAE`、`IMG_O*.AAE` 与 `IMG_E*` 修饰版照片/视频伴生文件，不留孤儿文件。
 - **支持 HEIC、Live Photo 与独立视频** — 原生支持 HEIC/HEIF、JPEG 与独立 `.mov` / `.mp4` / `.m4v` 视频。Live Photo 支持切入自动播放、`V` 键重播、`M` 键声音开关以及悬停/长按即时预览；普通视频在暗房静音循环播放、在相册网格支持「视口自动静音预览 / 仅悬停播放」切换，内置封面抽帧并在浏览器无法解码 HEVC / HDR 时自动按需 H.264 兼容转码（`?compat=1`）。
-- **纯本地、开箱即用** — 服务仅监听 `127.0.0.1`，无任何云端上传路径。`uv sync` 默认内置本地 ONNX 推理运行时（`onnxruntime` / `numpy` / `tokenizers`）与视频处理能力（`imageio-ffmpeg`），模型权重仅按需本地拉取。
+- **纯本地、开箱即用** — 服务仅监听 `127.0.0.1`，无任何云端上传路径。`uv sync` 默认内置本地 ONNX 推理运行时（`onnxruntime` / `numpy` / `tokenizers`）与视频处理能力（`imageio-ffmpeg`），模型权重仅按需本地拉取。可选 `mlx` / `vlm` 扩展按需安装（如 `uv sync --extra mlx`）。
 - **面向脚本与 Agent 的只读检索 CLI** — 提供 `cull places`、`cull search`、`cull show` 与 `cull report`，支持 `--folder <目录> --format json` 零写库查询场地统计、素材路径、视频最佳命中秒数与单条详情。
 - **增量扫描与透明缓存** — 索引、缩略图与视频兼容缓存保存在 `<照片目录>/.cull/`（`cull.sqlite`、`thumbs/`、`video_cache/`），重扫仅处理新增或变动文件，自动跳过 `.cull` 与 `_cull_trash`，并可在「图库」设置中查看缓存占用与一键打开缓存目录。
 
@@ -72,6 +75,7 @@ uv run cull config
 - `--db <path>` — 指定 SQLite 数据库路径（默认：`<照片目录>/.cull/cull.sqlite`）
 - `--port <int>` — 指定本地端口（默认：`8765`）
 - `--time-window <int>` — 连拍归组的时间窗口秒数（默认：`10`）
+- `--mode <auto|time|visual>` — 成簇模式（默认：`auto`）
 - `--no-browser` — 启动服务但不自动打开浏览器
 - `--calibrate` — 显示分组反馈与信号标定控件
 
@@ -82,6 +86,14 @@ uv run cull config
 ```bash
 uv run cull model pull
 ```
+
+如需启用本地 SigLIP2 语义检索权重，请显式传入模型标识按需拉取：
+
+```bash
+uv run cull model pull --model siglip2-b16-224/1
+```
+
+Apple Silicon 可选 MLX 加速通过 `mlx` 扩展安装，可选 VLM 描述通过 `vlm` 扩展安装；人物 / 物体索引依赖的可选本地运行时默认不随 `uv sync` 安装。
 
 <details>
 <summary>分步 CLI 命令（均支持 <code>--format json</code>）</summary>
@@ -112,6 +124,12 @@ uv run cull report --folder /path/to/photos --format json
 uv run cull places --folder /path/to/photos --format json
 uv run cull search "三亚 海边" --folder /path/to/photos --format json
 uv run cull show 42 --folder /path/to/photos --format json
+
+# 8. 回填场地并增量构建或续跑本地语义索引
+uv run cull index-search --db ./cull.sqlite
+
+# 9. 计算本地视觉归组向量（需先拉取 DINOv2 权重）
+uv run cull embed --db ./cull.sqlite --model dinov2-small/1
 ```
 
 </details>
@@ -132,6 +150,7 @@ uv run cull show 42 --folder /path/to/photos --format json
 | `Space` | 播放 / 暂停视频 | 在暗房播放独立视频时可用 |
 | `M` | 静音 / 开启声音 | 独立视频与 Live Photo 共用，偏好保存在本地 |
 | `V` | 重播 Live Photo | 仅对带同名 `.MOV` 的照片有效（同时支持悬停与长按播放） |
+| `I` / `O` | 设置裁剪起点 / 终点 | 暗房内独立视频可用；选定区间自动循环预览，执行清理前不修改原片 |
 
 ## 开发与验证
 
