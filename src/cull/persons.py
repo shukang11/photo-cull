@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import math
+import os
 import sqlite3
 import struct
 from collections.abc import Callable, Sequence
@@ -26,6 +27,7 @@ from cull import imaging, store, thumbs
 
 DEFAULT_CLUSTER_THRESHOLD: Final = 0.55
 INSIGHTFACE_DIM: Final = 512
+_INSIGHTFACE_ROOT_ENV: Final = "CULL_INSIGHTFACE_ROOT"
 _FAST_PHOTO_SUFFIXES: Final = frozenset({".jpg", ".jpeg", ".heic", ".heif"})
 _VIDEO_SUFFIXES: Final = frozenset({".mov", ".mp4", ".m4v"})
 _FACE_THUMB_SIZES: Final = (224, 256, 320, 384, 512, 640, 960, 1280, 1600)
@@ -91,39 +93,70 @@ def _insightface_installed() -> bool:
 
 
 class InsightFaceDetector:
-    """基于 InsightFace 的懒加载人脸检测器（未安装时安全不可用）。"""
+    """基于 InsightFace 的懒加载人脸检测器（未安装或本地权重缺失时安全不可用）。"""
 
     def __init__(
         self,
         *,
         model_name: str = "buffalo_l",
         det_size: tuple[int, int] = (640, 640),
+        model_root: Path | None = None,
     ) -> None:
         self.kind = f"insightface-{model_name}/1"
         self.dim = INSIGHTFACE_DIM
         self._model_name = model_name
         self._det_size = det_size
+        self._model_root = model_root
         self._app: Any = None
 
+    def _resolve_model_root(self) -> Path:
+        if self._model_root is not None:
+            return self._model_root.expanduser().resolve()
+        env_root = os.environ.get(_INSIGHTFACE_ROOT_ENV)
+        if env_root:
+            return Path(env_root).expanduser().resolve()
+        return (Path.home() / ".insightface").resolve()
+
+    def _model_dir(self) -> Path:
+        return self._resolve_model_root() / "models" / self._model_name
+
+    def _weights_present(self) -> bool:
+        model_dir = self._model_dir()
+        try:
+            if not model_dir.is_dir():
+                return False
+            return any(
+                path.is_file() and path.stat().st_size > 0
+                for path in model_dir.rglob("*.onnx")
+            )
+        except OSError:
+            return False
+
     def is_available(self) -> bool:
-        return _insightface_installed()
+        return _insightface_installed() and self._weights_present()
 
     def _ensure_loaded(self) -> Any:
         if self._app is not None:
             return self._app
-        if not self.is_available():
+        if not _insightface_installed():
             raise RuntimeError("尚未安装可选人脸检测后端 insightface")
+        model_root = self._resolve_model_root()
+        if not self._weights_present():
+            raise RuntimeError(
+                f"本地缺少 InsightFace 权重：{self._model_dir()}"
+                f"（请预置本地模型并设置 {_INSIGHTFACE_ROOT_ENV}）"
+            )
         app_module = importlib.import_module("insightface.app")
         app = app_module.FaceAnalysis(
-            name=self._model_name, providers=["CPUExecutionProvider"]
+            name=self._model_name,
+            root=str(model_root),
+            providers=["CPUExecutionProvider"],
         )
         app.prepare(ctx_id=-1, det_size=self._det_size)
         self._app = app
         return app
 
     def detect_faces(self, image: Image.Image) -> list[DetectedFace]:
-        if not self.is_available():
-            raise RuntimeError("人脸检测后端不可用")
         import numpy as np
 
         app = self._ensure_loaded()

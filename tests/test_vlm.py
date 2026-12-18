@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
+from typing import Any
 
+import pytest
 from PIL import Image
 
 from cull import index, store, vlm
@@ -250,3 +253,59 @@ def test_mlx_vlm_describer_and_default_describer_missing_runtime() -> None:
         assert vlm.default_describer(high) is None
     finally:
         vlm_module._mlx_vlm_installed = original
+
+
+def test_mlx_vlm_requires_local_weights_before_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """依赖已装但本地权重缺失：is_available 为 False，且绝不调用 mlx_vlm.load()。"""
+    import types
+
+    loaded_paths: list[str] = []
+
+    class FakeMlxVlm(types.ModuleType):
+        def load(self, path: str) -> tuple[object, object]:
+            loaded_paths.append(path)
+            return object(), object()
+
+    fake_module = FakeMlxVlm("mlx_vlm")
+    monkeypatch.setitem(sys.modules, "mlx_vlm", fake_module)
+    monkeypatch.setattr(vlm, "_mlx_vlm_installed", lambda: True)
+    monkeypatch.setenv("CULL_VLM_MODEL_DIR", str(tmp_path / "missing-model-dir"))
+
+    describer = vlm.MlxVlmDescriber("qwen2.5-vl-7b-instruct-4bit")
+    assert describer.is_available() is False
+    with pytest.raises(RuntimeError, match=r"本地.*权重"):
+        describer.describe_image(Image.new("RGB", (8, 8), (1, 2, 3)))
+    assert loaded_paths == []
+
+
+def test_mlx_vlm_available_with_local_weights_passes_local_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本地权重目录就绪时 is_available 为 True，并把本地路径传给加载器。"""
+    import types
+
+    model_dir = tmp_path / "vlm-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+    loaded_paths: list[str] = []
+
+    class FakeMlxVlm(types.ModuleType):
+        def load(self, path: str) -> tuple[object, object]:
+            loaded_paths.append(path)
+            return object(), object()
+
+        def generate(self, model: Any, processor: Any, prompt: str, **kwargs: Any) -> str:
+            return '{"summary":"街角","tags":["咖啡"],"scene":"街景","ocr_text":""}'
+
+    monkeypatch.setitem(sys.modules, "mlx_vlm", FakeMlxVlm("mlx_vlm"))
+    monkeypatch.setattr(vlm, "_mlx_vlm_installed", lambda: True)
+    monkeypatch.setenv("CULL_VLM_MODEL_DIR", str(model_dir))
+
+    describer = vlm.MlxVlmDescriber("qwen2.5-vl-7b-instruct-4bit")
+    assert describer.is_available() is True
+    result = describer.describe_image(Image.new("RGB", (8, 8), (1, 2, 3)))
+    assert result.summary == "街角"
+    assert loaded_paths == [str(model_dir.resolve())]

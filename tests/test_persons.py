@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -167,3 +169,79 @@ def test_insightface_detector_missing_is_safely_unavailable(
     assert report.available is False
     assert report.reason is not None
     assert report.photos_computed == 0
+
+
+def test_insightface_requires_local_weights_before_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """依赖已装但本地模型目录缺失：不可用且绝不实例化 FaceAnalysis 触发下载。"""
+    import types
+
+    created: list[tuple[Any, Any]] = []
+
+    class FakeFaceAnalysis:
+        def __init__(self, **kwargs: Any) -> None:
+            created.append((kwargs, None))
+
+        def prepare(self, **kwargs: Any) -> None:
+            pass
+
+    fake_app_module = types.ModuleType("insightface.app")
+    fake_app_module.FaceAnalysis = FakeFaceAnalysis  # type: ignore[attr-defined]
+    fake_root = types.ModuleType("insightface")
+    monkeypatch.setitem(sys.modules, "insightface", fake_root)
+    monkeypatch.setitem(sys.modules, "insightface.app", fake_app_module)
+    monkeypatch.setattr(persons, "_insightface_installed", lambda: True)
+    monkeypatch.setenv("CULL_INSIGHTFACE_ROOT", str(tmp_path / "missing-insightface"))
+
+    detector = persons.InsightFaceDetector()
+    assert detector.is_available() is False
+    with pytest.raises(RuntimeError, match=r"本地.*权重"):
+        detector.detect_faces(Image.new("RGB", (8, 8), (1, 2, 3)))
+    assert created == []
+
+
+def test_insightface_available_with_local_weights_passes_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本地 buffalo_l 权重就绪时放行，并把本地 root 传给 FaceAnalysis。"""
+    import types
+
+    root = tmp_path / "insightface"
+    model_dir = root / "models" / "buffalo_l"
+    model_dir.mkdir(parents=True)
+    (model_dir / "det_10g.onnx").write_bytes(b"weights")
+    created: list[dict[str, Any]] = []
+
+    class FakeApp:
+        def prepare(self, **kwargs: Any) -> None:
+            pass
+
+        def get(self, image: Any) -> list[Any]:
+            return []
+
+    class FakeFaceAnalysis:
+        def __init__(self, **kwargs: Any) -> None:
+            created.append(kwargs)
+            self.app = FakeApp()
+
+        def prepare(self, **kwargs: Any) -> None:
+            self.app.prepare(**kwargs)
+
+        def get(self, image: Any) -> list[Any]:
+            return self.app.get(image)
+
+    fake_app_module = types.ModuleType("insightface.app")
+    fake_app_module.FaceAnalysis = FakeFaceAnalysis  # type: ignore[attr-defined]
+    fake_root = types.ModuleType("insightface")
+    monkeypatch.setitem(sys.modules, "insightface", fake_root)
+    monkeypatch.setitem(sys.modules, "insightface.app", fake_app_module)
+    monkeypatch.setattr(persons, "_insightface_installed", lambda: True)
+    monkeypatch.setenv("CULL_INSIGHTFACE_ROOT", str(root))
+
+    detector = persons.InsightFaceDetector()
+    assert detector.is_available() is True
+    assert detector.detect_faces(Image.new("RGB", (8, 8), (1, 2, 3))) == []
+    assert created
+    assert created[0]["name"] == "buffalo_l"
+    assert Path(str(created[0]["root"])) == root.resolve() or str(root) == str(created[0]["root"])

@@ -17,6 +17,25 @@ from cull.review import create_app
 from fixtures.make_library import LibraryManifest
 
 
+def _launch_browser(playwright: Any) -> Any:
+    """优先 CULL_PLAYWRIGHT_CHANNEL，其次本机 msedge，最后回退 ms-playwright 默认 chromium。"""
+    configured = os.environ.get("CULL_PLAYWRIGHT_CHANNEL", "").strip()
+    attempts: list[dict[str, Any]] = []
+    if configured:
+        attempts.append({"channel": configured})
+    else:
+        attempts.append({"channel": "msedge"})
+    attempts.append({})
+    errors: list[str] = []
+    for kwargs in attempts:
+        try:
+            return playwright.chromium.launch(**kwargs)
+        except Exception as exc:
+            label = str(kwargs.get("channel", "default"))
+            errors.append(f"{label}: {exc}")
+    raise RuntimeError("无法启动 Playwright 浏览器：" + " | ".join(errors))
+
+
 def _browser(
     library: LibraryManifest, tmp_path: Path, *, calibrate: bool, rate: bool = False,
 ) -> Iterator[Any]:
@@ -33,7 +52,7 @@ def _browser(
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=calibrate)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         evidence = os.environ.get("CULL_FEEDBACK_EVIDENCE")
         context = browser.new_context(
             viewport={"width": 820, "height": 420}, record_video_dir=evidence,
@@ -726,7 +745,7 @@ def test_trash_view_quarantines_after_confirm_and_restores_batch(
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
 
@@ -824,7 +843,7 @@ def test_launch_screen_opens_folder_switches_theme_and_toggles_shortcut_modal(
         TestClient(create_app(None, None, recent_file=recent_file)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
 
@@ -998,7 +1017,7 @@ def test_workbench_live_photo_badge_fallback_and_zoom(tmp_path: Path) -> None:
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 820, "height": 420})
         page = context.new_page()
 
@@ -1053,7 +1072,7 @@ def test_video_overview_facet_album_filter_grid_preview_and_darkroom(
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1024, "height": 640})
         page = context.new_page()
 
@@ -1153,7 +1172,7 @@ def test_live_photo_sound_hover_hold_and_compat_fallback(tmp_path: Path) -> None
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 900, "height": 540})
         page = context.new_page()
 
@@ -1499,7 +1518,7 @@ def test_m3_compare_sync_100_zoom_pan_and_shift_offset(tmp_path: Path) -> None:
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1000, "height": 700})
         page = context.new_page()
 
@@ -1632,7 +1651,7 @@ def test_m3_compare_sharpness_sort_toggle_and_persistence(tmp_path: Path) -> Non
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1100, "height": 700})
         page = context.new_page()
 
@@ -1850,7 +1869,7 @@ def test_m3_compare_tech_priority_lexicographic_sort_and_strip_sync(tmp_path: Pa
         TestClient(create_app(db, tmp_path / "thumbs", calibrate=False)) as client,
         playwright.sync_playwright() as p,
     ):
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1200, "height": 760})
         page = context.new_page()
 
@@ -1980,7 +1999,7 @@ def test_v03_album_search_video_seek_and_darkroom_place_edit(
         still_id = next(ph["id"] for ph in all_photos if ph["media_kind"] == "photo")
         video_id = next(ph["id"] for ph in all_photos if ph["media_kind"] == "video")
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1200, "height": 760})
         page = context.new_page()
 
@@ -2097,6 +2116,473 @@ def test_v03_album_search_video_seek_and_darkroom_place_edit(
         browser.close()
 
 
+# ------------------------------------------------------- v0.5.1 Web 语义检索浏览器闭环
+
+
+def _search_album_app(tmp_path: Path) -> tuple[Any, int]:
+    """带一张真实 JPEG 的最小相册 app；关后台自动索引，由测试用路由 mock 检索 API。"""
+    from PIL import Image
+
+    from cull import store
+
+    photos = tmp_path / "search-album"
+    photos.mkdir()
+    Image.new("RGB", (64, 64), (40, 120, 190)).save(photos / "IMG_0501.jpg", "JPEG")
+    db = tmp_path / "search.sqlite"
+    index.scan_folder(photos, db)
+    group.rebuild(db)
+    with store.connect(db) as conn:
+        row = conn.execute("SELECT id FROM photo ORDER BY id LIMIT 1").fetchone()
+    assert row is not None
+    app = create_app(db, tmp_path / "search-thumbs", calibrate=False, auto_index_search=False)
+    return app, int(row[0])
+
+
+def _proxy_route(client: Any, route: Any) -> None:
+    req = route.request
+    resp = client.request(
+        req.method, req.url, content=req.post_data_buffer, headers=req.headers,
+    )
+    route.fulfill(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
+
+
+def _search_status_payload(state: str, *, tier: str = "auto", effective: str = "high",
+                           backend: str = "mlx") -> dict[str, Any]:
+    return {
+        "state": state,
+        "stage": "done" if state == "done" else "idle",
+        "places_done": 1,
+        "places_total": 3,
+        "photos_indexed": 2,
+        "photos_total": 10,
+        "videos_indexed": 0,
+        "videos_total": 2,
+        "video_frames_indexed": 0,
+        "encoder_available": True,
+        "vlm_available": False,
+        "persons_indexed": 0,
+        "persons_clusters": 0,
+        "objects_indexed": 0,
+        "face_detector_available": False,
+        "object_detector_available": False,
+        "captions_indexed": 0,
+        "captions_total": 0,
+        "vlm_model_kind": None,
+        "error": None,
+        "profile": {
+            "configured_tier": tier,
+            "effective_tier": effective,
+            "backend": backend,
+            "hardware_summary": "Apple Silicon · 32GB · MLX",
+            "decode_workers": 6,
+            "video_extract_workers": 6,
+        },
+    }
+
+
+def test_album_search_index_empty_card_starts_index_and_requeries(tmp_path: Path) -> None:
+    """空索引时展示引导卡片，点击开始索引后 POST 并等 done 自动重查渲染结果。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, photo_id = _search_album_app(tmp_path)
+    search_calls: list[str] = []
+    index_posts: list[str] = []
+    state = {"index": "idle"}
+
+    empty_payload = {
+        "query": "海边",
+        "parsed": {"place_filter": None, "media_filter": None,
+                   "semantic_query": "海边", "person_filter": None},
+        "encoder_available": True,
+        "reason": "尚未建立画面语义索引",
+        "reason_code": "index_empty",
+        "total": 0,
+        "filtered_low_score_count": 0,
+        "include_weak": False,
+        "indexed_photos": 0,
+        "indexed_videos": 0,
+        "indexed_video_frames": 0,
+        "known_places": [],
+        "known_persons": [],
+        "items": [],
+    }
+    result_payload = {
+        **empty_payload,
+        "reason": None,
+        "reason_code": None,
+        "total": 1,
+        "indexed_photos": 1,
+        "items": [
+            {
+                "photo_id": photo_id,
+                "media_kind": "photo",
+                "score": 0.42,
+                "best_offset_ms": None,
+                "place": None,
+                "caption_summary": None,
+                "caption_tags": [],
+                "match_sources": ["vector"],
+                "matched_objects": [],
+                "persons": [],
+            }
+        ],
+    }
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        browser = _launch_browser(p)
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            url = req.url
+            if "/api/search?" in url or url.endswith("/api/search"):
+                search_calls.append(url)
+                payload = empty_payload if len(search_calls) == 1 else result_payload
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/index") and req.method == "POST":
+                index_posts.append(url)
+                state["index"] = "running"
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(_search_status_payload("running")).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/status"):
+                if state["index"] == "running":
+                    state["index"] = "done"
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(_search_status_payload(state["index"])).encode("utf-8"),
+                )
+                return
+            _proxy_route(client, route)
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        expect(page.locator("#grid-view")).to_be_visible()
+        page.locator("#album-search-input").fill("海边")
+        page.locator("#album-search-input").press("Enter")
+
+        expect(page.locator("#search-index-empty-card")).to_be_visible()
+        expect(page.locator("#search-index-start-btn")).to_be_visible()
+        page.locator("#search-index-start-btn").click()
+
+        expect(page.locator("#timeline .photo")).to_have_count(1)
+        expect(page.locator("#timeline .photo").first).to_have_attribute(
+            "data-photo", str(photo_id)
+        )
+        expect(page.locator(".search-results-section")).to_contain_text("搜索结果")
+        assert index_posts, "点击开始索引应发出 POST /api/search/index"
+        assert len(search_calls) == 2, "状态 done 后应自动重发一次 /api/search"
+        context.close()
+        browser.close()
+
+
+def test_album_search_weak_results_button_refetches_with_include_weak(
+    tmp_path: Path,
+) -> None:
+    """低分过滤后展示「显示更多弱相关结果」，点击带 include_weak=1 重查并渲染结果。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, photo_id = _search_album_app(tmp_path)
+    search_calls: list[str] = []
+
+    base_payload = {
+        "query": "夜景",
+        "parsed": {"place_filter": None, "media_filter": None,
+                   "semantic_query": "夜景", "person_filter": None},
+        "encoder_available": True,
+        "indexed_photos": 10,
+        "indexed_videos": 0,
+        "indexed_video_frames": 0,
+        "known_places": [],
+        "known_persons": [],
+        "items": [],
+        "total": 0,
+        "reason": "低分结果已过滤，可显示更多弱相关结果",
+        "reason_code": "low_score_filtered",
+        "filtered_low_score_count": 3,
+        "include_weak": False,
+    }
+    weak_payload = {
+        **base_payload,
+        "reason": None,
+        "reason_code": None,
+        "total": 1,
+        "filtered_low_score_count": 0,
+        "include_weak": True,
+        "items": [
+            {
+                "photo_id": photo_id,
+                "media_kind": "photo",
+                "score": 0.03,
+                "best_offset_ms": None,
+                "place": None,
+                "caption_summary": None,
+                "caption_tags": [],
+                "match_sources": ["vector"],
+                "matched_objects": [],
+                "persons": [],
+            }
+        ],
+    }
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        browser = _launch_browser(p)
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            url = req.url
+            if "/api/search?" in url or url.endswith("/api/search"):
+                search_calls.append(url)
+                payload = weak_payload if "include_weak=1" in url else base_payload
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/status"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(_search_status_payload("done")).encode("utf-8"),
+                )
+                return
+            _proxy_route(client, route)
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        expect(page.locator("#grid-view")).to_be_visible()
+        page.locator("#album-search-input").fill("夜景")
+        page.locator("#album-search-input").press("Enter")
+
+        button = page.locator(".search-weak-btn")
+        expect(button).to_be_visible()
+        expect(button).to_contain_text("显示更多弱相关结果（3）")
+        button.click()
+
+        expect(page.locator("#timeline .photo")).to_have_count(1)
+        expect(page.locator("#timeline .photo").first).to_have_attribute(
+            "data-photo", str(photo_id)
+        )
+        assert len(search_calls) == 2
+        assert "include_weak=1" in search_calls[-1]
+        expect(page.locator(".search-weak-btn")).to_have_count(0)
+        context.close()
+        browser.close()
+
+
+def test_album_search_status_bar_progress_pause_resume_and_profile_switch(
+    tmp_path: Path,
+) -> None:
+    """状态条展示进度/暂停/继续，暂停发 POST；档位切换发 POST 并更新标签。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, _photo_id = _search_album_app(tmp_path)
+    requests: dict[str, list[Any]] = {"pause": [], "start": [], "profile": [], "status": []}
+    status = {"state": "running", "tier": "auto", "effective": "high", "backend": "mlx",
+              "complete_on_next_status": False}
+
+    def payload() -> dict[str, Any]:
+        return _search_status_payload(
+            status["state"],
+            tier=status["tier"],
+            effective=status["effective"],
+            backend=status["backend"],
+        )
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        browser = _launch_browser(p)
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            url = req.url
+            if url.endswith("/api/search/status"):
+                requests["status"].append(url)
+                if status["complete_on_next_status"]:
+                    status["complete_on_next_status"] = False
+                    status["state"] = "done"
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload()).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/index/pause") and req.method == "POST":
+                requests["pause"].append(url)
+                status["state"] = "paused"
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload()).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/index") and req.method == "POST":
+                requests["start"].append(url)
+                status["state"] = "running"
+                status["complete_on_next_status"] = True
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload()).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/profile") and req.method == "POST":
+                body = json.loads(req.post_data or "{}")
+                requests["profile"].append(body)
+                tier = str(body.get("vision_tier") or body.get("tier") or "auto")
+                status["tier"] = tier
+                if tier == "light":
+                    status["effective"] = "light"
+                    status["backend"] = "onnx"
+                elif tier == "high":
+                    status["effective"] = "high"
+                    status["backend"] = "mlx"
+                else:
+                    status["effective"] = "high"
+                    status["backend"] = "mlx"
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps({"profile": payload()["profile"], "config": {}}).encode(
+                        "utf-8"
+                    ),
+                )
+                return
+            _proxy_route(client, route)
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        expect(page.locator("#grid-view")).to_be_visible()
+
+        expect(page.locator("#search-index-status")).to_be_visible()
+        expect(page.locator("#search-index-summary")).to_contain_text("地点 1/3")
+        expect(page.locator("#search-index-summary")).to_contain_text("照片 2/10")
+        expect(page.locator("#search-index-summary")).to_contain_text("视频 0/2")
+        expect(page.locator("#search-index-toggle")).to_have_text("暂停")
+        expect(page.locator("#search-profile-label")).to_have_text("MLX · high")
+        expect(page.locator("#search-profile-select")).to_be_disabled()
+
+        page.locator("#search-index-toggle").click()
+        expect(page.locator("#search-index-summary")).to_contain_text("索引已暂停")
+        expect(page.locator("#search-index-toggle")).to_have_text("继续")
+        assert requests["pause"], "暂停应发出 POST /api/search/index/pause"
+        expect(page.locator("#search-profile-select")).to_be_enabled()
+
+        page.locator("#search-index-toggle").click()
+        expect(page.locator("#search-index-summary")).to_contain_text(
+            "索引已就绪", timeout=5000
+        )
+        expect(page.locator("#search-index-toggle")).to_have_text("开始索引")
+        assert requests["start"], "继续应发出 POST /api/search/index"
+
+        page.locator("#search-profile-select").select_option("light")
+        expect(page.locator("#search-profile-label")).to_have_text("ONNX · light")
+        expect(page.locator("#search-profile-select")).to_have_value("light")
+        assert requests["profile"] == [{"vision_tier": "light"}]
+        context.close()
+        browser.close()
+
+
+def test_album_search_renders_caption_objects_and_persons_badges(tmp_path: Path) -> None:
+    """搜索结果卡片展示 caption 摘要/tags、物体标签、人物标签与来源 chips。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    app, photo_id = _search_album_app(tmp_path)
+
+    payload = {
+        "query": "妈妈 猫 星巴克",
+        "parsed": {"place_filter": None, "media_filter": None,
+                   "semantic_query": "猫 星巴克", "person_filter": "妈妈"},
+        "encoder_available": True,
+        "reason": None,
+        "reason_code": None,
+        "total": 1,
+        "filtered_low_score_count": 0,
+        "include_weak": False,
+        "indexed_photos": 10,
+        "indexed_videos": 0,
+        "indexed_video_frames": 0,
+        "known_places": [],
+        "known_persons": ["妈妈"],
+        "items": [
+            {
+                "photo_id": photo_id,
+                "media_kind": "photo",
+                "score": 0.82,
+                "best_offset_ms": None,
+                "place": None,
+                "caption_summary": "街角咖啡店招牌",
+                "caption_tags": ["咖啡", "星巴克"],
+                "match_sources": ["vector", "fts", "object", "person"],
+                "matched_objects": ["猫", "长颈鹿"],
+                "persons": ["妈妈"],
+            }
+        ],
+    }
+
+    with TestClient(app) as client, playwright.sync_playwright() as p:
+        browser = _launch_browser(p)
+        context = browser.new_context(viewport={"width": 1200, "height": 760})
+        page = context.new_page()
+
+        def serve(route: Any) -> None:
+            req = route.request
+            url = req.url
+            if "/api/search?" in url or url.endswith("/api/search"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(payload).encode("utf-8"),
+                )
+                return
+            if url.endswith("/api/search/status"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(_search_status_payload("done")).encode("utf-8"),
+                )
+                return
+            _proxy_route(client, route)
+
+        page.route("**/*", serve)
+        page.goto("http://localhost/#/album")
+        expect(page.locator("#grid-view")).to_be_visible()
+        page.locator("#album-search-input").fill("妈妈 猫 星巴克")
+        page.locator("#album-search-input").press("Enter")
+
+        card = page.locator("#timeline .photo").first
+        expect(card).to_be_visible()
+        meta = card.locator(".photo-search-meta")
+        expect(meta).to_be_visible()
+        expect(meta).to_contain_text("街角咖啡店招牌")
+        expect(meta).to_contain_text("#咖啡")
+        expect(meta).to_contain_text("#星巴克")
+        expect(meta.locator(".photo-search-source")).to_have_count(4)
+        source_texts = meta.locator(".photo-search-source").all_text_contents()
+        assert source_texts == ["语义", "文字", "物体", "人物"]
+        expect(meta.locator(".photo-search-object")).to_have_count(2)
+        expect(meta).to_contain_text("物体: 猫")
+        expect(meta).to_contain_text("物体: 长颈鹿")
+        expect(meta.locator(".photo-search-person")).to_have_count(1)
+        expect(meta).to_contain_text("人物: 妈妈")
+        context.close()
+        browser.close()
+
+
 # ------------------------------------------------------- v0.4 独立视频裁剪与统一落地
 
 
@@ -2152,7 +2638,7 @@ def test_video_trim_darkroom_shortcuts_lock_input_loop_and_reload(
         assert by_name["IMG_2001.JPG"]["has_live"] is True
         assert video_path.stat().st_size == 5000
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1100, "height": 700})
         page = context.new_page()
 
@@ -2360,7 +2846,7 @@ def test_video_trim_overview_shows_pending_trims_and_badge(
         estimated = int(put.json()["estimated_saved_bytes"])
         assert estimated > 0
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
 
@@ -2435,7 +2921,7 @@ def test_video_trim_trash_and_purge_modal_unified_apply(
         assert put.status_code == 200
         estimated = int(put.json()["estimated_saved_bytes"])
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
 
@@ -2521,7 +3007,7 @@ def test_video_filmstrip_free_scrub_and_handle_drag_trim(
         items = [ph for g in session["groups"] for ph in g["photos"]]
         video_id = next(ph["id"] for ph in items if ph["media_kind"] == "video")
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1100, "height": 700})
         page = context.new_page()
 
@@ -2734,7 +3220,7 @@ def test_darkroom_adjacent_independent_videos_prefetch_next_filmstrip(
         ]
         assert len(video_ids) == 3
 
-        browser = p.chromium.launch(channel="msedge")
+        browser = _launch_browser(p)
         context = browser.new_context(viewport={"width": 1100, "height": 700})
         page = context.new_page()
 

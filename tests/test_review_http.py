@@ -1992,6 +1992,60 @@ def test_search_index_auto_queue_and_pause_resume(tmp_path: Path) -> None:
         assert weak["include_weak"] is True
 
 
+def test_search_encoder_reuses_instance_across_requests_and_profile_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未注入 semantic_encoder 时，同一档位连续搜索复用实例；切换档位后刷新（v0.5.1 Track B）。"""
+    from cull import config, hardware, semantic
+
+    cfg_file = tmp_path / "encoder-cache-config.json"
+    monkeypatch.setenv(config.CONFIG_ENV, str(cfg_file))
+    folder = tmp_path / "encoder-cache-album"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (240, 10, 10)).save(folder / "a.jpg", "JPEG")
+    db = tmp_path / "encoder-cache.sqlite"
+    index.scan_folder(folder, db)
+    group.rebuild(db, window_s=10)
+
+    created: list[tuple[str, str, str]] = []
+
+    def fake_default_encoder(
+        profile: hardware.VisionProfile | None = None, model_dir: Path | None = None
+    ) -> _HttpFakeEncoder:
+        active = hardware.resolve_vision_profile("auto") if profile is None else profile
+        created.append(
+            (active.tier, active.semantic_backend, active.semantic_model_kind)
+        )
+        return _HttpFakeEncoder(available=True)
+
+    monkeypatch.setattr(semantic, "default_encoder", fake_default_encoder)
+
+    with TestClient(
+        create_app(db, tmp_path / "encoder-cache-thumbs", auto_index_search=False)
+    ) as tc:
+        first = tc.get("/api/search", params={"q": "海边"})
+        second = tc.get("/api/search", params={"q": "海边"})
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert first.json()["reason_code"] == "index_empty"
+        assert len(created) == 1, "同一档位连续搜索不应重复构造 encoder"
+
+        switched = tc.post("/api/search/profile", json={"vision_tier": "light"})
+        assert switched.status_code == 200
+        third = tc.get("/api/search", params={"q": "海边"})
+        fourth = tc.get("/api/search", params={"q": "海边"})
+        assert third.status_code == 200
+        assert fourth.status_code == 200
+        assert len(created) == 2, "切换档位后应只重建一次 encoder"
+        assert created[-1][0] == "light"
+
+        # 再切回默认 auto 命中已缓存实例，不重复构造
+        tc.post("/api/search/profile", json={"vision_tier": "auto"})
+        fifth = tc.get("/api/search", params={"q": "海边"})
+        assert fifth.status_code == 200
+        assert len(created) == 2
+
+
 def test_search_profile_status_and_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

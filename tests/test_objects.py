@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -175,3 +177,63 @@ def test_yolo_detector_missing_is_safely_unavailable(
     assert report.available is False
     assert report.reason is not None
     assert report.photos_computed == 0
+
+
+def test_yolo_requires_local_weights_before_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """依赖已装但本地权重缺失：不可用且绝不调用 YOLO() 触发下载。"""
+    import types
+
+    created: list[str] = []
+
+    class FakeYOLO:
+        def __init__(self, path: str) -> None:
+            created.append(path)
+
+    fake_module = types.ModuleType("ultralytics")
+    fake_module.YOLO = FakeYOLO  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ultralytics", fake_module)
+    monkeypatch.setattr(objects, "_ultralytics_installed", lambda: True)
+    monkeypatch.setenv("CULL_YOLO_MODEL_DIR", str(tmp_path / "missing-yolo"))
+
+    detector = objects.YoloObjectDetector()
+    assert detector.is_available() is False
+    with pytest.raises(RuntimeError, match=r"本地.*权重"):
+        detector.detect_objects(Image.new("RGB", (8, 8), (1, 2, 3)))
+    assert created == []
+
+
+def test_yolo_available_with_local_weights_passes_local_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本地 YOLO 权重就绪时放行，并把本地路径传给 YOLO()。"""
+    import types
+
+    weights_dir = tmp_path / "yolo-weights"
+    weights_dir.mkdir()
+    weight_path = weights_dir / "yolo11n.pt"
+    weight_path.write_bytes(b"weights")
+    created: list[str] = []
+
+    class FakeModel:
+        def predict(self, **kwargs: Any) -> list[Any]:
+            return []
+
+    class FakeYOLO:
+        def __init__(self, path: str) -> None:
+            created.append(path)
+
+        def predict(self, **kwargs: Any) -> list[Any]:
+            return FakeModel().predict(**kwargs)
+
+    fake_module = types.ModuleType("ultralytics")
+    fake_module.YOLO = FakeYOLO  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ultralytics", fake_module)
+    monkeypatch.setattr(objects, "_ultralytics_installed", lambda: True)
+    monkeypatch.setenv("CULL_YOLO_MODEL_DIR", str(weights_dir))
+
+    detector = objects.YoloObjectDetector()
+    assert detector.is_available() is True
+    assert detector.detect_objects(Image.new("RGB", (8, 8), (1, 2, 3))) == []
+    assert created == [str(weight_path.resolve())]

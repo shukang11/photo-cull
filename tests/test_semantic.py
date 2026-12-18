@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -875,6 +876,55 @@ def test_mlx_onnx_encoder_parity_and_fallback(
         onnx_text = real_onnx.encode_text("a beach at sunset")
         text_cos = sum(a * b for a, b in zip(mlx_text, onnx_text, strict=True))
         assert text_cos >= 0.99
+
+
+def test_mlx_prepare_images_reuses_preprocessing_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预处理线程池应跨 batch 复用，而不是每次 encode_images 新建。"""
+    from cull import semantic_mlx
+
+    created: list[Any] = []
+    shutdowns: list[tuple[bool, bool]] = []
+
+    class FakeExecutor:
+        def __init__(
+            self, *, max_workers: int | None = None, thread_name_prefix: str = ""
+        ) -> None:
+            self.max_workers = max_workers
+            self.thread_name_prefix = thread_name_prefix
+            self.map_calls = 0
+            created.append(self)
+
+        def map(self, fn: Any, items: Any) -> list[Any]:
+            self.map_calls += 1
+            return [fn(item) for item in items]
+
+        def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+            shutdowns.append((wait, cancel_futures))
+
+    class FakeMx:
+        def array(self, value: Any) -> Any:
+            return value
+
+    monkeypatch.setattr(semantic_mlx, "ThreadPoolExecutor", FakeExecutor)
+    encoder = semantic_mlx.MlxSiglip2Encoder(model_dir=tmp_path / "no-weights")
+    encoder._mx = FakeMx()
+    images = [
+        Image.new("RGB", (224, 224), (10, 20, 30)),
+        Image.new("RGB", (224, 224), (40, 50, 60)),
+    ]
+    first = encoder._prepare_images(images)
+    second = encoder._prepare_images(images)
+    assert len(created) == 1
+    assert created[0].map_calls == 2
+    assert first.shape == (2, 3, 224, 224)
+    assert second.shape == (2, 3, 224, 224)
+    encoder.close()
+    assert shutdowns == [(True, True)]
+    assert encoder._prep_executor is None
+    encoder.close()
+    assert len(shutdowns) == 1
 
 
 def test_index_semantic_cross_video_batching(tmp_path: Path) -> None:

@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import math
+import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -64,6 +66,8 @@ class MlxSiglip2Encoder:
         self._vision_ready = False
         self._compiled_vision: dict[tuple[int, ...], Any] = {}
         self._compile_disabled = False
+        self._prep_lock = threading.Lock()
+        self._prep_executor: ThreadPoolExecutor | None = None
 
     def _weights_dir(self) -> Path:
         return resolve_siglip2_dir(self._model_dir)
@@ -418,16 +422,34 @@ class MlxSiglip2Encoder:
         arr = (np.asarray(rgb, dtype=np.float32) / 255.0 - 0.5) / 0.5
         return np.transpose(arr, (2, 0, 1)).astype(np.float16, copy=False)
 
+    def _prep_pool(self) -> ThreadPoolExecutor:
+        """懒创建并复用预处理线程池，避免每批新建线程。"""
+        with self._prep_lock:
+            if self._prep_executor is None:
+                self._prep_executor = ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="cull-mlx-prep"
+                )
+            return self._prep_executor
+
+    def close(self) -> None:
+        """释放预处理线程池；可重复调用。"""
+        with self._prep_lock:
+            executor = self._prep_executor
+            self._prep_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
     def _prepare_images(self, images: Sequence[Image.Image]) -> Any:
         import numpy as np
 
         count = len(images)
         if count > 1:
-            workers = min(8, count)
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="cull-mlx-prep"
-            ) as executor:
-                batch = list(executor.map(self._prepare_one_image, images))
+            executor = self._prep_pool()
+            batch = list(executor.map(self._prepare_one_image, images))
         elif count == 1:
             batch = [self._prepare_one_image(images[0])]
         else:

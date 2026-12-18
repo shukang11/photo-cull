@@ -585,7 +585,27 @@ def create_app(
     """
     model_setup_lock = threading.Lock()
     video_setup_lock = threading.Lock()
+    encoder_cache_lock = threading.Lock()
+    encoder_cache: dict[tuple[object, ...], semantic.SemanticEncoder] = {}
     progress = _ProgressTracker()
+
+    def _resolve_semantic_encoder(
+        profile: hardware.VisionProfile,
+    ) -> semantic.SemanticEncoder:
+        if semantic_encoder is not None:
+            return semantic_encoder
+        cache_key = (
+            profile.tier,
+            profile.semantic_backend,
+            profile.semantic_model_kind,
+            str(semantic.resolve_siglip2_dir()),
+        )
+        with encoder_cache_lock:
+            cached = encoder_cache.get(cache_key)
+            if cached is None:
+                cached = semantic.default_encoder(profile)
+                encoder_cache[cache_key] = cached
+            return cached
     active_video_backend = (
         video.default_backend() if video_backend is None else video_backend
     )
@@ -971,11 +991,7 @@ def create_app(
         database, _ = workspace.require_loaded()
         cfg = config.load()
         profile = hardware.resolve_vision_profile(cfg.vision_tier)
-        active_encoder = (
-            semantic_encoder
-            if semantic_encoder is not None
-            else semantic.default_encoder(profile)
-        )
+        active_encoder = _resolve_semantic_encoder(profile)
         report_obj = semantic.search_library(
             database,
             query=q,
@@ -1036,11 +1052,7 @@ def create_app(
         cfg = config.load()
         profile = hardware.resolve_vision_profile(cfg.vision_tier)
         payload: dict[str, object] = dict(index_worker.status(database))
-        payload["encoder_available"] = (
-            semantic_encoder.is_available()
-            if semantic_encoder is not None
-            else semantic.default_encoder(profile).is_available()
-        )
+        payload["encoder_available"] = _resolve_semantic_encoder(profile).is_available()
         active_describer = (
             vlm_describer
             if vlm_describer is not None

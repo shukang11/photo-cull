@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ _FAST_PHOTO_SUFFIXES: Final = frozenset({".jpg", ".jpeg", ".heic", ".heif"})
 _VIDEO_SUFFIXES: Final = frozenset({".mov", ".mp4", ".m4v"})
 _TAG_SPLIT_RE: Final = re.compile(r"[,，、;；\n]+")
 _FENCE_RE: Final = re.compile(r"^```(?:json|JSON)?\s*$")
+_VLM_MODEL_DIR_ENV: Final = "CULL_VLM_MODEL_DIR"
+_VLM_WEIGHT_SUFFIXES: Final = frozenset({".safetensors", ".npz", ".bin", ".pt"})
 
 _VLM_PROMPT: Final = (
     "你是本地照片归档助手。只根据画面中可观察到的事实输出 JSON，不要评价美感。"
@@ -240,23 +243,61 @@ def _mlx_vlm_installed() -> bool:
         return False
 
 
+def _has_local_vlm_weights(path: Path) -> bool:
+    """本地 VLM 目录需含 config.json 与至少一个常见权重文件，避免空目录误判可用。"""
+    try:
+        if not path.is_dir() or not (path / "config.json").is_file():
+            return False
+        return any(
+            child.is_file()
+            and child.suffix.lower() in _VLM_WEIGHT_SUFFIXES
+            and child.stat().st_size > 0
+            for child in path.iterdir()
+        )
+    except OSError:
+        return False
+
+
 class MlxVlmDescriber:
     """Apple Silicon 上的 MLX VLM 后端（延迟导入 ``mlx_vlm``）。
 
-    未安装可选 ``vlm`` 依赖或 ``model_kind`` 为空时 ``is_available()`` 为 False，
-    绝不联网下载权重。只有真正调用 ``describe_image`` 时才导入并加载模型。
+    未安装可选 ``vlm`` 依赖、``model_kind`` 为空或本地权重缺失时
+    ``is_available()`` 为 False，绝不联网下载权重；只有真正调用
+    ``describe_image`` 时才导入并加载本地模型目录。
     """
 
-    def __init__(self, model_kind: str) -> None:
+    def __init__(self, model_kind: str, *, model_dir: Path | None = None) -> None:
         self.kind = model_kind.strip()
+        self._model_dir = model_dir
         self._model: Any = None
         self._processor: Any = None
         self._loaded = False
 
-    def is_available(self) -> bool:
+    def _local_model_path(self) -> Path | None:
         if not self.kind:
-            return False
-        return _mlx_vlm_installed()
+            return None
+        direct = Path(self.kind).expanduser()
+        if _has_local_vlm_weights(direct):
+            return direct.resolve()
+        configured = self._model_dir
+        if configured is None:
+            env_dir = os.environ.get(_VLM_MODEL_DIR_ENV)
+            if env_dir:
+                configured = Path(env_dir).expanduser()
+        if configured is not None:
+            explicit = configured.expanduser()
+            if _has_local_vlm_weights(explicit):
+                return explicit.resolve()
+            nested = explicit / self.kind
+            if _has_local_vlm_weights(nested):
+                return nested.resolve()
+        default = Path.home() / ".cache" / "cull" / "models" / "vlm" / self.kind
+        if _has_local_vlm_weights(default):
+            return default.resolve()
+        return None
+
+    def is_available(self) -> bool:
+        return bool(self.kind) and _mlx_vlm_installed() and self._local_model_path() is not None
 
     def _ensure_loaded(self) -> tuple[Any, Any]:
         if self._loaded:
@@ -265,21 +306,27 @@ class MlxVlmDescriber:
             raise RuntimeError("未配置 VLM 模型")
         if not _mlx_vlm_installed():
             raise RuntimeError("尚未安装可选 VLM 后端，请运行：uv sync --extra vlm")
+        local_path = self._local_model_path()
+        if local_path is None:
+            raise RuntimeError(
+                f"本地缺少 VLM 模型权重：{self.kind}"
+                f"（请预置本地模型目录并设置 {_VLM_MODEL_DIR_ENV}）"
+            )
         module = importlib.import_module("mlx_vlm")
-        loaded = module.load(self.kind)
+        loaded = module.load(str(local_path))
         if isinstance(loaded, tuple) and len(loaded) == 2:
             self._model, self._processor = loaded
         else:
             self._model = loaded
-            self._processor = getattr(module, "load_processor", lambda _k: None)(self.kind)
+            self._processor = getattr(module, "load_processor", lambda _k: None)(
+                str(local_path)
+            )
         self._loaded = True
         return self._model, self._processor
 
     def describe_image(
         self, image: Image.Image, *, is_contact_sheet: bool = False
     ) -> CaptionResult:
-        if not self.is_available():
-            raise RuntimeError("VLM 后端不可用")
         model, processor = self._ensure_loaded()
         module = importlib.import_module("mlx_vlm")
         prompt = _VLM_CONTACT_SHEET_PROMPT if is_contact_sheet else _VLM_PROMPT

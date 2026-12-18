@@ -400,6 +400,50 @@ def _build_keyframe_ffmpeg_cmd(
     return cmd
 
 
+def _build_trim_ffmpeg_cmd(
+    exe: str,
+    source: Path,
+    dest: Path,
+    *,
+    start_ms: int,
+    end_ms: int,
+) -> list[str]:
+    """构造无损裁剪命令：保留 QuickTime 自定义 metadata 并避免结构 tag 重复。"""
+    return [
+        exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start_ms / 1000:.3f}",
+        "-to",
+        f"{end_ms / 1000:.3f}",
+        "-i",
+        str(source),
+        "-c",
+        "copy",
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-map_metadata",
+        "0",
+        # mov/mp4 muxer 默认会丢弃 com.apple.quicktime.* 等自定义 mdta tag；
+        # use_metadata_tags 才能写入。同时清空会被 muxer 重复写入的结构 tag，
+        # 避免 major_brand / minor_version / compatible_brands 出现拼接重复。
+        "-metadata",
+        "major_brand=",
+        "-metadata",
+        "minor_version=",
+        "-metadata",
+        "compatible_brands=",
+        "-movflags",
+        "+faststart+use_metadata_tags",
+        str(dest),
+    ]
+
+
 def _scale_filter_for_transcode(duration_ms: int | None) -> str:
     """超过 60 秒的长视频短边上限 720p；短视频保持原分辨率并确保偶数宽高。"""
     if duration_ms is not None and duration_ms > LONG_VIDEO_THRESHOLD_MS:
@@ -751,30 +795,9 @@ class FfmpegVideoBackend:
             raise VideoUnavailableError(msg)
         exe = _ffmpeg_executable()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            exe,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{start_ms / 1000:.3f}",
-            "-to",
-            f"{end_ms / 1000:.3f}",
-            "-i",
-            str(source),
-            "-c",
-            "copy",
-            "-map",
-            "0:v?",
-            "-map",
-            "0:a?",
-            "-map_metadata",
-            "0",
-            "-movflags",
-            "+faststart",
-            str(dest),
-        ]
+        cmd = _build_trim_ffmpeg_cmd(
+            exe, source, dest, start_ms=start_ms, end_ms=end_ms
+        )
         try:
             completed = subprocess.run(
                 cmd,

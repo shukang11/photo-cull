@@ -96,6 +96,8 @@ class SearchIndexWorker:
         self._face_detector = face_detector
         self._object_detector = object_detector
         self._lock = threading.Lock()
+        self._encoder_lock = threading.Lock()
+        self._encoder_cache: dict[tuple[object, ...], semantic.SemanticEncoder] = {}
         self._statuses: dict[str, dict[str, object]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._pause_events: dict[str, threading.Event] = {}
@@ -112,7 +114,18 @@ class SearchIndexWorker:
         if self._encoder is not None:
             return self._encoder
         active_profile = self._current_profile() if profile is None else profile
-        return semantic.default_encoder(active_profile, self._model_dir)
+        cache_key = (
+            active_profile.tier,
+            active_profile.semantic_backend,
+            active_profile.semantic_model_kind,
+            str(semantic.resolve_siglip2_dir(self._model_dir)),
+        )
+        with self._encoder_lock:
+            cached = self._encoder_cache.get(cache_key)
+            if cached is None:
+                cached = semantic.default_encoder(active_profile, self._model_dir)
+                self._encoder_cache[cache_key] = cached
+            return cached
 
     def _encoder_available(self) -> bool:
         return self._active_encoder().is_available()

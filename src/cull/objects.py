@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from PIL import Image
 from cull import imaging, store, thumbs
 
 DEFAULT_MIN_CONFIDENCE: Final = 0.35
+_YOLO_MODEL_DIR_ENV: Final = "CULL_YOLO_MODEL_DIR"
 _FAST_PHOTO_SUFFIXES: Final = frozenset({".jpg", ".jpeg", ".heic", ".heif"})
 _VIDEO_SUFFIXES: Final = frozenset({".mov", ".mp4", ".m4v"})
 _OBJECT_THUMB_SIZES: Final = (224, 256, 320, 384, 512, 640, 960, 1280, 1600)
@@ -255,30 +257,62 @@ def _ultralytics_installed() -> bool:
 
 
 class YoloObjectDetector:
-    """基于 ultralytics YOLO 的懒加载物体检测器（未安装时安全不可用）。"""
+    """基于 ultralytics YOLO 的懒加载物体检测器（未安装或本地权重缺失时安全不可用）。"""
 
-    def __init__(self, *, model_name: str = "yolo11n.pt") -> None:
+    def __init__(
+        self, *, model_name: str = "yolo11n.pt", model_dir: Path | None = None
+    ) -> None:
         self._model_name = model_name
+        self._model_dir = model_dir
         self.kind = f"yolo-{Path(model_name).stem}/1"
         self._model: Any = None
 
+    def _resolve_model_path(self) -> Path | None:
+        candidate = Path(self._model_name).expanduser()
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate.resolve()
+        except OSError:
+            return None
+        if candidate.is_absolute():
+            return None
+        configured = self._model_dir
+        if configured is None:
+            env_dir = os.environ.get(_YOLO_MODEL_DIR_ENV)
+            configured = (
+                Path(env_dir).expanduser()
+                if env_dir
+                else Path.home() / ".cache" / "cull" / "models" / "ultralytics"
+            )
+        path = configured.expanduser() / self._model_name
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path.resolve()
+        except OSError:
+            return None
+        return None
+
     def is_available(self) -> bool:
-        return _ultralytics_installed()
+        return _ultralytics_installed() and self._resolve_model_path() is not None
 
     def _ensure_loaded(self) -> Any:
         if self._model is not None:
             return self._model
-        if not self.is_available():
+        if not _ultralytics_installed():
             raise RuntimeError("尚未安装可选物体检测后端 ultralytics")
+        model_path = self._resolve_model_path()
+        if model_path is None:
+            raise RuntimeError(
+                f"本地缺少 YOLO 权重：{self._model_name}"
+                f"（请预置本地权重并设置 {_YOLO_MODEL_DIR_ENV}）"
+            )
         module = importlib.import_module("ultralytics")
-        self._model = module.YOLO(self._model_name)
+        self._model = module.YOLO(str(model_path))
         return self._model
 
     def detect_objects(
         self, image: Image.Image, *, min_confidence: float = DEFAULT_MIN_CONFIDENCE
     ) -> list[DetectedObject]:
-        if not self.is_available():
-            raise RuntimeError("物体检测后端不可用")
         model = self._ensure_loaded()
         rgb = image if image.mode == "RGB" else image.convert("RGB")
         results = model.predict(

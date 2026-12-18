@@ -663,3 +663,45 @@ def test_extract_keyframes_videotoolbox_fallback(
         )
     finally:
         video.clear_hwaccel_cache()
+
+
+def test_trim_copy_command_preserves_quicktime_metadata_tags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """无损裁剪命令必须保留自定义 QuickTime metadata（v0.5.1 Track A）。"""
+    source = tmp_path / "IMG_0001.MOV"
+    source.write_bytes(b"source-video")
+    dest = tmp_path / "IMG_0001_trim.MOV"
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if "-ss" in cmd:
+            Path(cmd[-1]).write_bytes(b"trimmed-video")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        stderr = (
+            "Duration: 00:00:05.02, start: 0.000000, bitrate: 0 kb/s\n"
+            "  Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le, 3840x2160\n"
+            "    com.apple.quicktime.creationdate: 2026-08-30T14:57:42+0800\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(video.FfmpegVideoBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(video, "_ffmpeg_executable", lambda: "ffmpeg")
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+
+    result = video.FfmpegVideoBackend().trim_copy(
+        source, dest, start_ms=1_000, end_ms=6_000
+    )
+
+    trim_cmd = calls[0]
+    assert trim_cmd.count("-map_metadata") == 1
+    assert trim_cmd[trim_cmd.index("-map_metadata") + 1] == "0"
+    movflags = trim_cmd[trim_cmd.index("-movflags") + 1]
+    flags = set(movflags.lstrip("+").split("+"))
+    assert {"faststart", "use_metadata_tags"} <= flags
+    # 结构 tag 必须显式清空，否则 use_metadata_tags 会把 ftyp/mvhd 字段重复写成 mdta
+    for structural in ("major_brand=", "minor_version=", "compatible_brands="):
+        assert structural in trim_cmd
+    assert result.taken == "2026-08-30T14:57:42"
+    assert result.duration_ms == 5_020
