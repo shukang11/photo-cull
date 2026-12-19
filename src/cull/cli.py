@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -22,9 +23,10 @@ from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from importlib.metadata import version as distribution_version
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 from cull import (
+    brief,
     cluster,
     config,
     decisions,
@@ -182,6 +184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 # 已知失败的唯一映射表：每个 handler 不再自己 try/except（模块契约第二节，坏味道 3）。
 _KNOWN_FAILURES: tuple[tuple[type[Exception], str, ExitCode], ...] = (
     (_UsageError, "usage", ExitCode.USAGE),
+    (brief.BriefNotFoundError, "not_found", ExitCode.ERROR),
+    (brief.BriefDatabaseError, "io", ExitCode.ERROR),
     (decisions.UnknownPhotoError, "state", ExitCode.ERROR),
     (decisions.UnknownDecisionError, "state", ExitCode.ERROR),
     (decisions.AlreadyUndoneError, "state", ExitCode.ERROR),
@@ -729,6 +733,85 @@ def _run_show(args: argparse.Namespace, fmt: OutputFormat, started: float) -> in
     return int(ExitCode.OK)
 
 
+def _run_brief(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
+    db_path = _resolve_db_path(args)
+    gap = float(args.chapter_gap_hours)
+    if not math.isfinite(gap) or gap <= 0:
+        raise _UsageError("--chapter-gap-hours 必须大于 0")
+
+    if args.chapter is not None:
+        if args.top_k is not None or args.reps is not None:
+            raise _UsageError("--chapter 不能与 --top-k / --reps 同时使用")
+        media = "all" if args.media is None else str(args.media)
+        if media not in brief.MEDIA_FILTERS:
+            raise _UsageError(f"不支持的 --media：{media}")
+        starred_only = bool(args.starred_only) if args.starred_only is not None else False
+        limit = 100 if args.limit is None else int(args.limit)
+        if limit < 1:
+            raise _UsageError("--limit 必须 >= 1")
+        scope = cast(brief.Scope, args.scope)
+        _progress(f"brief: 展开章节 {args.chapter}（scope={scope}，db {db_path}）")
+        data = brief.build_chapter(
+            db_path,
+            chapter_id=str(args.chapter),
+            chapter_gap_hours=gap,
+            scope=scope,
+            media=media,
+            starred_only=starred_only,
+            limit=limit,
+        )
+        chapter = cast(dict[str, object], data["chapter"])
+        chapter_counts = cast(dict[str, int], chapter["counts"])
+        summary = (
+            f"brief: 章节 {data['chapter_id']}（scope={scope}，gap={gap:g}h）"
+            f"返回 {data['returned']}/{data['total']} 条"
+            f"（media={media}，starred_only={'true' if starred_only else 'false'}，"
+            f"limit={limit}，truncated={'true' if data['truncated'] else 'false'}）；"
+            f"章节内共 {chapter_counts['total']} 条"
+        )
+        _emit(fmt, "brief", data, summary, started)
+        return int(ExitCode.OK)
+
+    if args.media is not None or args.starred_only is not None or args.limit is not None:
+        raise _UsageError("--media / --starred-only / --limit 只能与 --chapter 一起使用")
+    top_k = 10 if args.top_k is None else int(args.top_k)
+    if top_k < 1:
+        raise _UsageError("--top-k 必须 >= 1")
+    reps = 3 if args.reps is None else int(args.reps)
+    if reps < 0:
+        raise _UsageError("--reps 必须 >= 0")
+    scope = cast(brief.Scope, args.scope)
+    _progress(f"brief: 生成图库画像（scope={scope}，db {db_path}）")
+    data = brief.build_brief(
+        db_path,
+        scope=scope,
+        chapter_gap_hours=gap,
+        top_k=top_k,
+        reps=reps,
+    )
+    totals = cast(dict[str, int], data["totals"])
+    overview = cast(dict[str, object], data["overview"])
+    scope_count = cast(dict[str, int], overview["scope_count"])
+    library = cast(dict[str, int], overview["library"])
+    technical = cast(dict[str, object], data["technical"])
+    duration = cast(dict[str, int], technical["duration"])
+    summary = "\n".join(
+        [
+            f"brief: scope={scope}，素材 {scope_count['total']}"
+            f"（照片 {scope_count['photos']} / 视频 {scope_count['videos']}），"
+            f"章节 {totals['chapters']}，地点 {totals['places']}，"
+            f"人物 {totals['persons']}，主题 {totals['themes']}",
+            f"  library: total={library['total']} usable={library['usable']}"
+            f" dropped={library['dropped']} quarantined={library['quarantined']}"
+            f" missing={library['missing']}",
+            f"  technical: 视频 {duration['videos']}，"
+            f"净时长 {duration['net_ms']}ms / 总时长 {duration['total_ms']}ms",
+        ]
+    )
+    _emit(fmt, "brief", data, summary, started)
+    return int(ExitCode.OK)
+
+
 def _run_index_search(args: argparse.Namespace, fmt: OutputFormat, started: float) -> int:
     db_path = Path(args.db)
     _progress(f"index-search: 回填场地与计算语义索引（db {db_path}）")
@@ -784,6 +867,7 @@ _HANDLERS: dict[str, _Handler] = {
     "search": _run_search,
     "places": _run_places,
     "show": _run_show,
+    "brief": _run_brief,
     "index-search": _run_index_search,
 }
 
@@ -799,7 +883,7 @@ _HELP_EPILOG = """\
 
 高级 / 脚本命令（均支持 --format json，用 cull <子命令> --help 查看详情）：
   scan / group / embed / model / rate / review / report / decide / purge / restore
-  search / places / show / index-search
+  search / places / show / brief / index-search
 """
 
 
@@ -1104,6 +1188,68 @@ def _build_parser() -> argparse.ArgumentParser:
     show_command.add_argument(        "--folder",
         default=None,
         help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
+
+    brief_command = commands.add_parser(
+        "brief",
+        parents=[common],
+        description="只读图库画像：可用素材盘子、章节、索引覆盖、地点/人物/主题与技术分布",
+    )
+    brief_command.add_argument("--db", default=None, help="SQLite 数据库路径")
+    brief_command.add_argument(
+        "--folder",
+        default=None,
+        help="照片根目录（自动定位 .cull/cull.sqlite）",
+    )
+    brief_command.add_argument(
+        "--scope",
+        choices=("usable", "all"),
+        default="usable",
+        help="宏观聚合范围（默认 usable：排除 dropped 与隔离；all：全库活跃+隔离）",
+    )
+    brief_command.add_argument(
+        "--chapter-gap-hours",
+        dest="chapter_gap_hours",
+        type=float,
+        default=6.0,
+        help="相邻素材间隔大于此小时数切新章（默认 6，必须 > 0）",
+    )
+    brief_command.add_argument(
+        "--top-k",
+        dest="top_k",
+        type=int,
+        default=None,
+        help="places/persons/themes 最多返回条数（默认 10，>= 1）",
+    )
+    brief_command.add_argument(
+        "--reps",
+        type=int,
+        default=None,
+        help="章节/地点/人物/主题附带代表素材指针数（默认 3，>= 0）",
+    )
+    brief_command.add_argument(
+        "--chapter",
+        default=None,
+        help="切换为章节展开模式（如 ch-01、undated）",
+    )
+    brief_command.add_argument(
+        "--media",
+        choices=("all", "video", "photo"),
+        default=None,
+        help="章节展开按媒体类型过滤（默认 all，仅与 --chapter 组合）",
+    )
+    brief_command.add_argument(
+        "--starred-only",
+        dest="starred_only",
+        action="store_true",
+        default=None,
+        help="章节展开仅返回有生效 star 标记的素材（仅与 --chapter 组合）",
+    )
+    brief_command.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="章节展开最多返回镜头条数（默认 100，>= 1，仅与 --chapter 组合）",
     )
 
     index_search_command = commands.add_parser(
