@@ -96,6 +96,9 @@ class IndexedPhoto:
     media_kind: store.MediaKind = "photo"
     duration_ms: int | None = None
     video_codec: str | None = None
+    fps: float | None = None
+    hdr_format: str | None = None
+    has_audio: bool | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -115,6 +118,9 @@ class IndexedPhoto:
             "media_kind": self.media_kind,
             "duration_ms": self.duration_ms,
             "video_codec": self.video_codec,
+            "fps": self.fps,
+            "hdr_format": self.hdr_format,
+            "has_audio": self.has_audio,
         }
 
 
@@ -298,6 +304,9 @@ def scan_folder(
                 media_kind: store.MediaKind = "video"
                 duration_ms = None if meta is None else meta.duration_ms
                 video_codec = None if meta is None else meta.codec
+                fps = None if meta is None else meta.fps
+                hdr_format = None if meta is None else meta.hdr_format
+                has_audio = None if meta is None else meta.has_audio
             else:
                 try:
                     facts = imaging.read_facts(path)
@@ -317,6 +326,9 @@ def scan_folder(
                 media_kind = "photo"
                 duration_ms = None
                 video_codec = None
+                fps = None
+                hdr_format = None
+                has_audio = None
 
             hashed += 1
             indexed = _upsert_photo(
@@ -330,6 +342,9 @@ def scan_folder(
                 media_kind=media_kind,
                 duration_ms=duration_ms,
                 video_codec=video_codec,
+                fps=fps,
+                hdr_format=hdr_format,
+                has_audio=has_audio,
             )
             if known is not None and known.missing_at is not None:
                 _sync_restored_on_rescan(db, indexed.id, now)
@@ -337,6 +352,7 @@ def scan_folder(
             tick()
 
         missing = _mark_missing(db, root, candidates, directory_skips, now)
+        _backfill_video_tech(db, active_video_backend)
         for record in _sync_companions(
             db,
             root,
@@ -643,7 +659,7 @@ def _known_photo(db: sqlite3.Connection, path: Path) -> _StoredPhoto | None:
     row = db.execute(
         "SELECT id, size, mtime_ns, content_hash, width, height, device_key, taken_local,"
         " taken_offset, taken_at_utc, subsec, subsec_known, metadata_extracted, missing_at,"
-        " media_kind, duration_ms, video_codec"
+        " media_kind, duration_ms, video_codec, fps, hdr_format, has_audio"
         " FROM photo WHERE path = ?",
         (str(path),),
     ).fetchone()
@@ -668,6 +684,9 @@ def _known_photo(db: sqlite3.Connection, path: Path) -> _StoredPhoto | None:
             media_kind=kind,
             duration_ms=row[15],
             video_codec=row[16],
+            fps=None if row[17] is None else float(row[17]),
+            hdr_format=None if row[18] is None else str(row[18]),
+            has_audio=None if row[19] is None else bool(row[19]),
         ),
         metadata_extracted=bool(row[12]),
         missing_at=None if row[13] is None else str(row[13]),
@@ -686,6 +705,9 @@ def _upsert_photo(
     media_kind: store.MediaKind = "photo",
     duration_ms: int | None = None,
     video_codec: str | None = None,
+    fps: float | None = None,
+    hdr_format: str | None = None,
+    has_audio: bool | None = None,
 ) -> IndexedPhoto:
     taken = facts.taken
     local, offset, utc, subsec, subsec_known = _taken_columns(taken)
@@ -695,9 +717,10 @@ def _upsert_photo(
             path, size, mtime_ns, content_hash, indexed_at,
             width, height, device_key,
             taken_local, taken_offset, taken_at_utc, subsec, subsec_known,
-            metadata_extracted, missing_at, media_kind, duration_ms, video_codec
+            metadata_extracted, missing_at, media_kind, duration_ms, video_codec,
+            fps, hdr_format, has_audio
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             size = excluded.size,
             mtime_ns = excluded.mtime_ns,
@@ -715,7 +738,10 @@ def _upsert_photo(
             missing_at = NULL,
             media_kind = excluded.media_kind,
             duration_ms = excluded.duration_ms,
-            video_codec = excluded.video_codec
+            video_codec = excluded.video_codec,
+            fps = excluded.fps,
+            hdr_format = excluded.hdr_format,
+            has_audio = excluded.has_audio
         RETURNING id
         """,
         (
@@ -735,6 +761,9 @@ def _upsert_photo(
             media_kind,
             duration_ms,
             video_codec,
+            fps,
+            hdr_format,
+            None if has_audio is None else int(has_audio),
         ),
     ).fetchone()
     if row is None:
@@ -757,7 +786,30 @@ def _upsert_photo(
         media_kind=media_kind,
         duration_ms=duration_ms,
         video_codec=video_codec,
+        fps=fps,
+        hdr_format=hdr_format,
+        has_audio=has_audio,
     )
+
+
+def _backfill_video_tech(
+    db: sqlite3.Connection, backend: video.VideoBackend
+) -> None:
+    """给旧库缺失底层视频元数据的活跃视频补探测，只填空缺列且静默降级。"""
+    if not backend.is_available():
+        return
+    for item in store.active_videos_missing_tech(db):
+        try:
+            meta = backend.probe(Path(item.path))
+        except (video.VideoUnavailableError, video.UnreadableVideoError, OSError):
+            continue
+        store.fill_missing_video_tech(
+            db,
+            item.photo_id,
+            fps=meta.fps,
+            hdr_format=meta.hdr_format,
+            has_audio=meta.has_audio,
+        )
 
 
 def _taken_from_mtime(mtime_ns: int) -> TakenAt:

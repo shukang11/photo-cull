@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from cli_harness import CullRun, json_payload
-from cull import decisions, group, group_review, marks, scores, signals, store
+from cull import decisions, group, group_review, index, marks, scores, signals, store, video
 from fixtures.make_library import LibraryManifest
+from test_video import FakeVideoBackend
 
 _CULL = Callable[[Sequence[str]], CullRun]
 
@@ -217,3 +218,139 @@ def test_scan_ignores_cull_trash_directory(
     assert result["data"]["stats"]["hashed"] == 23
     assert result["data"]["excluded"] == {"videos": 0, "png": 0, "raw": 0, "sidecars": 0}
     assert result["data"]["missing"] == []
+
+
+def _video_meta(*, fps: float | None, hdr: str | None, audio: bool | None) -> video.VideoMeta:
+    return video.VideoMeta(
+        width=1920,
+        height=1080,
+        duration_ms=12_500,
+        codec="hevc",
+        device="Apple|iPhone 15 Pro|",
+        taken=None,
+        fps=fps,
+        hdr_format=hdr,  # type: ignore[arg-type]
+        has_audio=audio,
+    )
+
+
+def test_old_library_video_tech_backfill_only_fills_nulls_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    clip = folder / "clip.mov"
+    clip.write_bytes(b"video-bytes")
+
+    db = tmp_path / "cull.sqlite"
+    legacy_backend = FakeVideoBackend(
+        meta_by_name={"clip.mov": _video_meta(fps=None, hdr=None, audio=None)}
+    )
+    first = index.scan_folder(folder, db, video_backend=legacy_backend)
+    assert first.exit_code == 0
+    video_id = first.photos[0].id
+
+    # 构造老库状态：已有 fps 非空（不能被覆盖），hdr/audio 缺失
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE photo SET fps = 24.0, hdr_format = NULL, has_audio = NULL,"
+            " indexed_at = 'legacy-indexed-at', content_hash = 'legacy-hash'"
+            " WHERE id = ?",
+            (video_id,),
+        )
+        conn.execute(
+            "INSERT INTO score (photo_id, signal, value, algo, computed_at)"
+            " VALUES (?, 'sharpness', 123.5, 'legacy-algo', 'legacy-time')",
+            (video_id,),
+        )
+        conn.execute(
+            "INSERT INTO photo_hash (photo_id, phash, algo, computed_at)"
+            " VALUES (?, ?, 'phash', 'legacy-time')",
+            (video_id, b"legacy-phash"),
+        )
+        conn.execute(
+            "INSERT INTO embedding (photo_id, kind, dim, vec, computed_at)"
+            " VALUES (?, 'siglip2-b16-224/1', 2, ?, 'legacy-time')",
+            (video_id, b"legacy-embedding"),
+        )
+        conn.execute(
+            "INSERT INTO video_frame_embedding (photo_id, offset_ms, kind, dim, vec, computed_at)"
+            " VALUES (?, 0, 'siglip2-b16-224/1', 2, ?, 'legacy-time')",
+            (video_id, b"legacy-frame-vector"),
+        )
+    thumb_cache = tmp_path / "thumbs" / "legacy.jpg"
+    thumb_cache.parent.mkdir(parents=True)
+    thumb_cache.write_bytes(b"legacy-thumbnail")
+    thumb_before = (thumb_cache.stat().st_mtime_ns, thumb_cache.read_bytes())
+
+    backend = FakeVideoBackend(
+        meta_by_name={"clip.mov": _video_meta(fps=29.97, hdr="hlg", audio=True)}
+    )
+    second = index.scan_folder(folder, db, video_backend=backend)
+    assert second.exit_code == 0
+    assert second.stats.hashed == 0
+    assert second.stats.unchanged == 1
+    assert backend.probe_calls == ["clip.mov"]
+
+    with sqlite3.connect(db) as conn:
+        row = conn.execute(
+            "SELECT fps, hdr_format, has_audio, indexed_at, content_hash, duration_ms"
+            " FROM photo WHERE id = ?",
+            (video_id,),
+        ).fetchone()
+        assert row == (24.0, "hlg", 1, "legacy-indexed-at", "legacy-hash", 12_500), (
+            "只补 NULL 列：已有 fps 必须保留，其它既有列不得被改写"
+        )
+        assert conn.execute(
+            "SELECT value, algo, computed_at FROM score WHERE photo_id = ?",
+            (video_id,),
+        ).fetchone() == (123.5, "legacy-algo", "legacy-time")
+        assert conn.execute(
+            "SELECT phash, algo, computed_at FROM photo_hash WHERE photo_id = ?",
+            (video_id,),
+        ).fetchone() == (b"legacy-phash", "phash", "legacy-time")
+        assert conn.execute(
+            "SELECT vec FROM embedding WHERE photo_id = ?", (video_id,)
+        ).fetchone() == (b"legacy-embedding",)
+        assert conn.execute(
+            "SELECT vec FROM video_frame_embedding WHERE photo_id = ?", (video_id,)
+        ).fetchone() == (b"legacy-frame-vector",)
+    assert (thumb_cache.stat().st_mtime_ns, thumb_cache.read_bytes()) == thumb_before
+
+    # 字段已齐全后再次扫描：不调用 probe，保持幂等
+    backend.probe_calls.clear()
+    third = index.scan_folder(folder, db, video_backend=backend)
+    assert third.exit_code == 0
+    assert third.stats.unchanged == 1
+    assert backend.probe_calls == []
+    with sqlite3.connect(db) as conn:
+        assert conn.execute(
+            "SELECT fps, hdr_format, has_audio FROM photo WHERE id = ?", (video_id,)
+        ).fetchone() == (24.0, "hlg", 1)
+
+
+def test_video_tech_backfill_probe_failure_is_silent_and_keeps_nulls(tmp_path: Path) -> None:
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    (folder / "broken.mov").write_bytes(b"video-bytes")
+    db = tmp_path / "cull.sqlite"
+
+    unavailable = FakeVideoBackend(available=False)
+    first = index.scan_folder(folder, db, video_backend=unavailable)
+    assert first.exit_code == 0
+    video_id = first.photos[0].id
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE photo SET duration_ms = 12_500 WHERE id = ?", (video_id,)
+        )
+
+    corrupt = FakeVideoBackend(corrupt_names={"broken.mov"})
+    second = index.scan_folder(folder, db, video_backend=corrupt)
+    assert second.exit_code == 0
+    assert second.skipped == ()
+    assert corrupt.probe_calls == ["broken.mov"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute(
+            "SELECT fps, hdr_format, has_audio FROM photo WHERE id = ?", (video_id,)
+        ).fetchone() == (None, None, None)
+        assert conn.execute("SELECT COUNT(*) FROM scan_skip").fetchone() == (0,)

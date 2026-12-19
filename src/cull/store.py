@@ -41,6 +41,7 @@ photo_place（GPS / 目录 / 手工场地标签）。
 （FTS5 中英文 1/2-gram 全文检索索引）。
 版本 19 = v0.5 Phase 2C：person_cluster / face_detection（人脸检测与人物聚类）与
 photo_object（专用物体标签检测）。
+版本 20 = v0.6 视频底层元数据：photo.fps / hdr_format / has_audio。
 
 ``session_state`` / ``group_detail`` / ``photo_path`` 是给 web 的唯一读接口：
 web 层不许写 SQL（模块契约第五节），所以读的形状在这里定死。
@@ -519,6 +520,14 @@ CREATE INDEX IF NOT EXISTS idx_photo_object_label ON photo_object(label);
 CREATE INDEX IF NOT EXISTS idx_photo_object_label_zh ON photo_object(label_zh);
 """
 
+_VIDEO_TECH_DDL = """
+ALTER TABLE photo ADD COLUMN fps REAL;
+ALTER TABLE photo ADD COLUMN hdr_format TEXT
+    CHECK (hdr_format IS NULL OR hdr_format IN ('sdr', 'hlg', 'pq', 'dovi'));
+ALTER TABLE photo ADD COLUMN has_audio INTEGER
+    CHECK (has_audio IS NULL OR has_audio IN (0, 1));
+"""
+
 _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (2, _M1_DDL),
     (3, _M2_DDL),
@@ -538,6 +547,7 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     (17, _VIDEO_TRIM_DDL),
     (18, _CAPTION_DDL),
     (19, _PERSON_OBJECT_DDL),
+    (20, _VIDEO_TECH_DDL),
 )
 _LATEST_VERSION = _MIGRATIONS[-1][0]
 SCHEMA_VERSION: Final = _LATEST_VERSION
@@ -757,6 +767,9 @@ def register_trimmed_video(
     taken_local: str | None = None,
     taken_at_utc: str | None = None,
     device_key: str | None = None,
+    fps: float | None = None,
+    hdr_format: str | None = None,
+    has_audio: bool | None = None,
 ) -> TrimRegistration:
     """在调用方事务内把新成片入库，并继承原片的标注、场地与窗口内语义向量。"""
     source = conn.execute(
@@ -780,9 +793,10 @@ def register_trimmed_video(
             path, size, mtime_ns, content_hash, indexed_at,
             width, height, device_key,
             taken_local, taken_offset, taken_at_utc, subsec, subsec_known,
-            metadata_extracted, missing_at, media_kind, duration_ms, video_codec
+            metadata_extracted, missing_at, media_kind, duration_ms, video_codec,
+            fps, hdr_format, has_audio
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 'video', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 'video', ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
@@ -801,6 +815,9 @@ def register_trimmed_video(
             int(resolved_subsec_known),
             duration_ms,
             video_codec,
+            fps,
+            hdr_format,
+            None if has_audio is None else int(has_audio),
         ),
     ).fetchone()
     if new_row is None:
@@ -860,6 +877,53 @@ def register_trimmed_video(
 
     conn.execute("DELETE FROM video_trim WHERE photo_id = ?", (source_photo_id,))
     return TrimRegistration(new_photo_id=new_photo_id, reused_frames=reused_frames)
+
+
+# ------------------------------------------------ 视频底层元数据回填（v20）
+
+
+@dataclass(frozen=True)
+class VideoTechBackfill:
+    """一条等待轻量补探测的活跃视频（只带定位所需字段）。"""
+
+    photo_id: int
+    path: str
+
+
+def active_videos_missing_tech(db: sqlite3.Connection) -> tuple[VideoTechBackfill, ...]:
+    """活跃视频中仍缺 fps / hdr_format / has_audio 任一列的行。"""
+    rows = db.execute(
+        "SELECT id, path FROM photo"
+        " WHERE media_kind = 'video' AND missing_at IS NULL"
+        "   AND (fps IS NULL OR hdr_format IS NULL OR has_audio IS NULL)"
+        " ORDER BY id"
+    ).fetchall()
+    return tuple(
+        VideoTechBackfill(photo_id=int(row[0]), path=str(row[1])) for row in rows
+    )
+
+
+def fill_missing_video_tech(
+    db: sqlite3.Connection,
+    photo_id: int,
+    *,
+    fps: float | None,
+    hdr_format: str | None,
+    has_audio: bool | None,
+) -> None:
+    """只填空缺列（COALESCE 保留已有非空值），不碰任何其他列。"""
+    db.execute(
+        "UPDATE photo SET fps = COALESCE(fps, ?),"
+        " hdr_format = COALESCE(hdr_format, ?),"
+        " has_audio = COALESCE(has_audio, ?)"
+        " WHERE id = ? AND media_kind = 'video'",
+        (
+            fps,
+            hdr_format,
+            None if has_audio is None else int(has_audio),
+            photo_id,
+        ),
+    )
 
 
 # --------------------------------------------------------------- 伴生文件（v14）
@@ -1227,6 +1291,9 @@ class PhotoEntry:
     place_name: str | None = None
     place_source: str | None = None
     trim: dict[str, int] | None = None
+    fps: float | None = None
+    hdr_format: str | None = None
+    has_audio: bool | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -1256,6 +1323,9 @@ class PhotoEntry:
             "place_name": self.place_name,
             "place_source": self.place_source,
             "trim": self.trim,
+            "fps": self.fps,
+            "hdr_format": self.hdr_format,
+            "has_audio": self.has_audio,
         }
 
 
@@ -1844,7 +1914,8 @@ SELECT m.group_id, g.reason, p.id, p.path, p.width, p.height,
        (SELECT d.id FROM decision d
           WHERE d.photo_id = p.id AND d.undone_at IS NULL ORDER BY d.id DESC LIMIT 1),
        p.media_kind, p.duration_ms, s.value, sh.value, ss.value,
-       pl.place_name, pl.source, vt.start_ms, vt.end_ms
+       pl.place_name, pl.source, vt.start_ms, vt.end_ms,
+       p.fps, p.hdr_format, p.has_audio
 FROM group_member m
 JOIN photo_group g ON g.id = m.group_id
 JOIN photo p ON p.id = m.photo_id
@@ -1970,6 +2041,9 @@ def _photo_entry(
         place_name=_opt_str(row[19]),
         place_source=_opt_str(row[20]),
         trim=trim,
+        fps=_opt_float(row[23]),
+        hdr_format=_opt_str(row[24]),
+        has_audio=_opt_bool(row[25]),
     )
 
 
@@ -2018,6 +2092,14 @@ def _opt_str(value: object) -> str | None:
 
 def _opt_int(value: object) -> int | None:
     return value if isinstance(value, int) else None
+
+
+def _opt_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    return None
 
 
 def _opt_float(value: object) -> float | None:
@@ -2113,6 +2195,9 @@ class PhotoDetail:
     group_reason: str | None
     group_members: tuple[dict[str, object], ...]
     trim: dict[str, int] | None = None
+    fps: float | None = None
+    hdr_format: str | None = None
+    has_audio: bool | None = None
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -2148,7 +2233,8 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         " p.media_kind, p.duration_ms, p.video_codec, p.missing_at,"
         " s.value, sh.value, ss.value,"
         " pl.place_name, pl.source, pl.lat, pl.lon,"
-        " m.group_id, g.reason, vt.start_ms, vt.end_ms"
+        " m.group_id, g.reason, vt.start_ms, vt.end_ms,"
+        " p.fps, p.hdr_format, p.has_audio"
         " FROM photo p"
         " LEFT JOIN score s ON s.photo_id = p.id AND s.signal = 'sharpness'"
         " LEFT JOIN score sh ON sh.photo_id = p.id AND sh.signal = 'highlight_clip'"
@@ -2203,6 +2289,9 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         place_name=place_name,
         place_source=place_source,
         trim=trim,
+        fps=_opt_float(row[28]),
+        hdr_format=_opt_str(row[29]),
+        has_audio=_opt_bool(row[30]),
     )
     place_payload: dict[str, object] | None = (
         {
@@ -2245,6 +2334,9 @@ def photo_detail(db: sqlite3.Connection, photo_id: int) -> PhotoDetail | None:
         group_reason=group_reason,
         group_members=tuple(siblings),
         trim=trim,
+        fps=entry.fps,
+        hdr_format=entry.hdr_format,
+        has_audio=entry.has_audio,
     )
 
 

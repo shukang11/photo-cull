@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 from PIL import Image
 
@@ -47,6 +47,18 @@ _APPLE_CREATION_DATE_RE = re.compile(
 _CREATION_TIME_RE = re.compile(r"creation_time\s*:\s*([0-9T:\-+Z.]+)")
 _MAKE_RE = re.compile(r"(?:com\.apple\.quicktime\.make|^\s*make)\s*:\s*(.+)", re.IGNORECASE)
 _MODEL_RE = re.compile(r"(?:com\.apple\.quicktime\.model|^\s*model)\s*:\s*(.+)", re.IGNORECASE)
+_FPS_RE = re.compile(r"(\d+(?:\.\d+)?)\s+fps\b", re.IGNORECASE)
+_AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?:\s*Audio:", re.IGNORECASE)
+_HLG_RE = re.compile(r"arib[-_ ]?std[-_ ]?b67|\bhlg\b", re.IGNORECASE)
+_DOVI_RE = re.compile(
+    r"dovi configuration record|dolby vision|\bdvhe\b|\bdvh1\b", re.IGNORECASE
+)
+_PQ_RE = re.compile(
+    r"smpte[-_ ]?(?:st[-_ ]?)?2084|\bpq\b[^\n]*\btransfer\b"
+    r"|\btransfer\b[^\n]*\bpq\b",
+    re.IGNORECASE,
+)
+_STREAM_HEADER_RE = re.compile(r"^\s*Stream\s+#\d+:\d+")
 
 _HWACCEL_CACHE: dict[str, bool] = {}
 _HWACCEL_LOCK = threading.Lock()
@@ -79,6 +91,9 @@ class VideoMeta:
     codec: str | None
     device: str | None = None
     taken: TakenAt | None = None
+    fps: float | None = None
+    hdr_format: Literal["sdr", "hlg", "pq", "dovi"] | None = None
+    has_audio: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +110,9 @@ class TrimCopyResult:
     actual_end_ms: int
     device: str | None = None
     taken: str | None = None
+    fps: float | None = None
+    hdr_format: Literal["sdr", "hlg", "pq", "dovi"] | None = None
+    has_audio: bool | None = None
 
 
 class VideoBackend(Protocol):
@@ -205,6 +223,9 @@ def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
     codec: str | None = None
     width: int | None = None
     height: int | None = None
+    fps: float | None = None
+    hdr_format: Literal["sdr", "hlg", "pq", "dovi"] | None = None
+    has_audio: bool | None = None
     stream_match = _VIDEO_STREAM_RE.search(stderr)
     if stream_match:
         codec = stream_match.group(1).lower()
@@ -212,6 +233,33 @@ def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
         if dim_match:
             width = int(dim_match.group(1))
             height = int(dim_match.group(2))
+        lines = stderr.splitlines()
+        video_index = next(
+            (idx for idx, line in enumerate(lines) if _VIDEO_STREAM_RE.search(line)),
+            None,
+        )
+        video_block: list[str] = []
+        if video_index is not None:
+            for line in lines[video_index:]:
+                if video_block and _STREAM_HEADER_RE.match(line):
+                    break
+                video_block.append(line)
+        block_text = "\n".join(video_block)
+        for fps_match in _FPS_RE.finditer(lines[video_index] if video_index is not None else ""):
+            value = float(fps_match.group(1))
+            if value > 0:
+                fps = round(value, 3)
+                break
+        if video_block:
+            if _HLG_RE.search(block_text):
+                hdr_format = "hlg"
+            elif _DOVI_RE.search(block_text):
+                hdr_format = "dovi"
+            elif _PQ_RE.search(block_text):
+                hdr_format = "pq"
+            else:
+                hdr_format = "sdr"
+            has_audio = _AUDIO_STREAM_RE.search(stderr) is not None
 
     if duration_ms is None and codec is None:
         raise UnreadableVideoError("corrupt-video", "无法解析视频流信息")
@@ -257,6 +305,9 @@ def parse_ffmpeg_probe(stderr: str) -> VideoMeta:
         codec=codec,
         device=device,
         taken=taken,
+        fps=fps,
+        hdr_format=hdr_format,
+        has_audio=has_audio,
     )
 
 
@@ -830,6 +881,9 @@ class FfmpegVideoBackend:
             actual_end_ms=start_ms + meta.duration_ms,
             device=meta.device,
             taken=taken_text,
+            fps=meta.fps,
+            hdr_format=meta.hdr_format,
+            has_audio=meta.has_audio,
         )
 
 

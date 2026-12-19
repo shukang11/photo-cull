@@ -26,9 +26,15 @@ class FakeTrimVideoBackend:
         available: bool = True,
         duration_ms: int = 12_000,
         fail_names: set[str] | None = None,
+        fps: float | None = 30.0,
+        hdr_format: str | None = "hlg",
+        has_audio: bool | None = True,
     ) -> None:
         self.available = available
         self.duration_ms = duration_ms
+        self.fps = fps
+        self.hdr_format = hdr_format
+        self.has_audio = has_audio
         self.fail_names = fail_names or set()
         self.trim_calls: list[tuple[str, int, int]] = []
         self.filmstrip_calls: list[tuple[str, int | None, int, int]] = []
@@ -53,6 +59,9 @@ class FakeTrimVideoBackend:
                 subsec="250000",
                 subsec_known=True,
             ),
+            fps=self.fps,
+            hdr_format=self.hdr_format,  # type: ignore[arg-type]
+            has_audio=self.has_audio,
         )
 
     def extract_poster(self, path: Path, size: int) -> bytes:
@@ -125,6 +134,9 @@ class FakeTrimVideoBackend:
             actual_end_ms=actual_end,
             device="Apple|iPhone 15 Pro|",
             taken=None,
+            fps=self.fps,
+            hdr_format=self.hdr_format,  # type: ignore[arg-type]
+            has_audio=self.has_audio,
         )
 
 
@@ -304,7 +316,8 @@ def test_trim_inherits_metadata_and_shifts_embeddings(tmp_path: Path) -> None:
     with store.connect(db) as conn:
         new_row = conn.execute(
             "SELECT taken_local, taken_offset, taken_at_utc, subsec, subsec_known, device_key,"
-            " media_kind, metadata_extracted, missing_at, duration_ms, video_codec"
+            " media_kind, metadata_extracted, missing_at, duration_ms, video_codec,"
+            " fps, hdr_format, has_audio"
             " FROM photo WHERE id = ?",
             (new_id,),
         ).fetchone()
@@ -315,6 +328,9 @@ def test_trim_inherits_metadata_and_shifts_embeddings(tmp_path: Path) -> None:
         assert new_row[8] is None
         assert new_row[9] == 6_000
         assert new_row[10] == "hevc"
+        assert new_row[11] == 30.0
+        assert new_row[12] == "hlg"
+        assert new_row[13] == 1
 
         place = conn.execute(
             "SELECT lat, lon, place_name, source, updated_at"

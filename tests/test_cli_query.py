@@ -136,6 +136,9 @@ def test_search_places_and_show_readonly_cli_contracts(
     assert show_data["photo"]["id"] == photo_id
     assert show_data["photo"]["path"] == photo_hit["path"]
     assert show_data["photo"]["size"] == photo_hit["size"]
+    assert show_data["photo"]["fps"] is None
+    assert show_data["photo"]["hdr_format"] is None
+    assert show_data["photo"]["has_audio"] is None
     assert show_data["place"]["place_name"] == "三亚"
     assert show_data["place"]["source"] == "folder"
     assert show_data["group_id"] is not None
@@ -170,7 +173,11 @@ def test_show_reports_video_trim_json(
 
     before = cull(["show", str(video_id), "--db", str(db_path), "--format", "json"])
     assert before.exit_code == 0
-    assert json_payload(before)["data"]["trim"] is None
+    before_data = json_payload(before)["data"]
+    assert before_data["trim"] is None
+    assert before_data["photo"]["fps"] == 30.0
+    assert before_data["photo"]["hdr_format"] == "hlg"
+    assert before_data["photo"]["has_audio"] is True
 
     store.upsert_video_trim(db_path, video_id, start_ms=2_000, end_ms=7_500)
 
@@ -180,6 +187,25 @@ def test_show_reports_video_trim_json(
         "start_ms": 2_000,
         "end_ms": 7_500,
     }
+
+
+def test_show_reports_null_tech_for_unbackfilled_video(
+    library: LibraryManifest, cull: _CULL, tmp_path: Path
+) -> None:
+    _, db_path = _build_demo_folder(library, tmp_path)
+    video_id, _ = _video_row(db_path)
+    with store.connect(db_path) as db:
+        db.execute(
+            "UPDATE photo SET fps = NULL, hdr_format = NULL, has_audio = NULL WHERE id = ?",
+            (video_id,),
+        )
+    run = cull(["show", str(video_id), "--db", str(db_path), "--format", "json"])
+    assert run.exit_code == 0
+    photo = json_payload(run)["data"]["photo"]
+    assert photo["fps"] is None
+    assert photo["hdr_format"] is None
+    assert photo["has_audio"] is None
+    assert {"fps", "hdr_format", "has_audio"} <= set(photo)
 
 
 def test_purge_preview_reports_trim_candidates_json(

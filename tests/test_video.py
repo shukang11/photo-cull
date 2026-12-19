@@ -57,6 +57,9 @@ class FakeVideoBackend:
             codec="hevc",
             device="Apple|iPhone 15 Pro|",
             taken=TakenAt(local=datetime(2026, 3, 3, 9, 15, 0), offset="+08:00"),
+            fps=30.0,
+            hdr_format="hlg",
+            has_audio=True,
         )
 
     def extract_poster(self, path: Path, size: int) -> bytes:
@@ -187,6 +190,109 @@ def test_parse_ffmpeg_probe_prefers_apple_quicktime_creationdate_over_utc() -> N
     assert meta.taken.local == datetime(2025, 11, 9, 16, 23, 47)
     assert meta.taken.offset == "+08:00"
     assert meta.taken.utc == datetime(2025, 11, 9, 8, 23, 47, tzinfo=UTC)
+
+
+def test_parse_ffmpeg_probe_iphone_hlg_profile_84_wins_over_dovi() -> None:
+    stderr = (
+        "\n"
+        "    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'IMG_0001.MOV':\n"
+        "      Metadata:\n"
+        "        com.apple.quicktime.make: Apple\n"
+        "        com.apple.quicktime.model: iPhone 16 Pro\n"
+        "      Duration: 00:00:12.34, start: 0.000000, bitrate: 50000 kb/s\n"
+        "      Stream #0:0[0x1](und): Video: hevc (Main 10), "
+        "yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 59.94 fps\n"
+        "        Metadata:\n"
+        "          vendor_id       : [0][0][0][0]\n"
+        "        Side data:\n"
+        "          DOVI configuration record: version: 1.0, profile: 8, level: 4, "
+        "rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 4\n"
+        "      Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), "
+        "48000 Hz, stereo, fltp, 192 kb/s\n"
+        "    \n"
+    )
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.fps == 59.94
+    assert meta.hdr_format == "hlg"
+    assert meta.has_audio is True
+
+
+def test_parse_ffmpeg_probe_hdr10_pq_and_silent_video() -> None:
+    stderr = (
+        "\n"
+        "    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'HDR10.mp4':\n"
+        "      Duration: 00:00:08.00, start: 0.000000, bitrate: 18000 kb/s\n"
+        "      Stream #0:0[0x1](und): Video: hevc (Main 10), "
+        "yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 23.976 fps\n"
+        "        Side data:\n"
+        "          Mastering Display Metadata, luminance: min: 0.0050 cd/m2, "
+        "max: 1000 cd/m2\n"
+        "    \n"
+    )
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.fps == 23.976
+    assert meta.hdr_format == "pq"
+    assert meta.has_audio is False
+
+
+def test_parse_ffmpeg_probe_dovi_without_hlg_is_dovi() -> None:
+    stderr = (
+        "\n"
+        "    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'dovi.mp4':\n"
+        "      Duration: 00:00:04.00, start: 0.000000, bitrate: 30000 kb/s\n"
+        "      Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le, "
+        "3840x2160, 25 fps\n"
+        "        Side data:\n"
+        "          DOVI configuration record: version: 1.0, profile: 5, level: 6, "
+        "rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 1\n"
+        "    \n"
+    )
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.fps == 25.0
+    assert meta.hdr_format == "dovi"
+    assert meta.has_audio is False
+
+    dvhe_stderr = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'dvhe.mp4':
+      Duration: 00:00:04.00, start: 0.000000, bitrate: 30000 kb/s
+      Stream #0:0[0x1](und): Video: hevc (Main 10), dvhe.05.06, 3840x2160, 30 fps
+    """
+    assert video.parse_ffmpeg_probe(dvhe_stderr).hdr_format == "dovi"
+
+
+def test_parse_ffmpeg_probe_sdr_audio_and_invalid_fps() -> None:
+    stderr = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'sdr.mp4':
+      Duration: 00:00:05.00, start: 0.000000, bitrate: 2000 kb/s
+      Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1920x1080, 29.97 fps
+      Stream #0:1[0x2](und): Audio: aac (LC), 44100 Hz, stereo, fltp, 128 kb/s
+    """
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.fps == 29.97
+    assert meta.hdr_format == "sdr"
+    assert meta.has_audio is True
+
+    zero_fps = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'weird.mp4':
+      Duration: 00:00:02.00, start: 0.000000, bitrate: 1000 kb/s
+      Stream #0:0[0x1](und): Video: h264, yuv420p, 1280x720, 0 fps
+    """
+    weird = video.parse_ffmpeg_probe(zero_fps)
+    assert weird.fps is None
+    assert weird.hdr_format == "sdr"
+    assert weird.has_audio is False
+
+
+def test_parse_ffmpeg_probe_without_video_stream_returns_none_tech_fields() -> None:
+    stderr = """
+    Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'audio-only.m4a':
+      Duration: 00:00:03.00, start: 0.000000, bitrate: 128 kb/s
+      Stream #0:0[0x1](und): Audio: aac (LC), 44100 Hz, stereo, fltp, 128 kb/s
+    """
+    meta = video.parse_ffmpeg_probe(stderr)
+    assert meta.fps is None
+    assert meta.hdr_format is None
+    assert meta.has_audio is None
 
 
 def test_scale_filter_caps_long_videos_at_720p() -> None:

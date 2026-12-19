@@ -1185,6 +1185,9 @@ def _apply_one_trim(
             video_codec=result.codec,
             actual_start_ms=result.actual_start_ms,
             actual_end_ms=result.actual_end_ms,
+            fps=result.fps,
+            hdr_format=result.hdr_format,
+            has_audio=result.has_audio,
         )
         row = db.execute(
             "INSERT INTO quarantine_item"
