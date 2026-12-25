@@ -23,9 +23,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Final, Literal
-from urllib.parse import quote
 
 from cull import semantic, signals, store
 
@@ -69,6 +68,13 @@ def _is_clean_wal_database(path: Path) -> bool:
     return not Path(f"{path}-wal").exists()
 
 
+def _sqlite_readonly_uri(path: PurePath, *, immutable: bool = False) -> str:
+    """把路径编码为 SQLite 只读 file URI，兼容 POSIX、Windows 盘符与 UNC 路径。"""
+    resolved = path.resolve() if isinstance(path, Path) else path
+    query = "mode=ro&immutable=1" if immutable else "mode=ro"
+    return f"{resolved.as_uri()}?{query}"
+
+
 @contextmanager
 def _readonly_connection(db_path: Path) -> Iterator[sqlite3.Connection]:
     """以 SQLite 只读 URI 打开数据库并关闭写入能力；不创建、不迁移、不建 -wal。
@@ -82,8 +88,7 @@ def _readonly_connection(db_path: Path) -> Iterator[sqlite3.Connection]:
         raise BriefNotFoundError(f"数据库文件不存在：{path}")
     if not path.is_file():
         raise BriefDatabaseError(f"数据库路径不是文件：{path}")
-    suffix = "?mode=ro&immutable=1" if _is_clean_wal_database(path) else "?mode=ro"
-    uri = f"file:{quote(str(path))}{suffix}"
+    uri = _sqlite_readonly_uri(path, immutable=_is_clean_wal_database(path))
     try:
         connection = sqlite3.connect(uri, uri=True)
     except sqlite3.Error as exc:

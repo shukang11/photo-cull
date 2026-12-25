@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -1502,6 +1502,42 @@ def test_brief_is_strictly_readonly_and_tolerates_v19_schema(tmp_path: Path) -> 
     assert video_clip["fps"] is None
     assert video_clip["hdr_format"] is None
     assert video_clip["has_audio"] is None
+
+def test_sqlite_readonly_uri_encodes_posix_and_special_characters(tmp_path: Path) -> None:
+    special = PurePosixPath("/tmp/图 库/#1?x.sqlite")
+    assert brief._sqlite_readonly_uri(special) == (
+        "file:///tmp/%E5%9B%BE%20%E5%BA%93/%231%3Fx.sqlite?mode=ro"
+    )
+    assert brief._sqlite_readonly_uri(special, immutable=True) == (
+        "file:///tmp/%E5%9B%BE%20%E5%BA%93/%231%3Fx.sqlite"
+        "?mode=ro&immutable=1"
+    )
+
+    roster = tmp_path / "相册 2026 #1"
+    roster.mkdir()
+    db_path = _make_minimal_db(roster / "cull library.sqlite")
+    assert brief._sqlite_readonly_uri(db_path) == (
+        f"{db_path.resolve().as_uri()}?mode=ro"
+    )
+    assert brief.build_brief(db_path, reps=0)["overview"]["library"]["total"] == 0
+
+
+def test_sqlite_readonly_uri_handles_windows_drive_and_unc_paths() -> None:
+    drive = PureWindowsPath(r"C:\Users\张三\照片 集 #1?\cull.sqlite")
+    assert brief._sqlite_readonly_uri(drive) == (
+        "file:///C:/Users/%E5%BC%A0%E4%B8%89/"
+        "%E7%85%A7%E7%89%87%20%E9%9B%86%20%231%3F/cull.sqlite?mode=ro"
+    )
+    assert brief._sqlite_readonly_uri(drive, immutable=True) == (
+        "file:///C:/Users/%E5%BC%A0%E4%B8%89/"
+        "%E7%85%A7%E7%89%87%20%E9%9B%86%20%231%3F/cull.sqlite?mode=ro&immutable=1"
+    )
+
+    unc = PureWindowsPath(r"\\server\share\照片 库\cull.sqlite")
+    assert brief._sqlite_readonly_uri(unc) == (
+        "file://server/share/%E7%85%A7%E7%89%87%20%E5%BA%93/cull.sqlite?mode=ro"
+    )
+
 
 def test_readonly_wal_database_creates_no_wal_or_shm(tmp_path: Path) -> None:
     roster = tmp_path / "wal-ro"
