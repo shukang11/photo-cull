@@ -101,11 +101,47 @@ def mlx_available() -> bool:
         return False
 
 
+def _windows_total_memory_bytes() -> int:
+    """在 Windows 上通过 Win32 ``GlobalMemoryStatusEx`` 读取物理总内存。"""
+    import ctypes
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 0
+    try:
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return 0
+        total = int(status.ullTotalPhys)
+        return total if total > 0 else 0
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
 def _total_memory_bytes() -> int:
     """读取系统物理总内存（字节）；不支持的平台返回 0。"""
+    if platform.system() == "Windows":
+        return _windows_total_memory_bytes()
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return 0
     try:
-        pages = int(os.sysconf("SC_PHYS_PAGES"))
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        pages = int(sysconf("SC_PHYS_PAGES"))
+        page_size = int(sysconf("SC_PAGE_SIZE"))
     except (AttributeError, OSError, ValueError):
         return 0
     if pages <= 0 or page_size <= 0:

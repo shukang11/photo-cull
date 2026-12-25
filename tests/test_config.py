@@ -402,6 +402,11 @@ def test_vision_profile_auto_and_override(tmp_path: Path) -> None:
     assert (p_x86.tier, p_x86.semantic_backend) == ("light", "onnx")
     p_linux = hardware.resolve_vision_profile("auto", hardware=hw("Linux", "x86_64", 64, False))
     assert (p_linux.tier, p_linux.semantic_backend) == ("light", "onnx")
+    p_win = hardware.resolve_vision_profile("auto", hardware=hw("Windows", "AMD64", 32, False))
+    assert (p_win.tier, p_win.semantic_backend) == ("light", "onnx")
+    assert "Windows AMD64" in p_win.hardware_summary and "32GB" in p_win.hardware_summary
+    detected = hardware.detect_hardware()
+    assert detected.memory_bytes > 0
 
     # 手动覆盖档位：仍按硬件决定 MLX 是否可用
     ov_light = hardware.resolve_vision_profile("light", hardware=hw("Darwin", "arm64", 32, True))

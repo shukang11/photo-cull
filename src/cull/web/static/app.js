@@ -6760,7 +6760,10 @@ function formatTime(value) {
 }
 
 function shortName(path) {
-  return path.split("/").slice(-1)[0];
+  if (!path) return "";
+  const normalized = String(path).replace(/[\\/]+$/, "");
+  if (!normalized) return String(path);
+  return normalized.split(/[\\/]/).slice(-1)[0];
 }
 
 function shortDevice(key) {

@@ -877,22 +877,68 @@ def test_workspace_pick_folder_supports_windows_and_rejects_linux(
 
     from cull import review as review_mod
 
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="E:\\01照片\\三亚\r\n", stderr=""
+        )
+
     monkeypatch.setattr(review_mod.sys, "platform", "win32")
-    monkeypatch.setattr(
-        review_mod.subprocess,
-        "run",
-        lambda *a, **kw: subprocess.CompletedProcess(
-            a[0], 0, stdout="C:\\Photos\\Trip\r\n", stderr=""
-        ),
-    )
+    monkeypatch.setattr(review_mod.subprocess, "run", fake_run)
     assert client.get("/api/workspace").json()["can_pick_folder"] is True
     picked = client.post("/api/workspace/pick-folder")
     assert picked.status_code == 200
-    assert picked.json() == {"folder": "C:\\Photos\\Trip", "cancelled": False}
+    assert picked.json() == {"folder": "E:\\01照片\\三亚", "cancelled": False}
+    assert seen
+    cmd, kwargs = seen[0]
+    assert "-STA" in cmd
+    assert kwargs.get("encoding") == "utf-8"
 
     monkeypatch.setattr(review_mod.sys, "platform", "linux")
     assert client.get("/api/workspace").json()["can_pick_folder"] is False
     assert client.post("/api/workspace/pick-folder").status_code == 501
+
+
+def test_default_reveal_dir_uses_startfile_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cull import review as review_mod
+
+    target = tmp_path / "cache"
+    target.mkdir()
+    opened: list[str] = []
+
+    monkeypatch.setattr(review_mod.sys, "platform", "win32")
+    monkeypatch.setattr(review_mod.os, "startfile", opened.append, raising=False)
+    ok, detail = review_mod._default_reveal_dir(target)
+    assert (ok, detail) == (True, "")
+    assert opened == [str(target)]
+
+    def fail_startfile(_path: str) -> None:
+        raise OSError("shell unavailable")
+
+    monkeypatch.setattr(review_mod.os, "startfile", fail_startfile, raising=False)
+    ok_fail, detail_fail = review_mod._default_reveal_dir(target)
+    assert ok_fail is False
+    assert "shell unavailable" in detail_fail
+
+
+def test_workspace_open_strips_surrounding_quotes_from_copy_as_path(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "Quoted Photos"
+    folder.mkdir()
+    Image.new("RGB", (32, 32), (200, 100, 50)).save(folder / "a.jpg", "JPEG")
+    with TestClient(
+        create_app(None, None, recent_file=tmp_path / "recent.json", auto_index_search=False)
+    ) as local:
+        resp = local.post("/api/workspace/open", json={"folder": f'"{folder}"'})
+        assert resp.status_code == 200
+        assert Path(resp.json()["folder"]) == folder.resolve()
 
 
 # ------------------------------------------------------- 实时进度与回调契约
@@ -2030,14 +2076,16 @@ def test_search_encoder_reuses_instance_across_requests_and_profile_switch(
         assert first.json()["reason_code"] == "index_empty"
         assert len(created) == 1, "同一档位连续搜索不应重复构造 encoder"
 
-        switched = tc.post("/api/search/profile", json={"vision_tier": "light"})
+        initial_tier = created[0][0]
+        target_tier = "high" if initial_tier == "light" else "light"
+        switched = tc.post("/api/search/profile", json={"vision_tier": target_tier})
         assert switched.status_code == 200
         third = tc.get("/api/search", params={"q": "海边"})
         fourth = tc.get("/api/search", params={"q": "海边"})
         assert third.status_code == 200
         assert fourth.status_code == 200
         assert len(created) == 2, "切换档位后应只重建一次 encoder"
-        assert created[-1][0] == "light"
+        assert created[-1][0] == target_tier
 
         # 再切回默认 auto 命中已缓存实例，不重复构造
         tc.post("/api/search/profile", json={"vision_tier": "auto"})

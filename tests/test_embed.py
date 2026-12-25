@@ -157,13 +157,32 @@ def test_vision_and_video_are_core_dependencies_and_ort_provider_selection(
         env_override="CoreMLExecutionProvider, CPUExecutionProvider",
     ) == ["CoreMLExecutionProvider", "CPUExecutionProvider"]
 
-    # 非 macOS 仍优先 CUDA
+    # 非 macOS 优先 CUDA / DirectML，回落 CPU
     assert embed._select_ort_providers(
         ["CUDAExecutionProvider", "CPUExecutionProvider"],
         kind="dinov2-small/1",
         platform="linux",
         env_override="",
     ) == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert embed._select_ort_providers(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        kind="dinov2-small/1",
+        platform="win32",
+        env_override="",
+    ) == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    from cull import semantic
+
+    assert semantic._select_ort_providers(
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        platform="win32",
+        env_override="",
+    ) == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert semantic._select_ort_providers(
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        platform="darwin",
+        env_override="",
+    ) == ["CPUExecutionProvider"]
 
     # 未安装视觉组件时的提示文案指向 uv sync（不再要求 --extra vision）
     monkeypatch.setattr(embed, "vision_installed", lambda: False)

@@ -402,6 +402,7 @@ def _select_ort_providers(
         preferred = (
             "CoreMLExecutionProvider",
             "CUDAExecutionProvider",
+            "DmlExecutionProvider",
             "CPUExecutionProvider",
         )
     providers = [p for p in preferred if p in avail_set]

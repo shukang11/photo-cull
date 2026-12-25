@@ -538,20 +538,35 @@ def _vision_profile_payload(
     }
 
 
+def _current_platform() -> str:
+    return sys.platform
+
+
 def _default_reveal_dir(target: Path) -> tuple[bool, str]:
     if not target.is_dir():
         return False, f"缓存目录不存在：{target}"
-    if sys.platform == "darwin":
-        cmd = ["open", str(target)]
-    elif sys.platform == "win32":
-        cmd = ["explorer", str(target)]
-    else:
-        cmd = ["xdg-open", str(target)]
+    plat = _current_platform()
+    if plat == "win32":
+        startfile = getattr(os, "startfile", None)
+        if startfile is not None:
+            try:
+                startfile(str(target))
+            except OSError as exc:
+                return False, f"无法打开缓存目录：{exc}"
+            return True, ""
+        try:
+            subprocess.Popen(["explorer", str(target)])
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"无法打开缓存目录：{exc}"
+        return True, ""
+    cmd = ["open", str(target)] if plat == "darwin" else ["xdg-open", str(target)]
     try:
         completed = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=15,
         )
@@ -711,20 +726,27 @@ def create_app(
 
     @app.post("/api/workspace/pick-folder", response_model=None)
     def workspace_pick_folder() -> dict[str, object]:
-        if sys.platform == "darwin":
+        plat = _current_platform()
+        if plat == "darwin":
             cmd = [
                 "osascript",
                 "-e",
                 'POSIX path of (choose folder with prompt "选择要挑片的照片文件夹")',
             ]
-        elif sys.platform == "win32":
+        elif plat == "win32":
             ps = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                 "Add-Type -AssemblyName System.Windows.Forms; "
+                "$owner = New-Object System.Windows.Forms.Form; "
+                "$owner.TopMost = $true; "
+                "$owner.StartPosition = 'CenterScreen'; "
                 "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
                 "$d.Description = '选择要挑片的照片文件夹'; "
-                "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+                "try { if ($d.ShowDialog($owner) -eq 'OK') { "
+                "[Console]::Out.WriteLine($d.SelectedPath) } } "
+                "finally { $d.Dispose(); $owner.Dispose() }"
             )
-            cmd = ["powershell", "-NoProfile", "-Command", ps]
+            cmd = ["powershell", "-NoProfile", "-STA", "-Command", ps]
         else:
             raise HTTPException(
                 status_code=501,
@@ -734,13 +756,15 @@ def create_app(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=120,
         )
         chosen = completed.stdout.strip()
         if completed.returncode != 0 or not chosen:
             return {"folder": None, "cancelled": True}
-        if sys.platform == "darwin":
+        if plat == "darwin":
             chosen = chosen.rstrip("/") or "/"
         return {"folder": chosen, "cancelled": False}
 
@@ -903,8 +927,12 @@ def create_app(
     @app.post("/api/workspace/open", response_model=None)
     def workspace_open(request: OpenWorkspaceRequest) -> dict[str, object]:
         raw = request.folder.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {'"', "'"}:
+            raw = raw[1:-1].strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail=f"找不到这个文件夹：{request.folder}")
         root = Path(raw).expanduser().resolve()
-        if not raw or not root.is_dir():
+        if not root.is_dir():
             raise HTTPException(status_code=400, detail=f"找不到这个文件夹：{request.folder}")
 
         target_db = root / ".cull" / "cull.sqlite"

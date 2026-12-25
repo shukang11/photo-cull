@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -354,14 +355,25 @@ def _decode_encoder_blob(blob: bytes, dim: int) -> list[float]:
 def _select_ort_providers(
     available: Sequence[str],
     *,
+    platform: str | None = None,
     env_override: str | None = None,
 ) -> list[str]:
-    """默认走 CPUExecutionProvider；若配置 ``CULL_ORT_PROVIDERS`` 则按顺序过滤。"""
+    """选择 ONNX Runtime 执行后端（非 macOS 优先 CUDA/DirectML，回落 CPU）。"""
     avail_set = set(available)
     raw = os.environ.get(_ORT_PROVIDERS_ENV) if env_override is None else env_override
     if raw is not None and raw.strip():
         requested = [item.strip() for item in raw.split(",") if item.strip()]
         matched = [p for p in requested if p in avail_set]
+        if matched:
+            return matched
+    plat = sys.platform if platform is None else platform
+    if plat != "darwin":
+        preferred = (
+            "CUDAExecutionProvider",
+            "DmlExecutionProvider",
+            "CPUExecutionProvider",
+        )
+        matched = [p for p in preferred if p in avail_set]
         if matched:
             return matched
     if "CPUExecutionProvider" in avail_set:

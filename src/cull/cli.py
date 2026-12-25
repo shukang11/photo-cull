@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -112,9 +113,31 @@ _OPEN_FLAGS: Final = frozenset(
 )
 
 
+def _current_platform() -> str:
+    return sys.platform
+
+
+def _ensure_utf8_stdio() -> None:
+    """在 Windows 上优先将标准输出/错误切为 UTF-8，避免 JSON 管道与中文提示乱码。"""
+    if _current_platform() != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        encoding = (stream.encoding or "").lower().replace("_", "-")
+        if encoding == "utf-8":
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
 def _looks_like_folder_arg(token: str) -> bool:
     if token.startswith("-"):
         return token.split("=", 1)[0] in _OPEN_FLAGS
+    if len(token) >= 2 and token[1] == ":" and token[0].isalpha():
+        return True
     if "/" in token or "\\" in token or token in {".", ".."} or token.startswith("~"):
         return True
     return Path(token).expanduser().is_dir()
@@ -149,6 +172,7 @@ def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数、执行一个子命令，返回进程退出码。"""
+    _ensure_utf8_stdio()
     started = time.perf_counter()
     parser = _build_parser()
     normalized = _normalize_argv(argv)

@@ -355,9 +355,13 @@ def clear_hwaccel_cache() -> None:
         _HWACCEL_CACHE.clear()
 
 
+def _current_platform() -> str:
+    return sys.platform
+
+
 def _probe_videotoolbox(exe: str) -> bool:
     """探测 ffmpeg 是否支持 VideoToolbox；仅 macOS 尝试，并缓存结果。"""
-    if sys.platform != "darwin":
+    if _current_platform() != "darwin":
         return False
     with _HWACCEL_LOCK:
         cached = _HWACCEL_CACHE.get(exe)
@@ -789,7 +793,7 @@ class FfmpegVideoBackend:
         vf = _scale_filter_for_transcode(duration_ms)
 
         attempts: list[list[str]] = []
-        if sys.platform == "darwin":
+        if _current_platform() == "darwin":
             attempts.append(["-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p"])
         attempts.append(
             ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
