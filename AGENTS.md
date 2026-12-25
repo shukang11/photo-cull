@@ -23,6 +23,7 @@
 
 P2「永不真删、默认保留」不靠自觉：`tests/test_dependency_rules.py` 扫遍 `src/cull/**`，
 出现 `unlink` / `remove` / `rmtree` 就红。
+安全红线与不设防边界：[docs/SECURITY.md](docs/SECURITY.md)。
 
 ## 自检
 
@@ -31,6 +32,8 @@ P2「永不真删、默认保留」不靠自觉：`tests/test_dependency_rules.p
 ```bash
 uv run python scripts/verify.py
 ```
+
+Launch / Doctor / Drive / Evidence / Cleanup：[docs/VERIFY.md](docs/VERIFY.md)。
 
 顺序、遇错即停、退出码与耗时由 `tests/test_verify_entry.py` 钉着。测试条数、实测耗时这类
 会变的数字一律以命令输出为准 —— 本文不复述，`tests/test_agent_docs.py` 会拦下它们。
